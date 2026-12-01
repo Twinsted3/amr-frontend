@@ -94,6 +94,12 @@ function feedStatus(feed) {
   return '已登记';
 }
 
+function vehicleDebugLink(profile) {
+  // online 由车况接收器在编号匹配且最近 3 秒内收到实车 TCP 报文时置位。
+  if (!profile || (!isSimulation && !profile.telemetry?.online)) return '';
+  return `<a class="button primary vehicle-debug-link" href="/vehicles/${profile.id}/debug">进入调试模式</a>`;
+}
+
 function renderVehicles() {
   const realRows = snapshot.vehicles.map(item => {
     const feed = item.telemetry;
@@ -102,6 +108,7 @@ function renderVehicles() {
       <td><span class="badge">${isSimulation ? '历史样本' : '实车'}</span></td><td><span class="badge ${feed?.online ? 'teal' : ''}">${feedStatus(feed)}</span>
       ${feed ? `<br><small>${escape(telemetryText(feed))}</small>` : ''}</td>
       <td>状态监控</td><td><div class="row-actions"><a class="button" href="/vehicles/${item.id}">详情</a>
+        ${vehicleDebugLink(item)}
         <button type="button" data-vehicle-command="${connected ? 'disconnect' : 'connect'}" data-id="${item.id}">${connected ? '断开' : '连接'}</button></div></td></tr>`;
   });
   setMarkup($('registered-vehicles'), table(['车辆', '来源', '车况连接', '调度状态', '操作'],
@@ -110,6 +117,7 @@ function renderVehicles() {
 
 function renderVehicleRecord() {
   const profile = snapshot.vehicles.find(item => item.id === recordId);
+  setMarkup($('vehicle-debug-entry'), vehicleDebugLink(profile));
   if (!profile) return;
   const feed = profile.telemetry;
   $('vehicle-record-name').textContent = profile.name;
@@ -187,6 +195,7 @@ function render() {
   if (!snapshot) return;
   if (activePage === 'vehicles') renderVehicles();
   if (activePage === 'vehicle-detail') renderVehicleRecord();
+  if (activePage === 'vehicle-debug') renderVehicleDebug(snapshot.vehicles.find(item => item.id === recordId));
   if (activePage === 'telemetry') {
     $('telemetry-health').textContent = telemetryText(snapshot.telemetry);
     $('vehicle-detail-source').textContent = sourceLabels[snapshot.telemetry.mode];
@@ -264,6 +273,7 @@ async function refresh() {
   }
   $('connection').textContent = '服务在线';
   $('connection').classList.add('teal');
+  document.body.classList.remove('service-offline');
 }
 
 let refreshChain = Promise.resolve();
@@ -273,6 +283,12 @@ function poll() {
     if ($('connection').textContent !== '服务连接中断') console.error('控制台刷新失败', error);
     $('connection').textContent = '服务连接中断';
     $('connection').classList.remove('teal');
+    document.body.classList.add('service-offline');
+    if (activePage === 'vehicle-debug') {
+      $('debug-workspace').hidden = true;
+      $('debug-status').textContent = '无法读取车况，等待重新连接。';
+      $('debug-status').hidden = false;
+    }
   });
   return refreshResult;
 }
@@ -520,7 +536,7 @@ if (canvas) new ResizeObserver(redrawMap).observe(canvas);
 
 async function monitor() {
   await poll().catch(() => {});
-  setTimeout(monitor, ['overview', 'vehicle-detail', 'telemetry'].includes(activePage) ? 500 : 1500);
+  setTimeout(monitor, ['overview', 'vehicle-detail', 'vehicle-debug', 'telemetry'].includes(activePage) ? 500 : 1500);
 }
 if (isSimulation && activePage === 'overview' && window.location.hash === '#fleet') window.location.replace('/fleet');
 else document.addEventListener('DOMContentLoaded', monitor, {once: true});

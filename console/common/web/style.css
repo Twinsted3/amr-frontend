@@ -195,3 +195,38 @@ tr:last-child td { border-bottom: 0; }
 .connection-panel{margin-bottom:14px}.section-actions{margin-bottom:14px}
 
 .editor-frame { width: 100%; height: 78vh; min-height: 520px; border: 1px solid #dce4f0; }
+
+/* 实车调试页：宽屏并排显示控制、运动参数和 ROS 地图，窄屏按组换行。 */
+.service-offline .vehicle-debug-link, #vehicle-debug-entry:empty { display: none; }
+.debug-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
+.debug-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; border: 1px solid var(--edge); border-radius: 10px; background: var(--panel); }
+.debug-tabs button { border-color: transparent; }
+.debug-tabs [aria-selected="true"] { background: #eaf0ff; color: var(--blue-dark); }
+#debug-panel { display: grid; grid-template-columns: minmax(218px,.85fr) minmax(330px,1.25fr) minmax(260px,1.9fr); gap: 14px; align-items: start; }
+#debug-panel[data-view="maps"], #debug-panel[data-view="position"] { grid-template-columns: minmax(218px,1fr) minmax(260px,3fr); }
+#debug-panel[data-view="charge"] { grid-template-columns: minmax(0,420px); }
+.debug-card, .debug-pose, .debug-motion form { display: grid; gap: 10px; }
+.debug-actions { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+.debug-actions button { white-space: normal; }
+.debug-start { color: #14634e; background: #e5f7ef; border-color: #aadcc7; }
+.debug-warning { color: #825015; background: #fff3df; border-color: #edc98f; }
+.debug-stop { color: #a42c32; background: #fff0f1; border-color: #ecb3ba; }
+.debug-motion { min-width: 0; display: grid; gap: 8px; margin: 0; padding: 8px; border: 1px solid var(--edge); border-radius: 8px; }
+.debug-motion legend { padding: 0 6px; font-weight: 650; }
+.debug-open-loop { grid-template-columns: minmax(0,.85fr) minmax(0,1.3fr); }
+.debug-motion form { align-content: end; min-width: 0; background: #f5f7fb; border-radius: 6px; padding: 8px; }
+.debug-motion button { padding-inline: 5px; }
+.debug-params { display: grid; grid-auto-columns: minmax(0,1fr); grid-auto-flow: column; gap: 8px; }
+#debug-panel input { font-variant-numeric: tabular-nums; }
+#debug-ros-map { display: grid; place-items: center; min-height: clamp(320px,62vh,760px); color: var(--muted); background: #f8faff; }
+@media (max-width:1190px) {
+  #debug-panel { grid-template-columns: minmax(0,.8fr) minmax(0,1.2fr); }
+  #debug-panel[data-view="control"] .debug-map { grid-column: 1 / -1; }
+}
+@media (max-width:800px) {
+  #debug-panel, #debug-panel[data-view="maps"], #debug-panel[data-view="position"] { grid-template-columns: minmax(0,1fr); }
+  #debug-ros-map { min-height: 300px; }
+}
+@media (max-width:420px) {
+  .debug-open-loop { grid-template-columns: minmax(0,1fr); }
+}

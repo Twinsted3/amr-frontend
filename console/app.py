@@ -188,8 +188,16 @@ class Handler(BaseHTTPRequestHandler):
                 with dispatch.lock:
                     if page[0] == 'map-detail':
                         dispatch.map(record_id)
-                    elif page[0] == 'vehicle-detail' and not self.server.vehicles.exists(record_id):
-                        raise ValueError('车辆未登记')
+                    elif page[0] in ('vehicle-detail', 'vehicle-debug') and record_id is not None:
+                        if not self.server.vehicles.exists(record_id):
+                            raise ValueError('车辆未登记')
+                        # 收藏或手输的调试地址也要验证当前车辆的在线状态。
+                        if page[0] == 'vehicle-debug' and self.server.mode == 'field' and not self.server.vehicles.online(record_id):
+                            self.send_response(HTTPStatus.FOUND)
+                            self.send_header('Location', f'/vehicles/{record_id}')
+                            self.send_header('Cache-Control', 'no-store')
+                            self.end_headers()
+                            return
             except ValueError:
                 page, record_id = NOT_FOUND, None
             self.reply(render_page(page, record_id, self.server.mode,

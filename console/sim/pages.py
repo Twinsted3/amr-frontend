@@ -1,6 +1,7 @@
 """Routes, navigation and page scripts owned by the simulation console."""
 
 PAGES = {
+    '/vehicles/sim/debug': ('vehicle-debug', 'vehicles', '仿真车辆调试', '预览操作仅在浏览器控制台打印功能标题。'),
     '/fleet': ('fleet', 'fleet', '车队运行', '查看 Gazebo 车队位置、当前许可路线和路权状态。'),
     '/fleet/replay': ('fleet-replay', 'replay', '百台联测回放', '查看联测记录中的车辆、任务与异常处置。'),
     '/fleet/task': ('fleet-task', 'fleet', '车队任务详情', '查看仿真调度、通行和到站反馈。'),

@@ -99,6 +99,11 @@ class Vehicles:
         with self.lock:
             return self.db.execute('SELECT 1 FROM vehicles WHERE id=?', (vehicle,)).fetchone() is not None
 
+    def online(self, vehicle):
+        with self.lock:
+            feed = self.feeds.get(vehicle)
+            return feed is not None and feed.snapshot()['online']
+
     def close(self):
         with self.lock:
             for feed in self.feeds.values():

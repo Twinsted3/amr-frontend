@@ -47,6 +47,9 @@ def find_page(path, mode='sim'):
         return specific[path], None
     if path in PAGES:
         return PAGES[path], None
+    debug = re.fullmatch(r'/vehicles/([1-9][0-9]{0,17})/debug', path)
+    if debug:
+        return ('vehicle-debug', 'vehicles', '车辆调试', '调试操作仅在浏览器控制台打印功能标题。'), int(debug[1])
     match = re.fullmatch(r'/(maps|tasks|vehicles)/([1-9][0-9]{0,17})', path)
     if match:
         if match[1] == 'tasks':
@@ -67,6 +70,8 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False):
                          f'<span>{label}</span><small>{caption}</small></a>')
         navigation.append(f'<div class="nav-group"><p>{group}</p>{"".join(links)}</div>')
     content = web_file(mode, f'pages/{name}.html').read_text(encoding='utf-8')
+    if name == 'vehicle-debug':
+        content = content.replace('{vehicle_url}', f'/vehicles/{record_id}' if record_id else '/vehicles')
     if name == 'maps' and mode == 'field':
         content = content.replace('仿真任务使用车队运行中已加载的场景地图。', '')
     for marker, filename in (('CONNECTION', 'fleet-connection'), ('TASK_FORM', 'task-form'), ('TASK_LIST', 'task-list')):
@@ -74,7 +79,7 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False):
             content = content.replace(f'<!-- {marker} -->',
                                       web_file(mode, f'pages/{filename}.html').read_text(encoding='utf-8'))
     shell = Template(web_file(mode, 'shell.html').read_text(encoding='utf-8'))
-    script = pages.PAGE_SCRIPTS.get(name)
+    script = 'vehicle-debug.js' if name == 'vehicle-debug' else pages.PAGE_SCRIPTS.get(name)
     scripts = f'<script src="/{script}" defer></script>' if script else ''
     return shell.substitute(
         page=name, record_id=record_id or '', title=title, subtitle=subtitle,

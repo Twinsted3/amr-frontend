@@ -1,5 +1,9 @@
 let simulation;
 const simulationName = new URLSearchParams(window.location.search).get('robot');
+function simDebugUrl(name) {
+  return `/vehicles/sim/debug?robot=${encodeURIComponent(name)}`;
+}
+if ($('sim-debug-entry') && simulationName) $('sim-debug-entry').href = simDebugUrl(simulationName);
 const simulationStates = {enabled: '已纳入调度', disabled: '已停用', removed: '已移出调度'};
 
 function simulationDispatchLabel(robot) {
@@ -20,7 +24,8 @@ function simulationRows() {
       const fresh = simulation.fresh && robot.feedback_fresh;
       return `<tr><td><a class="record-link" href="${href}">${escape(name)}</a></td><td><span class="badge environment">仿真</span></td>
         <td>${fresh ? '实时车况' : '状态待更新'}</td><td>${simulation.fresh ? simulationDispatchLabel(robot) : '等待连接'}</td>
-        <td><a class="button" href="${href}">详情与控制</a></td></tr>`;
+        <td><div class="row-actions"><a class="button" href="${href}">详情与控制</a>
+        <a class="button" href="${simDebugUrl(name)}">进入调试模式</a></div></td></tr>`;
     });
 }
 
