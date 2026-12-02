@@ -28,6 +28,7 @@ MAX_REPLAY = 32_000_000
 MAP_CAPABILITIES = {'archive': True, 'versioned_save': True}
 PORTS = {'field': 8081, 'sim': 8082}
 DB_IDS = {'field': 0x414D5201, 'sim': 0x414D5202, 'lightweight': 0x414D5203}
+DEBUG_CONTROL = re.compile(r'/api/vehicles/([1-9][0-9]{0,17})/debug-control')
 
 
 def claim_database(path, mode):
@@ -125,6 +126,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({'ready': True, 'pid': os.getpid(), 'mode': self.server.mode,
                             'map_capabilities': MAP_CAPABILITIES})
                 return
+            debug = DEBUG_CONTROL.fullmatch(path)
+            if debug and self.server.mode == 'field':
+                status, result = self.server.vehicles.debug_control(int(debug[1]), {'operation': 'status'})
+                self.reply(result, status)
+                return
             if path == '/api/fleet/state':
                 self.reply(self.server.fleet.snapshot())
                 return
@@ -220,13 +226,26 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.fleet is None and simulation_route(path):
                 self.reply({'error': '接口不存在'}, 404)
                 return
+            debug = DEBUG_CONTROL.fullmatch(path)
+            if debug and self.server.mode != 'field':
+                self.reply({'error': '接口不存在'}, 404)
+                return
             size = int(self.headers.get('Content-Length', '0'))
+            if debug and not 0 < size <= 2048:
+                raise ValueError('调试控制请求大小无效')
             if not 0 < size <= MAX_BODY:
                 raise ValueError('请求为空或文件超过 12 MB')
-            self.connection.settimeout(10)
-            body = json.loads(self.rfile.read(size).decode('utf-8-sig'), parse_constant=invalid_constant)
+            self.connection.settimeout(0.5 if debug else 10)
+            payload = self.rfile.read(size)
+            if debug and len(payload) != size:
+                raise ValueError('调试控制请求不完整')
+            body = json.loads(payload.decode('utf-8-sig'), parse_constant=invalid_constant)
             if not isinstance(body, dict):
                 raise ValueError('请求必须是 JSON 对象')
+            if debug:
+                status, result = self.server.vehicles.debug_control(int(debug[1]), body)
+                self.reply(result, status)
+                return
             if path == '/api/fleet/commands':
                 if getattr(self.server.fleet, 'lightweight', False):
                     status, result = self.server.fleet.command(body, received_ns=received_ns)
@@ -311,6 +330,8 @@ def main():
     parser.add_argument('--mode', choices=PORTS, default='field')
     parser.add_argument('--port', type=int)
     parser.add_argument('--db', type=Path)
+    parser.add_argument('--debug-target', nargs=2, action='append', metavar=('VEHICLE_ID', 'LOCAL_PORT'),
+                        default=[], help='实车编号和对应的本机 SSH 转发端口，可重复指定')
     parser.add_argument('--gazebo-url', help='已运行的 ROS/Gazebo 调度接口，例如 http://127.0.0.1:8866')
     parser.add_argument('--lightweight', action='store_true', help='启用控制台内置轻量仿真执行端')
     parser.add_argument('--resume-sim', action='store_true', help='从一致的轻量仿真检查点接续')
@@ -337,6 +358,17 @@ def main():
     port = PORTS[args.mode] if args.port is None else args.port
     if port == PORTS[other] or not 1 <= port <= 65535:
         parser.error('端口无效或为另一部署的默认端口')
+    if args.debug_target and args.mode != 'field':
+        parser.error('--debug-target 仅用于实车部署')
+    debug_targets = {}
+    for identity, value in args.debug_target:
+        if not value.isascii() or not value.isdecimal() or len(value) > 5:
+            parser.error('调试转发端口无效')
+        local_port = int(value)
+        if (not 1 <= local_port <= 65535 or local_port == port or local_port in debug_targets.values()
+                or not 1 <= len(identity) <= 120 or identity != identity.strip() or identity in debug_targets):
+            parser.error('每辆调试车辆须使用唯一的登记编号和本机转发端口')
+        debug_targets[identity] = local_port
     profile = 'lightweight' if args.lightweight else args.mode
     default_file = (f'forklift-cross-100-{args.fleet_benchmark_seed}.sqlite3' if args.fleet_benchmark_seed is not None
                     else f'shared-{args.shared_vehicles}.sqlite3' if args.shared_vehicles else 'console.sqlite3')
@@ -372,7 +404,7 @@ def main():
 
             server.dispatch = Dispatch(db_path, None, local_executor=False)
             server.fleet = server.telemetry = None
-            server.vehicles = FieldVehicles(server.dispatch)
+            server.vehicles = FieldVehicles(server.dispatch, debug_targets)
     except (OSError, sqlite3.Error, ValueError) as error:
         server.server_close()
         parser.error(str(error))

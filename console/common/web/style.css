@@ -208,6 +208,8 @@ tr:last-child td { border-bottom: 0; }
 .debug-card, .debug-pose, .debug-motion form { display: grid; gap: 10px; }
 .debug-actions { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
 .debug-actions button { white-space: normal; }
+body[data-mode="field"] [data-debug-action] { touch-action: none; user-select: none; }
+.debug-actions [data-holding] { outline: 2px solid var(--blue-dark); outline-offset: 2px; }
 .debug-start { color: #14634e; background: #e5f7ef; border-color: #aadcc7; }
 .debug-warning { color: #825015; background: #fff3df; border-color: #edc98f; }
 .debug-stop { color: #a42c32; background: #fff0f1; border-color: #ecb3ba; }
