@@ -285,6 +285,7 @@ function poll() {
     $('connection').classList.remove('teal');
     document.body.classList.add('service-offline');
     if (activePage === 'vehicle-debug') {
+      releaseDebugHold();
       $('debug-workspace').hidden = true;
       $('debug-status').textContent = '无法读取车况，等待重新连接。';
       $('debug-status').hidden = false;

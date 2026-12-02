@@ -44,18 +44,19 @@
 
     <section class="panel panel-body debug-card" data-views="control">
       <h2>基础运动控制</h2>
+      <p id="debug-control-status" role="status" hidden>正在核对车端调试网关…</p>
       <fieldset class="debug-motion debug-open-loop">
         <legend>开环运动</legend>
         <form>
-          <label>运行速度 (m/s)<input type="number" name="speed_mps" min="0" step="0.01" value="0.20" required></label>
-          <div class="debug-actions"><button class="primary">前进</button><button class="primary">后退</button></div>
+          <label>运行速度 (m/s)<input type="number" name="linear_mps" min="0.01" max="0.30" step="0.01" value="0.10" required></label>
+          <div class="debug-actions"><button class="primary" data-debug-action="forward">前进</button><button class="primary" data-debug-action="reverse">后退</button></div>
         </form>
         <form>
           <div class="debug-params">
-            <label>线速度 (m/s)<input type="number" name="linear_mps" step="0.01" value="0.00" required></label>
-            <label>角速度 (rad/s)<input type="number" name="angular_rad_s" step="0.01" value="0.00" required></label>
+            <label>线速度 (m/s)<input type="number" name="linear_mps" min="0.01" max="0.30" step="0.01" value="0.10" required></label>
+            <label>角速度 (rad/s)<input type="number" name="angular_rad_s" min="0.01" max="0.50" step="0.01" value="0.10" required></label>
           </div>
-          <div class="debug-actions"><button class="primary">左转</button><button class="primary">右转</button></div>
+          <div class="debug-actions"><button class="primary" data-debug-action="left">左转</button><button class="primary" data-debug-action="right">右转</button></div>
         </form>
       </fieldset>
       <!-- 表单字段名标出单位。停止按钮绕过参数校验，独立触发对应的停止操作。 -->
@@ -85,7 +86,8 @@
         </form>
       </fieldset>
       <h3>货叉控制</h3>
-      <form class="debug-actions"><button>货叉提升</button><button>货叉下降</button></form>
+      <form class="debug-actions"><button data-debug-action="raise">货叉提升</button><button data-debug-action="lower">货叉下降</button></form>
+      <button id="debug-halt" type="button" class="debug-stop" hidden>停止调试运动与货叉</button>
     </section>
 
     <section class="panel debug-map" data-views="control maps position">

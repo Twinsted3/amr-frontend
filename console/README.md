@@ -26,3 +26,32 @@ Gazebo 仿真版在「车队运行」连接 Ubuntu 的 ROS 调度服务。该服
 | `common/` | 页面框架、地图编辑器与地图库、SQLite 车辆登记和车况解析 |
 
 要改实车专用页面，优先在 `field/web/` 下修改。已共用的页面、外壳和静态样式可在对应模式的 `web/` 放同名文件覆盖。新增实车导航和脚本入口在 `field/pages.py` 登记。改动公共模板或 API 时，启动两个模式复核。
+
+## 实车调试
+
+实车车辆详情收到登记编号匹配的在线车况后，可进入调试模式。登记的 `19301` 端口只用于车况。调试指令经本机控制台、SSH 转发和车端 ROS 2 网关，发送到诺达佳底盘的 `/cmd_vel`（`TwistStamped`）和 `/nuodajia/fork_command`（`Int8`）。
+
+1. 将 `field/vehicle_gateway.py` 放到车端。在与 `nuodajia_ros_bridge` 同用户、同 ROS 2 Kilted 环境、同 `ROS_DOMAIN_ID` 的终端运行。`FIELD-01` 替换为控制台的精确登记编号，ROS 发现范围可继续使用 `LOCALHOST`。
+
+   ```bash
+   python3 vehicle_gateway.py --vehicle-id FIELD-01
+   ```
+
+2. 在控制台电脑打开 SSH 转发。示例使用车端账号 `amr` 和主机名 `amr-car`，按实车地址替换。车端和电脑上的转发端口均只监听本机。
+
+   ```powershell
+   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18767:127.0.0.1:8767 amr@amr-car
+   ```
+
+3. 保持转发连接，在 `console` 目录启动实车控制台。调试多台车时，为每台车建立独立转发并重复指定 `--debug-target 车辆编号 本机端口`。
+
+   ```powershell
+   python app.py --mode field --debug-target FIELD-01 18767 --open-browser
+   ```
+
+按住「前进」「后退」「左转」「右转」「货叉提升」「货叉下降」执行，支持鼠标、触屏以及聚焦按钮后按住空格或回车。松手、失焦、离开调试页签时请求停止。车端每 50 ms 更新指令，超过 400 ms 未收到续约即发零值，底盘节点自身的命令超时继续生效。每辆车同时只接受一项调试操作。另有「停止调试运动与货叉」按钮，用于结束该网关当前的输出。
+
+- 直行默认速度 `0.10 m/s`，速度上限 `0.30 m/s`。转向为前进转弯，角速度上限 `0.50 rad/s`。现场确认左转对应的角速度符号后，启动车端网关时加 `--left-angular-sign 1` 或 `--left-angular-sign -1`。
+- 货叉需要 `nuodajia_ros_bridge` 启动时启用 `fork_control_enabled:=true`，只支持持续举升、下降与停止。网关根据底盘诊断、ROS 订阅和指令发布者判断是否能开始，发现其他行驶或升降发布者时禁用调试输出。
+- 可先按 `nuodajia_control/README.md` 使用 `hardware_enabled:=false` 核对转发及车端身份。此时页面应显示底盘未就绪。实际使能和首次转向、货叉试验按底盘说明在现场执行，使用独立急停。页面上的停止按钮只停止调试网关的运动请求。
+- 扫图、重定位、自动充电、闭环导航运动和原车控制权接口仍待接入。仿真调试页继续提供预览。

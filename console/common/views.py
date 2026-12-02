@@ -49,7 +49,8 @@ def find_page(path, mode='sim'):
         return PAGES[path], None
     debug = re.fullmatch(r'/vehicles/([1-9][0-9]{0,17})/debug', path)
     if debug:
-        return ('vehicle-debug', 'vehicles', '车辆调试', '调试操作仅在浏览器控制台打印功能标题。'), int(debug[1])
+        subtitle = '按住按钮控制底盘或货叉，松开即请求停止。' if mode == 'field' else '预览操作仅在浏览器控制台打印功能标题。'
+        return ('vehicle-debug', 'vehicles', '车辆调试', subtitle), int(debug[1])
     match = re.fullmatch(r'/(maps|tasks|vehicles)/([1-9][0-9]{0,17})', path)
     if match:
         if match[1] == 'tasks':

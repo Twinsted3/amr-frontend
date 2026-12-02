@@ -1,12 +1,16 @@
 from contextlib import closing
 from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+import json
 from threading import Thread
 import unittest
+from uuid import uuid4
 
 from app import ConsoleServer, Handler
 from common.dispatch import Dispatch
 from common.telemetry import Telemetry
 from common.views import NOT_FOUND, find_page, render_page, web_asset
+from field.vehicle_gateway import GatewayHandler, JogControl
 from field.vehicles import FieldVehicles
 
 
@@ -60,3 +64,98 @@ class VehicleDebugTest(unittest.TestCase):
         self.assertIn(f'href="{detail}">退出调试', page)
         feed.last_seen -= 4
         self.assertEqual(get(debug)[:2], (302, detail))
+
+    def test_field_control_relay_and_lease(self):
+        def serve(server):
+            worker = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+            worker.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(worker.join)
+            self.addCleanup(server.shutdown)
+
+        now = 10.0
+        samples = []
+        gateway = ThreadingHTTPServer(('127.0.0.1', 0), GatewayHandler)
+        gateway.control = JogControl('FIELD-01', -1, lambda *sample: samples.append(sample), lambda: now)
+        serve(gateway)
+        server = ConsoleServer(('127.0.0.1', 0), Handler)
+        server.mode, server.fleet = 'field', None
+        server.dispatch = Dispatch(':memory:', None, local_executor=False)
+        self.addCleanup(server.dispatch.db.close)
+        server.vehicles = FieldVehicles(server.dispatch, {'FIELD-01': gateway.server_port, 'FIELD-02': gateway.server_port})
+        serve(server)
+
+        def register(identity, host):
+            profile = server.vehicles.add(dict(vehicle_id=identity, name='叉车', host=host, port=19301))
+            record = profile['id']
+            feed = server.vehicles.feeds[record] = Telemetry()
+            feed.mode = 'tcp'
+            feed.publish(feed.stop, vehicle={'vehicle_id': identity}, status='接收中')
+            return record, feed
+
+        def request(body=None, *, target=None):
+            with closing(HTTPConnection('127.0.0.1', server.server_port, timeout=2)) as client:
+                client.request('GET' if body is None else 'POST',
+                               f'/api/vehicles/{record if target is None else target}/debug-control',
+                               None if body is None else json.dumps(body), {'Content-Type': 'application/json'})
+                response = client.getresponse()
+                return response.status, json.loads(response.read())
+
+        record, feed = register('FIELD-01', '192.168.1.10')
+        wrong_record, _ = register('FIELD-02', '192.168.1.11')
+        unconfigured, _ = register('FIELD-03', '192.168.1.12')
+        control = gateway.control
+        control.step('', False)
+        token, other = str(uuid4()), str(uuid4())
+        start = dict(operation='start', action='forward', token=token, linear_mps=0.1)
+        renew = dict(operation='renew', token=token)
+        release = dict(operation='release', token=token)
+
+        self.assertEqual(request(start, target=unconfigured)[0], 503)
+        self.assertEqual(request(dict(start, vehicle_id='FIELD-01'), target=wrong_record)[0], 409)
+        self.assertEqual(request(dict(start, linear_mps=0.31))[0], 400)
+        self.assertEqual(request(dict(start, action='raise'))[0], 409)
+        self.assertTrue(request()[1]['fork_error'])
+        self.assertEqual(request(start)[0], 200)
+        control.step('', False)
+        self.assertEqual(samples, [])  # A press released before the start acknowledgement cannot move.
+        self.assertEqual(request(release)[0], 200)
+        self.assertEqual(request(renew)[0], 409)
+
+        for action, expected in (
+            ('forward', (0.1, 0.0, 0)), ('reverse', (-0.1, 0.0, 0)),
+            ('left', (0.1, -0.1, 0)), ('right', (0.1, 0.1, 0)),
+            ('raise', (0.0, 0.0, 1)), ('lower', (0.0, 0.0, -1)),
+        ):
+            with self.subTest(action=action):
+                control.step('', True)
+                self.assertEqual(request(dict(start, action=action, angular_rad_s=0.1))[0], 200)
+                self.assertEqual(request(dict(start, token=other))[0], 409)
+                self.assertEqual(request(renew)[0], 200)
+                control.step('', True)
+                self.assertEqual(samples[-1], expected)
+                self.assertEqual(request(release)[0], 200)
+                control.step('', True)
+                self.assertEqual(samples[-1], (0.0, 0.0, 0))
+
+        self.assertEqual(request(start)[0], 200)
+        self.assertEqual(request(renew)[0], 200)
+        control.step('', True)
+        now += 0.2
+        control.step('', True)
+        now += 0.21
+        control.step('', True)
+        self.assertEqual(samples[-1], (0.0, 0.0, 0))
+        self.assertEqual(request(renew)[0], 409)
+
+        self.assertEqual(request(start)[0], 200)
+        self.assertEqual(request(renew)[0], 200)
+        control.step('', True)
+        feed.last_seen -= 4
+        self.assertEqual(request(renew)[0], 409)
+        self.assertEqual(request({'operation': 'halt'})[0], 200)
+        control.step('', True)
+        self.assertEqual(samples[-1], (0.0, 0.0, 0))
+        server.mode = 'sim'
+        self.assertEqual(request()[0], 404)
+        self.assertEqual(request(start)[0], 404)
