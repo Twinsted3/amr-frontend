@@ -137,14 +137,18 @@ def cross_warehouse(seed=22):
         stops.yield_bays | {'LOCK_Y', 'LOCK_Z'}, stops.no_stop_stations), phases
 
 
-def prepare_forklifts(execution, *, optimized=True):
+def configure_forklift_profiles(fleet):
     """Nominal manufacturer profile; site dwell and energy remain adjustable."""
-    for name, vehicle in execution.fleet.robots.items():
+    for vehicle in fleet.robots.values():
         vehicle.model = 'SFL-CDD20-Y'
         vehicle.payload_kg = 2000
         vehicle.performance = {'empty_speed_mps': .90, 'loaded_speed_mps': .70,
                                'empty_soc_per_m': .00020, 'loaded_soc_per_m': .00034,
                                'handling_s': 18.}
+
+
+def prepare_forklifts(execution, *, optimized=True):
+    configure_forklift_profiles(execution.fleet)
     execution.rolling_admission = True
     initial_soc = {f'SIM-{number:03d}': (.12, .15, .18, .23)[step % 4]
                    for step, number in enumerate(INITIAL_LOW)}

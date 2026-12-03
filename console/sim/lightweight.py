@@ -336,7 +336,8 @@ class LightweightFleet:
             state = engine.fleet.snapshot()
             state.update(telemetry={name: {'pose': pose, 'soc': engine.soc[name]}
                                     for name, pose in engine.poses().items()},
-                         traffic={'active': {name: {'nodes': segment.nodes, 'protective_stop': segment.stopped_tick is not None,
+                         traffic={'active': {name: {'nodes': segment.nodes, 'remaining_points': engine.display_remaining(segment),
+                                                    'protective_stop': segment.stopped_tick is not None,
                                                     'grant_id': segment.grant_id, 'grant_sequence': segment.grant_sequence}
                                                          for name, segment in engine.active.items()},
                                   'waiting': dict(engine.waiting),

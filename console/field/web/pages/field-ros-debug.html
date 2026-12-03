@@ -1,0 +1,49 @@
+<article class="vehicle-console-head" aria-label="调度诊断详情">
+  <div class="vehicle-console-identity">
+    <span class="vehicle-console-mark" aria-hidden="true"><svg><use href="#icon-ros-vehicle"/></svg></span>
+    <div><p class="vehicle-console-caption">当前调度车辆 <span id="field-source">正在读取</span></p><h2 id="field-vehicle-id">尚未确认</h2></div>
+    <span id="field-vehicle-online" class="badge vehicle-live-badge">读取中</span>
+  </div>
+  <a class="button" href="/vehicles">返回车辆管理</a>
+</article>
+
+<div class="vehicle-console-tiles" aria-label="调度状态">
+  <div class="vehicle-console-tile"><span>地图定位</span><strong id="field-vehicle-localization">待确认</strong></div>
+  <div class="vehicle-console-tile"><span>底盘停稳</span><strong id="field-vehicle-motion">待确认</strong></div>
+  <div class="vehicle-console-tile"><span>导航接口</span><strong id="field-vehicle-navigation">待确认</strong></div>
+  <div class="vehicle-console-tile"><span>已确认地图</span><strong id="field-active-map">待确认</strong><small id="vehicle-current-warehouse"></small></div>
+</div>
+
+<div class="vehicle-detail-grid">
+  <article class="panel vehicle-permissions">
+    <div class="panel-head"><h2>下发条件</h2></div>
+    <div class="panel-body">
+      <div id="field-ros-capabilities" class="vehicle-capabilities"><p>正在读取控制与任务状态。</p></div>
+      <div class="actions vehicle-detail-actions">
+        <a href="/tasks" id="vehicle-dispatch-link" class="button primary" hidden>进入到站任务</a>
+        <a href="/tasks" id="vehicle-task-link" class="button" hidden>查看任务与回执</a>
+        <a href="/maps" class="button">地图管理</a>
+      </div>
+    </div>
+  </article>
+  <article class="panel">
+    <div class="panel-head"><h2>位置与运动反馈</h2></div>
+    <div id="field-vehicle-pose" class="panel-body"><p>正在读取定位。</p></div>
+  </article>
+  <article class="panel">
+    <div class="panel-head"><h2>驱动与安全状态</h2></div>
+    <div id="field-driver-state" class="panel-body"><p>正在读取诊断。</p></div>
+  </article>
+  <details class="panel vehicle-console-details">
+    <summary>连接及端点配置</summary>
+    <div id="field-vehicle-binding" class="panel-body"><p>正在读取连接配置。</p></div>
+  </details>
+</div>
+
+<article class="panel vehicle-safety-note">
+  <div class="panel-head"><h2>现场动作</h2></div>
+  <div class="panel-body">
+    <p><strong>取消任务</strong>从任务详情发起，车端回报停稳后才结束任务。急停和复位由车端独立安全链负责。</p>
+    <p><strong>手动调试</strong>在已登记车辆的详情进入，具体操作权限由部署模式和车端网关决定。</p>
+  </div>
+</article>

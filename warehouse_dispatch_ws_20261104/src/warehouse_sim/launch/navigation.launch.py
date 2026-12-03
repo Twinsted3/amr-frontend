@@ -9,6 +9,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.descriptions import ParameterFile
 from nav2_common.launch import RewrittenYaml
+from warehouse_sim.ap13_scene import selected_scene
 
 
 def _start(context):
@@ -17,6 +18,7 @@ def _start(context):
         raise ValueError('robots must be between 1 and 10')
     share = get_package_share_directory('warehouse_sim')
     map_path = LaunchConfiguration('map').perform(context)
+    fixture = selected_scene()
     groups = []
     for index in range(count):
         robot_id = f'agv{index + 1:02d}'
@@ -27,13 +29,20 @@ def _start(context):
         remaps = [('/tf', 'tf'), ('/tf_static', 'tf_static')]
         common = {'namespace': robot_id, 'parameters': [params, {'use_sim_time': True}],
                   'remappings': remaps, 'output': 'screen'}
+        localization_params = list(common['parameters'])
+        controller_params = list(common['parameters'])
+        if fixture:
+            x, y, yaw = fixture['spawns'][index]
+            localization_params.append({'initial_pose.x': x, 'initial_pose.y': y, 'initial_pose.yaw': yaw})
+            controller_params.append({'FollowPath.allow_reversing': True, 'FollowPath.use_rotate_to_heading': False})
         nodes = [
             Node(package='nav2_map_server', executable='map_server',
                  name='map_server', **{**common, 'parameters': [
                      params, {'use_sim_time': True, 'yaml_filename': map_path}]}),
-            Node(package='nav2_amcl', executable='amcl', name='amcl', **common),
+            Node(package='nav2_amcl', executable='amcl', name='amcl', **{**common, 'parameters': localization_params}),
             Node(package='nav2_controller', executable='controller_server',
-                 name='controller_server', **{**common,'remappings':remaps+[('cmd_vel','cmd_vel_nav')]}),
+                 name='controller_server', **{**common,'parameters':controller_params,
+                                                'remappings':remaps+[('cmd_vel','cmd_vel_nav')]}),
             TimerAction(period=2.0, actions=[Node(
                  package='nav2_lifecycle_manager', executable='lifecycle_manager',
                  name='lifecycle_manager', namespace=robot_id, output='screen',

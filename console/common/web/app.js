@@ -2,9 +2,8 @@ const $ = id => document.getElementById(id);
 const activePage = document.body.dataset.view;
 const isSimulation = document.body.dataset.mode === 'sim';
 const recordId = Number(document.body.dataset.record);
-const sourceLabels = {sample: '历史样本', replay: '历史回放', sample_tcp:'历史数据模拟 · TCP · 1条/秒', fork_sample_tcp: '货叉升降模拟 · TCP · 1条/秒', tcp: '现场推送', stopped: '已断开'};
+const sourceLabels = {sample: '历史样本', replay: '历史回放', sample_tcp:'历史数据模拟 · TCP · 1条/秒', fork_sample_tcp: '货叉升降模拟 · TCP · 1条/秒', tcp: '现场推送', ros2: 'ROS 2', stopped: '已断开'};
 const isTcpSimulation = mode => mode === 'sample_tcp' || mode === 'fork_sample_tcp';
-const isTcpConnection = mode => mode === 'tcp' || isTcpSimulation(mode);
 const canvas = $('map-canvas');
 const context = canvas?.getContext('2d');
 const view = {zoom: 1, x: 0, y: 0};
@@ -80,11 +79,20 @@ function battery(vehicle) {
 }
 
 function telemetryText(telemetry) {
+  if (telemetry.mode === 'ros2') {
+    const age = Number.isFinite(telemetry.age_seconds) ? ` · 距最近反馈 ${telemetry.age_seconds.toFixed(1)} 秒` : '';
+    return `${telemetry.status || feedStatus(telemetry)}${age}`;
+  }
   const status = telemetry.mode === 'tcp' ? feedStatus(telemetry) : telemetry.status;
   return `${status} · 已接收 ${telemetry.frame_count ?? 0} 帧${telemetry.age_seconds == null ? '' : ` · 距最近接收 ${telemetry.age_seconds} 秒`}`;
 }
 
 function feedStatus(feed) {
+  if (feed?.mode === 'ros2') {
+    if (feed.online) return '在线';
+    if (!feed.connected) return '已登记';
+    return Number.isFinite(feed.age_seconds) ? '反馈过期' : '等待反馈';
+  }
   if (isTcpSimulation(feed?.mode)) {
     const label = feed.mode === 'fork_sample_tcp' ? '货叉升降模拟' : '历史模拟';
     return `${label} · ${feed.stream_active ? '接收中' : '等待车况'}`;
@@ -94,54 +102,55 @@ function feedStatus(feed) {
   return '已登记';
 }
 
-function vehicleDebugLink(profile) {
-  // online 由车况接收器在编号匹配且最近 3 秒内收到实车 TCP 报文时置位。
-  if (!profile || (!isSimulation && !profile.telemetry?.online)) return '';
-  return `<a class="button primary vehicle-debug-link" href="/vehicles/${profile.id}/debug">进入调试模式</a>`;
+function displayMeasure(value, digits = 3) {
+  return Number.isFinite(value) ? value.toFixed(digits) : '未上报';
 }
 
-function renderVehicles() {
-  const realRows = snapshot.vehicles.map(item => {
-    const feed = item.telemetry;
-    const connected = isTcpConnection(feed?.mode);
-    return `<tr><td><a class="record-link" href="/vehicles/${item.id}">${escape(item.name)}</a><br><small>${escape(item.vehicle_id)}</small></td>
-      <td><span class="badge">${isSimulation ? '历史样本' : '实车'}</span></td><td><span class="badge ${feed?.online ? 'teal' : ''}">${feedStatus(feed)}</span>
-      ${feed ? `<br><small>${escape(telemetryText(feed))}</small>` : ''}</td>
-      <td>状态监控</td><td><div class="row-actions"><a class="button" href="/vehicles/${item.id}">详情</a>
-        ${vehicleDebugLink(item)}
-        <button type="button" data-vehicle-command="${connected ? 'disconnect' : 'connect'}" data-id="${item.id}">${connected ? '断开' : '连接'}</button></div></td></tr>`;
-  });
-  setMarkup($('registered-vehicles'), table(['车辆', '来源', '车况连接', '调度状态', '操作'],
-    [...(isSimulation ? simulationRows() : []), ...realRows], '暂无车辆'));
+function forkHeightSource(vehicle) {
+  if (reportedBoolean(vehicle.height_calibration_confirmed) === true) return '本车已标定';
+  if (vehicle.height_scale_source === 'vendor_reference_unmeasured') return '原厂参考换算，尚未实测标定';
+  if (reportedBoolean(vehicle.height_calibration_confirmed) === false) return '尚未实测标定';
+  return '未上报';
 }
 
-function renderVehicleRecord() {
-  const profile = snapshot.vehicles.find(item => item.id === recordId);
-  setMarkup($('vehicle-debug-entry'), vehicleDebugLink(profile));
-  if (!profile) return;
-  const feed = profile.telemetry;
-  $('vehicle-record-name').textContent = profile.name;
-  $('vehicle-record-address').textContent = isSimulation ? profile.vehicle_id : `${profile.vehicle_id} · ${profile.host}:${profile.port}`;
-  const badge = $('vehicle-record-status');
-  badge.textContent = feedStatus(feed);
-  badge.classList.toggle('teal', Boolean(feed?.online));
-  const button = $('vehicle-record-connection');
-  const connected = isTcpConnection(feed?.mode);
-  if ($('vehicle-connect-mode')) {
-    $('vehicle-connect-mode').disabled=connected;
-    if (connected) $('vehicle-connect-mode').value=feed.mode;
-  }
-  button.dataset.id = profile.id;
-  button.dataset.vehicleCommand = connected ? 'disconnect' : 'connect';
-  button.textContent = connected ? '断开' : '连接';
-  button.disabled = false;
-  $('vehicle-record-remove').disabled = false;
-  $('vehicle-remove-submit').dataset.id = profile.id;
-  renderVehicleStatus(feed ?? {status: '车辆已登记'});
+function renderRosVehicleStatus(telemetry, vehicle) {
+  const diagnostics = vehicle.diagnostics ?? {};
+  const groups = [
+    ['连接', [
+      ['车辆编号', vehicle.vehicle_id], ['数据来源', telemetry.simulated ? 'Gazebo 仿真 · ROS 2' : 'ROS 2'],
+      ['ROS 命名空间', vehicle.ros_namespace], ['连接状态', feedStatus(telemetry)],
+      ['距最近反馈（秒）', displayMeasure(telemetry.age_seconds, 1)],
+      ...(!telemetry.online && telemetry.status ? [['反馈说明', telemetry.status]] : []),
+    ]],
+    ['里程计', [
+      ['坐标系', vehicle.odom_frame ?? vehicle.odom?.frame_id],
+      ['X（米）', displayMeasure(vehicle.x)], ['Y（米）', displayMeasure(vehicle.y)],
+      ['朝向（弧度）', displayMeasure(vehicle.angle)], ['线速度（米/秒）', displayMeasure(vehicle.vx)],
+      ['角速度（弧度/秒）', displayMeasure(vehicle.w)],
+    ]],
+    ['驱动诊断', [
+      ['驱动已启动', vehicleStatus(reportedBoolean(diagnostics.driver_started))],
+      ['电机就绪', vehicleStatus(reportedBoolean(diagnostics.motor_ready))],
+      ['车端终停已锁定', vehicleStatus(reportedBoolean(diagnostics.terminal_stop))],
+      ['ZAPI 错误码', diagnostics.zapi_error_code_decimal], ['BUKE 错误码', diagnostics.buke_error_code_decimal],
+    ]],
+    ['货叉', [
+      ['相对高度（米）', displayMeasure(vehicle.fork_height_relative_m)], ['参考坐标', vehicle.fork_height_frame],
+      ['高度标定', telemetry.simulated ? '仿真关节反馈' : forkHeightSource(vehicle)],
+      ['自动定高状态（只读）', vehicle.fork_auto_state ?? '未上报'],
+    ]],
+  ];
+  setMarkup($('vehicle-status-body'), `<div class="record-groups">${groups.map(([title, pairs]) =>
+    `<div class="record-group"><h3>${title}</h3>${fields(pairs)}</div>`).join('')}</div>
+    <details class="subnote"><summary>ROS 2 原始诊断</summary><pre class="raw-data">${escape(JSON.stringify(diagnostics, null, 2))}</pre></details>`);
 }
 
 function renderVehicleStatus(telemetry) {
   const vehicle = telemetry.vehicle;
+  if (telemetry.mode === 'ros2' && vehicle) {
+    renderRosVehicleStatus(telemetry, vehicle);
+    return;
+  }
   if (!vehicle) {
     setMarkup($('vehicle-status-body'), `<p>${escape(telemetryText(telemetry))}</p>`);
     return;
@@ -193,32 +202,28 @@ function renderVehicleStatus(telemetry) {
 
 function render() {
   if (!snapshot) return;
-  if (activePage === 'vehicles') renderVehicles();
-  if (activePage === 'vehicle-detail') renderVehicleRecord();
+  if ($('overview-running-map')) {
+    const running = snapshot.maps.find(map => map.id === snapshot.running_map_id);
+    $('overview-running-map').textContent = running?.name ?? '未启用';
+  }
+  if (activePage === 'vehicles') window.renderManagedVehicles?.();
   if (activePage === 'vehicle-debug') renderVehicleDebug(snapshot.vehicles.find(item => item.id === recordId));
   if (activePage === 'telemetry') {
     $('telemetry-health').textContent = telemetryText(snapshot.telemetry);
     $('vehicle-detail-source').textContent = sourceLabels[snapshot.telemetry.mode];
     renderVehicleStatus(snapshot.telemetry);
   }
-  if (activePage === 'maps') {
-    const canDeleteMap = snapshot.map_capabilities?.archive === true;
-    const running = snapshot.running_map_id;
-    const selected = running ?? snapshot.preview_map_id;
-    $('map-service-version').hidden = canDeleteMap;
-    setMarkup($('map-list'), table(['编号', '地图名称', '状态', '操作'], snapshot.maps.map(map =>
-      `<tr><td>#${map.id}</td><td><a class="record-link" href="/maps/${map.id}">${escape(map.name)}</a></td>
-      <td><span class="badge ${map.id === selected ? 'teal' : ''}">${map.id === selected ? (running ? '运行中' : '使用中') : '已导入'}</span></td>
-      <td><div class="row-actions"><a class="button" href="/maps/${map.id}">预览</a><button data-map="${map.id}" ${map.id === selected ? 'disabled' : ''}>${running ? '应用' : '使用'}</button><a class="button" href="/api/maps/${map.id}/file" download>下载</a><a class="button" href="/map-editor?id=${map.id}">编辑</a><button data-delete-map="${map.id}" ${!canDeleteMap || selected === map.id || snapshot.preview_map_id === map.id ? 'disabled' : ''}>删除</button></div></td></tr>`)));
-  }
+  if (activePage === 'maps') renderMaps();
   if (activePage === 'overview' && geometry) drawMap();
   if (activePage === 'map-detail' && geometry) {
-    const running = snapshot.running_map_id;
+    const running = isSimulation ? snapshot.running_map_id : null;
     const enabled = recordId === (running ?? snapshot.preview_map_id);
-    $('map-detail-status').textContent = enabled ? (running ? '运行中' : '使用中') : '已导入';
-    $('map-enable').textContent = running ? '应用到仿真' : '使用';
-    $('map-detail-status').classList.toggle('teal', enabled);
-    $('map-enable').disabled = enabled;
+    const applied = !isSimulation && recordId === snapshot.active_map_id;
+    $('map-detail-status').textContent = isSimulation ? (enabled ? (running ? '运行中' : '使用中') : '已导入') :
+      [applied ? '调度生效' : '', enabled ? '浏览器预览' : ''].filter(Boolean).join(' · ') || '已导入';
+    $('map-enable').textContent = isSimulation ? (snapshot.map_application ? '应用到仿真' : '使用') : '设为浏览器预览';
+    $('map-detail-status').classList.toggle('teal', applied || (isSimulation && enabled));
+    $('map-enable').disabled = enabled && (!snapshot.map_application || Boolean(running));
     setMarkup($('map-detail-stats'), fields([['地图版本', `#${recordId}`],
       ['站点', Object.keys(geometry.stations).length], ['路径', geometry.edges.length], ['底图点', geometry.background.length]]));
     drawMap();
@@ -227,7 +232,7 @@ function render() {
 }
 
 async function refresh() {
-  if (['fleet','fleet-task','tasks','task-new','task-edit','field-tasks','not-found'].includes(activePage)) {
+  if (['fleet','fleet-task','tasks','task-new','task-edit','field-tasks','field-ros-debug','not-found'].includes(activePage)) {
     await request('/api/health');
   } else if (activePage === 'sim-vehicle') {
     await refreshSimulation();
@@ -262,7 +267,7 @@ async function refresh() {
       editor.hidden = false;
       $('editor-status').textContent = `正在编辑地图 #${id}，保存将创建新版本。`;
     }
-    if (canvas && mapId !== null && loadedMap !== mapId) {
+    if (canvas && activePage !== 'vehicle-debug' && mapId !== null && loadedMap !== mapId) {
       geometry = await request(`/api/maps/${mapId}`);
       loadedMap = mapId;
       snapshot = current;
@@ -284,12 +289,7 @@ function poll() {
     $('connection').textContent = '服务连接中断';
     $('connection').classList.remove('teal');
     document.body.classList.add('service-offline');
-    if (activePage === 'vehicle-debug') {
-      releaseDebugHold();
-      $('debug-workspace').hidden = true;
-      $('debug-status').textContent = '无法读取车况，等待重新连接。';
-      $('debug-status').hidden = false;
-    }
+    if (activePage === 'vehicle-debug') handleDebugServiceOffline();
   });
   return refreshResult;
 }
@@ -309,7 +309,10 @@ async function perform(work, message) {
   }
 }
 
-function drawMap() {
+function drawMap(paintOverlay) {
+  const palette = paintOverlay
+    ? {grid: '#f0f2f5', background: '#a0acb8', path: '#7c98ae', arrow: '#5e7f98', station: '#409eff', label: '#445669'}
+    : {grid: '#1d2a35', background: '#536d7b', path: '#53718b', arrow: '#8aa9c5', station: '#64aaf5', label: '#c4d8e9'};
   if (!geometry || !context || canvas.clientWidth <= 60 || canvas.clientHeight <= 60) return;
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
@@ -333,11 +336,15 @@ function drawMap() {
   include(Object.values(geometry.stations));
   include(geometry.background);
   for (const edge of geometry.edges) include(edge.points);
+  for (const [x, y, w, h] of geometry.obstacles ?? []) {
+    include([[x - w / 2, y - h / 2], [x + w / 2, y + h / 2]]);
+  }
+  if (!Number.isFinite(minX)) return;
   const scale = view.zoom * Math.min((width - 60) / Math.max(1, maxX-minX), (height - 60) / Math.max(1, maxY-minY));
   project = ([x, y]) => [width/2 + view.x + (x - (minX+maxX)/2)*scale,
     height/2 + view.y - (y - (minY+maxY)/2)*scale];
   const gridSize = scale * Math.pow(10, Math.ceil(Math.log10(28/scale)));
-  context.strokeStyle = '#1d2a35';
+  context.strokeStyle = palette.grid;
   context.lineWidth = 1;
   context.beginPath();
   const [ox, oy] = project([0, 0]);
@@ -350,8 +357,13 @@ function drawMap() {
     context.lineTo(width, y);
   }
   context.stroke();
-  context.fillStyle = '#536d7b';
+  context.fillStyle = palette.background;
   for (const point of geometry.background) context.fillRect(...project(point), 1.5, 1.5);
+  context.fillStyle = '#dce3e9';
+  for (const [x, y, w, h] of geometry.obstacles ?? []) {
+    const [left, top] = project([x - w / 2, y + h / 2]);
+    context.fillRect(left, top, w * scale, h * scale);
+  }
   function line(points, color, thickness) {
     context.beginPath();
     context.moveTo(...project(points[0]));
@@ -361,7 +373,7 @@ function drawMap() {
     context.stroke();
   }
   for (const edge of geometry.edges) {
-    line(edge.points, '#53718b', 1.7);
+    line(edge.points, palette.path, 1.7);
     const middle = Math.floor((edge.points.length - 1) / 2);
     const [x, y] = project(edge.points[middle]);
     const [nextX, nextY] = project(edge.points[middle + 1]);
@@ -369,7 +381,7 @@ function drawMap() {
     context.save();
     context.translate(x + (nextX-x)*.57, y + (nextY-y)*.57);
     context.rotate(direction);
-    context.fillStyle = '#8aa9c5';
+    context.fillStyle = palette.arrow;
     context.beginPath();
     context.moveTo(4, 0);
     context.lineTo(-4, -3);
@@ -381,7 +393,7 @@ function drawMap() {
   const labelsDrawn = [];
   for (const [name, position] of stations) {
     const [x, y] = project(position);
-    context.fillStyle = '#64aaf5';
+    context.fillStyle = palette.station;
     context.beginPath();
     context.arc(x, y, 4, 0, Math.PI*2);
     context.fill();
@@ -390,14 +402,19 @@ function drawMap() {
       for (const [left, bottom] of [[x+7, y-6], [x+7, y+14], [x-w-5, y-6]]) {
         if (left < 4 || left+w > width-4 || bottom < 14 || bottom > height-4) continue;
         if (labelsDrawn.some(([l, b, size]) => left < l+size && l < left+w && Math.abs(b-bottom) < 13)) continue;
-        context.fillStyle = '#c4d8e9';
+        context.fillStyle = palette.label;
         context.fillText(name, left, bottom);
         labelsDrawn.push([left, bottom, w]);
         break;
       }
     }
   }
-  $('map-scale').textContent = `${Math.round(view.zoom * 100)}% · 悬停查看站点`;
+  const scaleText = Math.round(view.zoom * 100) + '%';
+  $('map-scale').textContent = paintOverlay ? scaleText : scaleText + ' · 悬停查看站点';
+  if (paintOverlay) {
+    paintOverlay({canvas, context, project});
+    return;
+  }
   if (activePage === 'map-detail') return;
   const feeds = [snapshot.telemetry, ...(snapshot.vehicles ?? []).map(item => item.telemetry)];
   const positions = new Map();
@@ -416,9 +433,43 @@ function drawMap() {
     context.fill();
     context.fillText(reported.vehicle_id, x + 9, y - 9);
   }
+  if (!isSimulation && activePage === 'overview') {
+    document.dispatchEvent(new CustomEvent('field-overview-draw', {
+      detail: {canvas, context, project},
+    }));
+  }
+}
+
+function drawMapVehicle({canvas, context, project}, pose, label, color = '#43ebd9', textColor = '#9df8ef') {
+  const [x, y] = project([pose.x, pose.y]);
+  if (x < 0 || x > canvas.clientWidth || y < 0 || y > canvas.clientHeight) return false;
+  context.save();
+  context.translate(x, y);
+  context.rotate(-pose.yaw);
+  context.beginPath();
+  context.moveTo(13, 0);
+  context.lineTo(-8, -8);
+  context.lineTo(-4, 0);
+  context.lineTo(-8, 8);
+  context.closePath();
+  context.fillStyle = color;
+  context.strokeStyle = '#102937';
+  context.lineWidth = 2;
+  context.fill();
+  context.stroke();
+  context.restore();
+  context.save();
+  context.fillStyle = textColor;
+  context.font = '600 13px Segoe UI, sans-serif';
+  const labelOffset = x > canvas.clientWidth / 2 ? -14 : 14;
+  context.textAlign = labelOffset < 0 ? 'right' : 'left';
+  context.fillText(label, x + labelOffset, y - 7);
+  context.restore();
+  return true;
 }
 
 function redrawMap() {
+  if (activePage === 'vehicle-debug' && geometry) drawMap(drawDebugPositionOverlay);
   if (activePage === 'overview' && snapshot) drawMap();
   if (activePage === 'map-detail') drawMap();
 }
@@ -426,7 +477,7 @@ function redrawMap() {
 document.addEventListener('click', event => {
   const button = event.target.closest('button');
   if (!button) return;
-  const {id, map, vehicleCommand} = button.dataset;
+  const {map} = button.dataset;
   if (button.dataset.deleteMap) {
     if (snapshot?.map_capabilities?.archive !== true) return;
     const target = snapshot.maps.find(item => String(item.id) === button.dataset.deleteMap);
@@ -434,62 +485,137 @@ document.addEventListener('click', event => {
       perform(() => request(`/api/maps/${target.id}/archive`, {}), '已从地图库移除地图');
     }
   }
-  if (map) perform(() => request(snapshot.running_map_id ? '/api/fleet/map-application' : '/api/map-selection',
-    {id: Number(map)}), snapshot.running_map_id ? '已应用仿真地图' : '已使用地图');
-  if (vehicleCommand) {
-    if (vehicleCommand === 'remove') {
-      perform(async () => {
-        await request(`/api/vehicles/${id}/remove`, {});
-        window.location.assign('/vehicles');
-      });
-      return;
-    }
-    perform(() => request(`/api/vehicles/${id}/${vehicleCommand}`, {
-      mode: $('vehicle-connect-mode')?.value ?? (isSimulation ? 'sample_tcp' : 'tcp'),
-    }),
-      vehicleCommand === 'connect' ? '正在接收车辆推送' : '已停止接收该车辆的推送');
+  if (map) selectMap(Number(map));
+});
+
+function formatMapCreatedAt(value) {
+  if (!value) return '—';
+  const time = new Date(value);
+  if (!Number.isFinite(time.getTime())) return '—';
+  const twoDigits = part => String(part).padStart(2, '0');
+  const date = [time.getFullYear(), twoDigits(time.getMonth() + 1), twoDigits(time.getDate())];
+  const clock = [time.getHours(), time.getMinutes(), time.getSeconds()].map(twoDigits);
+  return date.join('-') + ' ' + clock.join(':');
+}
+
+function renderMapStorage(map) {
+  if (!Number.isSafeInteger(map.id) || map.id <= 0) return '—';
+  const downloadPath = `/api/maps/${map.id}/file`;
+  if (map.storage_url !== downloadPath) return '—';
+  const label = `调度库 / 地图 #${map.id}`;
+  const title = escape(`下载 SMAP · ${location.origin}${downloadPath}`);
+  return `<a class="record-link" href="${downloadPath}" download title="${title}" aria-label="下载 SMAP · ${label}">${label}</a>`;
+}
+
+function renderMaps() {
+  const canDeleteMap = snapshot.map_capabilities?.archive === true;
+  const running = isSimulation ? snapshot.running_map_id : snapshot.active_map_id;
+  const preview = snapshot.preview_map_id;
+  const selected = isSimulation ? running ?? preview : preview;
+  const mapName = id => snapshot.maps.find(map => map.id === id)?.name ?? '—';
+  $('map-count').textContent = `共 ${snapshot.maps.length} 张地图`;
+  $('map-preview-current').textContent = mapName(preview);
+  if (isSimulation) $('map-running-current').textContent = mapName(running);
+  $('map-service-version').hidden = canDeleteMap;
+
+  const rows = snapshot.maps.map(map => {
+    const applied = map.id === running;
+    const selectedForPreview = map.id === preview;
+    const status = [
+      applied ? `<span class="map-tag map-tag-active">${isSimulation ? '运行中' : '调度生效'}</span>` : '',
+      selectedForPreview ? '<span class="map-tag map-tag-preview">浏览器预览</span>' : '',
+      map.scan_draft ? '<span class="map-tag map-tag-draft">待布站或连线</span>' : '',
+    ].filter(Boolean).join('');
+    const action = isSimulation ? (snapshot.map_application ? '应用' : '使用') : '设为预览';
+    const apply = isSimulation || map.scan_draft ? '' :
+      `<button type="button" class="map-button-success" data-field-map-apply="${map.id}" disabled>应用到导航</button>`;
+    const preserve = !canDeleteMap || map.id === selected || applied || selectedForPreview;
+    return `<tr><td><a class="record-link" href="/maps/${map.id}">${escape(map.name)}</a>
+      <div class="map-tags">${status || '<span class="map-tag">已导入</span>'}</div></td>
+      <td>${escape(map.version)}</td><td>${formatMapCreatedAt(map.created_at)}</td>
+      <td class="map-storage-address">${renderMapStorage(map)}</td>
+      <td><div class="row-actions">
+        <a class="button map-button-primary" href="/maps/${map.id}">预览</a>
+        <button type="button" class="map-button-success" data-map="${map.id}" ${map.id === selected && (!snapshot.map_application || running) ? 'disabled' : ''}>${action}</button>${apply}
+        <a class="button" href="/api/maps/${map.id}/file" download>下载</a>
+        <a class="button map-button-warning" href="/map-editor?id=${map.id}">编辑</a>
+        <button type="button" class="map-button-danger" data-delete-map="${map.id}" ${preserve ? 'disabled' : ''}>删除</button>
+      </div></td></tr>`;
+  });
+
+  const empty = '<tr><td colspan="5" class="map-list-empty">暂无地图</td></tr>';
+  setMarkup($('map-list'), `<div class="table-wrap">
+    <table aria-label="地图列表">
+      <colgroup><col class="map-col-name"><col class="map-col-version"><col class="map-col-time"><col><col class="map-col-actions"></colgroup>
+      <thead><tr><th scope="col">地图名称</th><th scope="col">版本</th><th scope="col">创建时间</th><th scope="col">存储地址</th><th scope="col">操作</th></tr></thead>
+      <tbody>${rows.join('') || empty}</tbody>
+    </table>
+  </div>`);
+  if (!isSimulation) document.dispatchEvent(new Event('field-map-list-rendered'));
+}
+
+function selectMap(id) {
+  const applyToFleet = isSimulation && snapshot.map_application === true;
+  perform(() => request(applyToFleet ? '/api/fleet/map-application' : '/api/map-selection', {id}),
+    applyToFleet ? '已应用仿真地图' : isSimulation ? '已使用地图' : '已设置浏览器预览地图');
+}
+
+$('map-enable')?.addEventListener('click', () => selectMap(recordId));
+
+const mapImportDialog = $('map-import-dialog');
+if (mapImportDialog) {
+  const open = $('map-import-open');
+  const headingActions = $('page-heading-actions');
+  const form = $('map-import');
+  const feedback = $('map-import-error');
+  const fileInput = $('map-file');
+  const submit = form.querySelector('[type="submit"]');
+  headingActions?.append(open);
+  open.addEventListener('click', () => mapImportDialog.showModal());
+  for (const close of form.querySelectorAll('.map-dialog-close')) {
+    close.addEventListener('click', () => mapImportDialog.close());
   }
-});
-
-$('vehicle-record-remove')?.addEventListener('click', () => { $('vehicle-remove-confirm').hidden = false; });
-$('vehicle-remove-cancel')?.addEventListener('click', () => { $('vehicle-remove-confirm').hidden = true; });
-
-$('map-enable')?.addEventListener('click', () => {
-  perform(() => request(snapshot.running_map_id ? '/api/fleet/map-application' : '/api/map-selection',
-    {id: recordId}), snapshot.running_map_id ? '已应用仿真地图' : '已使用地图');
-});
-
-$('map-import')?.addEventListener('submit', event => {
-  event.preventDefault();
-  perform(async () => {
-    const file = $('map-file').files[0];
-    if (!file || file.size > 11_000_000) throw new Error('请选择小于 11 MB 的 SMAP 文件');
-    let document;
-    try {
-      document = JSON.parse(await file.text());
-    } catch {
-      throw new Error('文件无法解析，请选择有效的 SMAP JSON 文件');
-    }
-    await request('/api/maps', {document});
-    event.target.reset();
-  }, '已导入地图，可在列表中启用');
-});
+  mapImportDialog.addEventListener('cancel', event => {
+    if (submit.disabled) event.preventDefault();
+  });
+  mapImportDialog.addEventListener('close', () => {
+    form.reset();
+    feedback.hidden = true;
+  });
+  fileInput.addEventListener('change', () => { feedback.hidden = true; });
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    perform(async () => {
+      const file = fileInput.files[0];
+      const formButtons = [...form.querySelectorAll('button')];
+      formButtons.forEach(button => { button.disabled = true; });
+      feedback.hidden = true;
+      try {
+        if (!file || !file.name.toLowerCase().endsWith('.smap') || file.size > 11_000_000) {
+          throw new Error('请选择小于 11 MB 的 .smap 文件');
+        }
+        let document;
+        try {
+          document = JSON.parse(await file.text());
+        } catch {
+          throw new Error('文件无法解析，请选择有效的 SMAP JSON 文件');
+        }
+        await request('/api/maps', {document});
+        mapImportDialog.close();
+      } catch (error) {
+        feedback.textContent = error.message;
+        feedback.hidden = false;
+        throw error;
+      } finally {
+        formButtons.forEach(button => { button.disabled = false; });
+      }
+    }, isSimulation ? '已导入地图，可在列表中启用' : '已导入地图，可在地图库查看版本');
+  });
+}
 
 for (const [id, mode] of [['load-sample', 'sample'], ['replay', 'replay'], ['disconnect', 'stopped']]) {
   $(id)?.addEventListener('click', () => perform(() => request('/api/telemetry/source', {mode})));
 }
-$('vehicle-add')?.addEventListener('submit', event => {
-  event.preventDefault();
-  perform(async () => {
-    const profile = await request('/api/vehicles', {
-      vehicle_id: $('new-vehicle-id').value, name: $('new-vehicle-name').value,
-      host: $('new-vehicle-host')?.value, port: Number($('new-vehicle-port')?.value || 0),
-    });
-    window.location.assign(`/vehicles/${profile.id}`);
-  });
-});
-
-
 function zoom(factor) {
   view.zoom = Math.min(8, Math.max(.25, view.zoom * factor));
   redrawMap();
@@ -501,10 +627,12 @@ $('fit')?.addEventListener('click', () => {
   redrawMap();
 });
 canvas?.addEventListener('wheel', event => {
+  if (activePage === 'vehicle-debug' && !geometry) return;
   event.preventDefault();
   zoom(event.deltaY > 0 ? .8 : 1.25);
 }, {passive: false});
 canvas?.addEventListener('pointerdown', event => {
+  if (activePage === 'vehicle-debug' && !geometry) return;
   drag = [event.clientX, event.clientY];
   canvas.setPointerCapture(event.pointerId);
 });

@@ -16,3 +16,16 @@ presentation_logs/
 *.pem
 *.p12
 *.waylog
+
+# Local runtime and dependency outputs
+/.venv/
+/venv/
+/.pytest_cache/
+/.mypy_cache/
+/.ruff_cache/
+/logs/
+/temp/
+*.sqlite
+*.sqlite-*
+*.site-lock
+.env.local

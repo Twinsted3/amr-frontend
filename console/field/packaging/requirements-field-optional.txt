@@ -1,0 +1,3 @@
+# Optional Nav2 map-pair reading. The offline console uses only the standard library.
+PyYAML
+Pillow

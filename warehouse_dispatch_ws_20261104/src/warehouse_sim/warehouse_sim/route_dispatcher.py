@@ -29,6 +29,7 @@ from rclpy.clock import Clock, ClockType
 from warehouse_sim.traffic_policy import STOP_FOOTPRINT_RADIUS, STOP_TOLERANCE, TrafficStops, next_segment, wait_cycles, traffic_order
 from warehouse_sim.domain_owner import DomainOwner
 from warehouse_sim.navigation_recovery import remaining_route,restore_reservation,latest_executions
+from warehouse_sim.gazebo_map_switch import GazeboMapSwitch, MapSwitchPeer
 
 
 class RouteDispatcher(Node):
@@ -40,6 +41,8 @@ class RouteDispatcher(Node):
         self.declare_parameter('robots', 2)
         self.declare_parameter('executor_db', '')
         self.smap_path = Path(self.get_parameter('smap_path').value)
+        self.map_peer = MapSwitchPeer(GazeboMapSwitch.from_environment(self.smap_path))
+        self.smap_path = self.map_peer.switch.document_path(self.map_peer.version)
         count = int(self.get_parameter('robots').value)
         if not 1 <= count <= 10:
             raise ValueError('robots must be between 1 and 10')
@@ -182,8 +185,15 @@ class RouteDispatcher(Node):
             robot = task['robot']
             if robot not in self.positions:
                 raise ValueError('unknown robot')
+            peer = getattr(self, 'map_peer', None)
+            if peer and peer.switch.root:
+                switch = peer.switch.state()
+                if switch['phase'] != 'stable' or peer.version != switch['active']:
+                    raise ValueError('换图期间拒绝运动指令')
+                if task.get('map_name') != peer.version:
+                    raise ValueError('未取得当前版本的运动指令')
             if task.get('map_name') and not any(task.get(k) for k in ('cancel','pause','resume')):
-                if 'warehouse' != task['map_name']:
+                if (peer.version if peer else 'warehouse') != task['map_name']:
                     raise ValueError('map name mismatch; refusing motion')
             store=getattr(self,'store',None)
             if store:
@@ -312,8 +322,21 @@ class RouteDispatcher(Node):
                  and not any(t.get(k) for k in ('cancel_requested','pause_requested','paused'))
                  and self.refresh_pose(n)]
         self.lease_pub.publish(String(data=json.dumps(dict(robots=allowed))))
-        self.executor_state.publish(String(data=json.dumps(dict(session=self.session,map_name='warehouse',map_change_requires_restart=self.map_change_requires_restart,
+        self.executor_state.publish(String(data=json.dumps(dict(session=self.session,map_name=self.map_peer.version,map_change_requires_restart=self.map_change_requires_restart,
+            map_ack=self.map_peer.ack,
             database_id=self.store.database_id if self.store else None,records=self.store.records() if self.store else [],active=list(self.active),pending=[t['robot'] for t in self.pending],failed=list(self.failed)))))
+
+    def map_switch_idle(self):
+        if (self.map_change_requires_restart or self.reservations() or self.pending or self.cycle_plan
+                or not all(self.refresh_pose(robot) and self.stopped(robot) for robot in self.robot_ids)):
+            raise ValueError('路线执行端尚未确认无在途授权且所有车辆停稳')
+
+    def install_map(self, graph, stops):
+        mtime = graph.path.stat().st_mtime_ns
+        self.graph, self.traffic_stops = graph, stops
+        self.smap_path, self.graph_mtime = graph.path, mtime
+        self.deadlock_last_search.clear()
+        self.deadlock_reports.clear()
 
     def on_io(self,msg):
         self.io_state=json.loads(msg.data);self.io_at=time.monotonic()
@@ -594,7 +617,8 @@ class RouteDispatcher(Node):
         active = {}
         for name, task in self.reservations().items():
             points = task.get('points') or (self.graph.path_points(task['nodes']) if self.graph else [])
-            active[name] = dict(nodes=task['nodes'], points=points[::max(1, len(points)//200)],
+            sampled = points[:-1:max(1, len(points)//200)] + points[-1:] if points else []
+            active[name] = dict(nodes=task['nodes'], points=sampled,
                                 task_id=self.task_ids.get(name), failed=name in self.failed,
                                 segment_goal=task.get('segment_goal'), at_checkpoint=task.get('at_checkpoint',False))
         names = list(self.active)
@@ -620,6 +644,10 @@ class RouteDispatcher(Node):
         return True
 
     def process(self):
+        peer = getattr(self, 'map_peer', None)
+        if peer and peer.update(self.map_switch_idle, self.install_map):
+            self.traffic_snapshot()
+            return
         if not self.refresh_graph():return
         unknown=[robot for robot in self.robot_ids if not self.refresh_pose(robot)]
         for robot, task in list(self.active.items()):

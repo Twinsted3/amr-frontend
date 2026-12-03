@@ -1,5 +1,32 @@
-<article class="panel"><div class="panel-head"><div><h2>本地地图库</h2><p>导入并预览 SMAP 地图。仿真任务使用车队运行中已加载的场景地图。</p></div></div>
-      <form id="map-import" class="form-line panel-body"><label>SMAP 文件<input id="map-file" type="file" accept=".smap,.json" required></label><button class="primary" type="submit">导入地图</button></form>
-      <p id="map-service-version" class="panel-body" role="status" hidden>当前控制台服务版本不支持删除地图。请重启控制台后刷新。</p>
-      <div id="map-list"></div>
-    </article>
+<section class="panel cas-map-status" aria-label="当前地图">
+  <div class="cas-map-status-line">
+    <div class="cas-map-current"><span>车队运行地图</span><strong id="map-running-current">—</strong></div>
+    <div class="cas-map-current"><span>浏览器预览</span><strong id="map-preview-current">—</strong></div>
+  </div>
+</section>
+<section class="panel cas-map-library">
+  <div class="cas-map-list-heading">
+    <h2>地图列表</h2>
+    <span id="map-count">正在读取地图…</span>
+    <button id="map-import-open" class="primary" type="button" aria-haspopup="dialog">导入地图</button>
+  </div>
+  <p id="map-service-version" role="status" hidden>当前控制台服务版本不支持删除地图。请重启控制台后刷新。</p>
+  <div id="map-list"></div>
+</section>
+<dialog id="map-import-dialog" class="cas-map-import-dialog" aria-labelledby="map-import-title">
+  <form id="map-import">
+    <header>
+      <h2 id="map-import-title">导入地图</h2>
+      <button class="map-dialog-close" type="button" aria-label="关闭导入地图">×</button>
+    </header>
+    <div class="map-dialog-body">
+      <label for="map-file">SMAP 文件</label>
+      <input id="map-file" type="file" accept=".smap" required>
+      <p id="map-import-error" role="alert" hidden></p>
+    </div>
+    <footer>
+      <button class="map-dialog-close" type="button">取消</button>
+      <button class="primary" type="submit">导入地图</button>
+    </footer>
+  </form>
+</dialog>
