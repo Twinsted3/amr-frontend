@@ -117,6 +117,14 @@ class Handler(BaseHTTPRequestHandler):
                 if getattr(self.server.fleet, 'lightweight', False):
                     with self.server.fleet.lock:
                         state['running_map_id'] = self.server.fleet.map_id
+                    state['map_application'] = True
+                elif self.server.fleet and self.server.fleet.address:
+                    runtime = self.server.fleet.snapshot()
+                    state['map_application'] = runtime.get('map_application', False)
+                    with dispatch.lock:
+                        stored = dispatch.state()
+                    if runtime.get('map_version') and runtime['map_version'] == stored.get('gazebo_map_version'):
+                        state['running_map_id'] = stored.get('gazebo_map_id')
                 if self.server.telemetry:
                     state['telemetry'] = self.server.telemetry.snapshot()
                 self.reply(state)
@@ -161,8 +169,10 @@ class Handler(BaseHTTPRequestHandler):
             if editor_map:
                 with dispatch.lock:
                     document = dispatch.map(int(editor_map[1]), raw=True)
+                fleet = self.server.fleet
+                can_use = not (fleet and fleet.address) or fleet.snapshot().get('map_application', False)
                 self.reply({'map': document, 'map_path': document['header']['mapName'],
-                            'versioned_save': True, 'can_use': not (self.server.fleet and self.server.fleet.address)})
+                            'versioned_save': True, 'can_use': can_use})
                 return
             editor_assets = {'index.html': 'text/html', 'app.js': 'application/javascript', 'style.css': 'text/css'}
             if path.startswith('/smap-editor/') and path.removeprefix('/smap-editor/') in editor_assets:
@@ -249,8 +259,16 @@ class Handler(BaseHTTPRequestHandler):
                             self.reply({**result, 'error': f"已保存版本 #{result['id']}，应用失败：{error}"}, 409)
                             return
                 elif use and self.server.fleet and self.server.fleet.address:
-                    self.reply({'error': '车队换图尚未接通，请先用「保存新版本」保留修改。'}, 409)
-                    return
+                    fleet = self.server.fleet
+                    if not fleet.snapshot().get('map_application'):
+                        self.reply({'error': '车队换图尚未接通，请先用「保存新版本」保留修改。'}, 409)
+                        return
+                    result = dispatch.save_map_version(int(editor_map[1]), body.get('map'))
+                    try:
+                        result.update(fleet.apply_map(result['id']))
+                    except ValueError as error:
+                        self.reply({**result, 'error': f"已保存版本 #{result['id']}，应用失败：{error}"}, 409)
+                        return
                 else:
                     result = dispatch.save_map_version(int(editor_map[1]), body.get('map'), use=use)
             elif path == '/api/field/map-application' and self.server.mode == 'field':
@@ -269,7 +287,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.vehicles.add(body)
             elif path == '/api/maps':
                 result = dispatch.add_map(body.get('document'))
-            elif path == '/api/fleet/map-application' and getattr(self.server.fleet, 'lightweight', False):
+            elif path == '/api/fleet/map-application' and self.server.fleet:
                 if type(body.get('id')) is not int:
                     raise ValueError('地图编号无效')
                 try:

@@ -26,7 +26,8 @@
   };
   const countFields = {moving: 'moving', waiting: 'waiting', charging: 'charging', low: 'lowPowerWaiting', outages: 'outages'};
   const view = {width: 0, height: 0, ratio: 1, x: 0, y: 0, zoom: 1};
-  const rate = 8;
+  const rate = 4;
+  const legacyTracks = new Map();
   let recording, scene, index = 0, selected = -1, emphasized = new Set();
   let playing = false, playFrame = 0, nextFrame = 0, drag = null;
   let focusEvent = null, activeEvent = null, listedEvents = [];
@@ -65,7 +66,7 @@
         if (i === 0) path.moveTo(point[0], point[1]);
         else path.lineTo(point[0], point[1]);
       }
-      edges.set(edgeKey(edge.start, edge.end), path);
+      edges.set(edgeKey(edge.start, edge.end), {path, points: edge.points});
       all.addPath(path);
     }
     return {all, edges, stations, minX: Math.min(...xs), maxX: Math.max(...xs),
@@ -82,6 +83,7 @@
     setPlaying(false);
     recording = validated;
     scene = geometry;
+    legacyTracks.clear();
     index = 0;
     selected = -1;
     focusEvent = null;
@@ -365,10 +367,35 @@
     context.lineWidth = width / scale();
     if (dashed) context.setLineDash([5 / scale(), 3 / scale()]);
     for (const [start, end] of pairs) {
-      const path = scene.edges.get(edgeKey(start, end));
+      const path = scene.edges.get(edgeKey(start, end))?.path;
       if (path) context.stroke(path);
     }
     context.setLineDash([]);
+  }
+
+  function remainingPath(grant) {
+    const [id, nodes, pathIndex, sample, retreat] = grant;
+    const points = recording.grant_paths?.[pathIndex];
+    if (Array.isArray(points) && Number.isInteger(sample) && sample >= 0 && sample < points.length) {
+      return retreat ? points.slice(0, sample + 1).reverse() : points.slice(sample);
+    }
+    // Always reconstruct older tracks in time order, independent of the seek direction.
+    if (!legacyTracks.has(id)) legacyTracks.set(id, {frames: []});
+    const track = legacyTracks.get(id);
+    for (let i = track.frames.length; i <= index; i++) {
+      const frame = recording.frames[i];
+      const current = i === index ? nodes : frame.grants?.find(([name]) => name === id)?.[1];
+      const key = current?.join('\x00');
+      if (key !== track.key) {
+        const segments = current?.slice(1).map((end, j) => scene.edges.get(edgeKey(current[j], end))?.points);
+        const geometry = segments?.every(Boolean) ? segments.flatMap((edge, j) => j ? edge.slice(1) : edge) : [];
+        Object.assign(track, {key, path: RouteDisplay.measure(geometry), position: null});
+      }
+      if (track.path) track.position = RouteDisplay.locate(track.path, frame.vehicles[selected], track.position, 0.12, true);
+      track.frames.push(track.position ? [track.path, track.position] : null);
+    }
+    const cached = track.frames[index];
+    return cached ? RouteDisplay.suffix(...cached) : [];
   }
 
   function drawMap(frame) {
@@ -403,8 +430,16 @@
     context.stroke(scene.all);
     strokeRoute(frame.closed_edges || [], '#ff8ca0', 2.3, true);
     if (selected >= 0) {
-      const nodes = frame.grants?.find(([id]) => id === recording.vehicles[selected])?.[1];
-      if (nodes?.length) strokeRoute(nodes.slice(1).map((end, i) => [nodes[i], end]), '#79bbff', 3.1);
+      const grant = frame.grants?.find(([id]) => id === recording.vehicles[selected]);
+      const remainder = grant?.[1]?.length ? remainingPath(grant) : [];
+      if (remainder.length > 1) {
+        context.beginPath();
+        context.moveTo(...remainder[0]);
+        for (const point of remainder.slice(1)) context.lineTo(...point);
+        context.strokeStyle = '#79bbff';
+        context.lineWidth = 3.1 / factor;
+        context.stroke();
+      }
     }
     context.restore();
 

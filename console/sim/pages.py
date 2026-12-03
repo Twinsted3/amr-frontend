@@ -26,8 +26,8 @@ NAVIGATION = (
 )
 
 PAGE_SCRIPTS = {
-    'fleet': 'fleet.js', 'fleet-task': 'fleet.js', 'tasks': 'fleet.js',
+    'fleet': 'route-display.js fleet.js', 'fleet-task': 'fleet.js', 'tasks': 'fleet.js',
     'task-new': 'fleet.js', 'task-edit': 'fleet.js', 'vehicles': 'vehicles.js',
     'sim-vehicle': 'vehicles.js',
-    'fleet-replay': 'fleet-replay.js',
+    'fleet-replay': 'route-display.js fleet-replay.js',
 }

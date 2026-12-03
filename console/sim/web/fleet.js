@@ -91,6 +91,8 @@
   }
   const homes = {agv01: 'CP_06', agv02: 'CP_12', agv03: 'CP_18', agv04: 'CP_24', agv05: 'PP_05'};
   const terminal = new Set(['DONE', 'FAILED', 'CANCELLED']);
+  const paused = new Set(['PAUSED', 'PAUSING', 'PAUSED_ACTIVE', 'RESUMING']);
+  const activeJobs = new Set(['EXECUTING', 'HANDLING', 'NEXT_LEG', 'CHARGING', 'CANCELING', 'RECONCILING']);
   const numeric = value => Number.isFinite(value) ? value.toFixed(1) : '—';
   const requestedJob = new URLSearchParams(window.location.search).get('job');
   function editable(job) {
@@ -205,7 +207,7 @@
     return;
   }
   const buttons = ['fleet-submit', 'fleet-hold', 'fleet-send-batch'];
-  let live, geometry, mapSession, mapConnection, selected, running = false, pending = false, editOriginal;
+  let live, geometry, mapSession, mapConnection, mapVersion, selected, running = false, pending = false, editOriginal;
   const editing = document.body.dataset.view === 'task-edit';
   const taskParams = new URLSearchParams(window.location.search);
   let defaultChargeVehicle = taskParams.get('type') === 'charge' ? taskParams.get('robot') : null;
@@ -222,7 +224,8 @@
   function jobById(id) { return jobs().find(job => job.id === id); }
   function ready() {
     return Boolean(live?.can_command && geometry && mapSession === live.session && mapConnection === live.connection &&
-      (!editing || editOriginal?.session === live.session && editOriginal?.connection === live.connection && editable(jobById(requestedJob))));
+      mapVersion === live.map_version && (!editing || editOriginal?.session === live.session &&
+      editOriginal?.connection === live.connection && editOriginal?.mapVersion === mapVersion && editable(jobById(requestedJob))));
   }
   function number(value) { return Number.isFinite(value) ? value : 0; }
   function point(pose) { return Array.isArray(pose) && Number.isFinite(pose[0]) && Number.isFinite(pose[1]); }
@@ -235,8 +238,10 @@
 
   function line(points, stroke, width) {
     const path = (points ?? []).filter(point).map(p => `${x(p[0])},${y(p[1])}`).join(' ');
-    return path ? `<polyline points="${path}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linejoin="round"/>` : '';
+    return points?.length > 1 && path ? `<polyline points="${path}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linejoin="round"/>` : '';
   }
+
+  const routeTracks = new Map();
 
   function viewBox() {
     if (!geometry) return;
@@ -269,7 +274,8 @@
         <circle cx="${x(px)}" cy="${y(py)}" r=".62" fill="transparent" tabindex="0" aria-label="${escape(name)}"><title>${escape(name)}</title></circle>
       </g>`;
     }).join(''));
-    const routes = Object.entries(s.traffic?.active ?? {}).map(([name, route]) => line(route.points, color(name), .31));
+    const routes = RouteDisplay.liveRemaining(routeTracks, s.traffic?.active ?? {}, s.telemetry,
+      `${live?.session}/${mapVersion}`, live?.fresh).map(([name, points]) => line(points, color(name), .31));
     const robots = Object.entries(s.robots ?? {}).map(([name, robot]) => {
       const p = s.telemetry?.[name]?.pose;
       if (!point(p)) return '';
@@ -296,6 +302,9 @@
     if (!$('fleet-kind')) return;
     const transport = $('fleet-kind').value === 'transport';
     const charge = $('fleet-kind').value === 'charge';
+    $('fleet-target-label').textContent = transport ? '卸货站点' : '目标站点';
+    $('fleet-requirements').hidden = charge;
+    for (const id of ['fleet-via', 'fleet-models', 'fleet-deadline']) $(id).disabled = charge;
     const names = Object.keys(geometry?.stations ?? {}).filter(name => !name.startsWith('HP_')).sort();
     const eligible = transport ? names.filter(name => !name.startsWith('CP_') && !name.startsWith('PP_')) : names;
     for (const [id, fallback] of [['fleet-pickup', 'AP_RECEIVE_01'], ['fleet-target', 'AP_SHIP_01']]) {
@@ -306,7 +315,8 @@
       else if (eligible.includes(fallback)) input.value = fallback;
     }
     for (const [id, enabled] of [['fleet-pickup',transport], ['fleet-target',!charge],
-      ['fleet-priority',!charge], ['fleet-charge-vehicle',charge], ['fleet-charge-point',charge]]) {
+      ['fleet-priority',!charge], ['fleet-charge-vehicle',charge], ['fleet-charge-point',charge],
+      ['fleet-payload',transport], ['fleet-pallet',transport]]) {
       $(id).disabled = !enabled;
       $(id+'-field').hidden = !enabled;
     }
@@ -332,18 +342,21 @@
     if (names.length) defaultChargeVehicle = null;
   }
 
-  function configureMap(value, session, connection, name) {
+  function configureMap(value, session, connection, version, name) {
     if (value.connection !== connection) throw new Error('连接已变化，正在重新读取地图');
+    if (version && value.map_version !== version) throw new Error('地图版本正在确认');
     if (![value.width, value.height].every(v => Number.isFinite(v) && v > 0)) throw new Error('仿真地图范围无效');
     geometry = value;
     mapSession = session;
     mapConnection = connection;
+    mapVersion = version;
     zoom = 1;
     panX = panY = 0;
     if (svg) viewBox();
     loadStations(true);
-    if ($('fleet-map-title')) $('fleet-map-title').textContent = `${name ?? 'warehouse'} · ${Object.keys(value.stations).length} 个站点 · ${value.paths.length} 条有向路径`;
-    if ($('fleet-task-map')) $('fleet-task-map').textContent = `运行地图 · ${name ?? 'warehouse'} · ${Object.keys(value.stations).length} 个站点`;
+    const title = value.map_name ?? name ?? 'warehouse';
+    if ($('fleet-map-title')) $('fleet-map-title').textContent = `${title} · ${Object.keys(value.stations).length} 个站点 · ${value.paths.length} 条有向路径`;
+    if ($('fleet-task-map')) $('fleet-task-map').textContent = `运行地图 · ${title} · ${Object.keys(value.stations).length} 个站点`;
   }
 
   function templateReady(home) {
@@ -370,23 +383,29 @@
     const s = state();
     const robots = Object.entries(s.robots ?? {});
     const stats = [
-      ['场景车辆', robots.length], ['执行中车辆', robots.filter(([, robot]) => robot.job).length],
-      ['路权等待', Object.keys(s.traffic?.waiting ?? {}).length],
+      ['车辆总数', robots.length], ['持有任务的车辆', robots.filter(([, robot]) => robot.job).length],
+      ['车辆等待路权', Object.keys(s.traffic?.waiting ?? {}).length],
+      ['排队任务', jobs().filter(j => j.state === 'QUEUED').length],
       ['已完成业务任务', jobs().filter(j => j.state === 'DONE' && !['return', 'charge'].includes(j.kind)).length],
     ];
     if ($('fleet-metrics')) setMarkup($('fleet-metrics'), stats.map(([label, count]) =>
       `<div class="metric"><small>${label}</small><strong>${live?.state ? count : '—'}</strong></div>`).join(''));
     if ($('fleet-robots')) setMarkup($('fleet-robots'), robots.length ? robots.map(([name, r]) => {
       const job = jobById(r.job);
-      const loc = s.telemetry?.[name]?.localization;
+      const telemetry = s.telemetry?.[name];
+      const loc = telemetry?.localization;
       const wait = s.traffic?.waiting?.[name];
       const recovery = recoveryFor(s,name);
       const soc = Number.isFinite(r.soc) ? `${(100*r.soc).toFixed(1)}%` : '—';
       const fork = s.handling?.joints?.[name];
       const stateLabel = r.dispatch_state === 'removed' ? '已移出调度' : r.dispatch_state === 'disabled' ? '已停用' : '空闲';
-      const label = r.blocked ? '已隔离' : wait ? '等待路权' : job ? (states[job.state] ?? job.state) : stateLabel;
+      const unavailable = s.traffic?.feedback_unavailable?.includes(name) || loc?.ok === false;
+      const label = r.blocked ? '已隔离' : unavailable ? '反馈不可用' : wait ? '等待路权' : job ? (states[job.state] ?? job.state) : stateLabel;
+      const cargo = s.handling?.loads?.[name];
       return `<div class="fleet-robot"><div class="card-heading"><a class="record-link" href="/vehicles/sim?robot=${encodeURIComponent(name)}">${escape(name)}</a><span class="badge ${r.blocked || wait ? 'paused' : r.job ? 'running' : ''}">${escape(label)}</span></div>
-        ${fields([['站点', r.station], ['仿真电量', soc], ['定位', loc?.ok ? '可信' : loc?.reason],
+        ${fields([['最近确认站点', r.station], ['仿真电量', soc],
+          ['定位', unavailable ? loc?.reason ?? '反馈不可用' : loc?.ok ? '可信' : telemetry?.pose ? '模型位姿' : '待反馈'],
+          ['车型', r.model], ['当前任务', r.job], ['货物编号', cargo],
           ['货叉', Number.isFinite(fork) ? `${fork.toFixed(3)} m` : '—']])}
         <p>${escape(trafficReason(recovery?.status ?? wait?.reason ?? s.charge_waiting?.[name] ?? r.job ?? '等待任务'))}${wait?.blockers?.length ? ' · ' + escape(wait.blockers.join('、')) : ''}</p></div>`;
     }).join('') : '<p>等待车队状态。</p>');
@@ -406,19 +425,23 @@
     const s = state();
     const search = $('fleet-search').value.trim().toLowerCase();
     const filter = $('fleet-filter').value;
+    const type = $('fleet-type-filter').value;
+    const matches = j => filter === 'all' || (filter === 'active' ? !terminal.has(j.state)
+      : filter === 'paused' ? paused.has(j.state) : filter === 'running' ? activeJobs.has(j.state) : filter === j.state);
     const list = jobs().filter(j => ($('fleet-system').checked || (j.kind !== 'return' &&
       (j.kind !== 'charge' || j.charge_trigger === 'manual'))) &&
-      (filter === 'all' || (filter === 'active' ? !terminal.has(j.state) : filter === j.state)) &&
-      [j.id, j.robot ?? j.next_robot ?? j.requested_robot, ...j.goals].join(' ').toLowerCase().includes(search));
+      matches(j) && (!type || type === j.kind) &&
+      [j.id, j.robot ?? j.next_robot ?? j.requested_robot, j.origin_station, ...j.goals, ...(j.requirements?.via ?? [])]
+        .join(' ').toLowerCase().includes(search));
     list.sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''));
-    setMarkup($('fleet-jobs'), table(['任务 / 类型', '创建时间', '起点 → 终点', '当前目标', '优先级 / 车辆', '状态 / 等待'], list.map(j => {
+    setMarkup($('fleet-jobs'), table(['任务 / 类型', '创建 / 结束时间', '起点 → 终点', '当前目标', '优先级 / 车辆', '状态 / 等待'], list.map(j => {
       const wait = s.robots?.[j.robot]?.job === j.id ? s.traffic?.waiting?.[j.robot] : null;
       const recovery = wait && recoveryFor(s,j.robot);
       return `<tr><td><a class="record-link" href="/tasks/detail?job=${encodeURIComponent(j.id)}">${escape(j.id)}</a><br><small>${escape(jobKind(j))}</small></td>
-        <td>${escape(formatTime(j.created_at))}</td><td>${escape(j.kind === 'transport' ? j.goals[0] : j.origin_station)} → ${escape(jobTarget(j))}</td>
+        <td>${escape(formatTime(j.created_at))}${j.finished_at ? `<br><small>${escape(formatTime(j.finished_at))}</small>` : ''}</td><td>${escape(j.kind === 'transport' ? j.goals[0] : j.origin_station)} → ${escape(jobTarget(j))}</td>
         <td>${escape(currentTarget(j))}</td><td>${jobPriority(j)} · ${escape(j.robot ?? j.next_robot ?? j.requested_robot)}${j.next_robot ? '（待执行）' : ''}</td>
         <td><span class="badge ${j.state === 'DONE' ? 'done' : wait ? 'paused' : ''}">${escape(wait ? '等待路权' : states[j.state] ?? j.state)}</span>
-        ${wait || j.reason ? `<br><small>${escape(trafficReason(recovery?.status ?? wait?.reason ?? j.reason))}${wait?.blockers?.length ? ' · ' + escape(wait.blockers.join('、')) : ''}</small>` : ''}<div class="row-actions">${controls(j)}</div></td></tr>`;
+        ${wait || j.reason || admissionHint(j) ? `<br><small>${escape(trafficReason(recovery?.status ?? wait?.reason ?? (j.reason || admissionHint(j))))}${wait?.blockers?.length ? ' · ' + escape(wait.blockers.join('、')) : ''}</small>` : ''}<div class="row-actions">${controls(j)}</div></td></tr>`;
     })));
     const j = jobById(selected);
     if (!j) {
@@ -475,11 +498,11 @@
       }
       live = value.state ? value : {...live, ...value};
       if (value.fresh) loadChargeVehicles();
-      if (value.fresh && value.session && (mapSession !== value.session || mapConnection !== value.connection)) {
+      if (value.fresh && value.session && (mapSession !== value.session || mapConnection !== value.connection || mapVersion !== value.map_version)) {
         geometry = null;
         for (const id of ['fleet-base', 'fleet-motion', 'fleet-points']) if ($(id)) setMarkup($(id), '');
         if ($('fleet-map-title')) $('fleet-map-title').textContent = '正在读取当前仿真地图';
-        configureMap(await request('/api/fleet/map'), value.session, value.connection, value.map_name);
+        configureMap(await request('/api/fleet/map'), value.session, value.connection, value.map_version, value.map_name);
       }
       if (editing && !editOriginal && geometry) {
         const job = jobById(requestedJob);
@@ -491,7 +514,15 @@
           $('fleet-priority').value = String(job.priority);
           if (job.kind === 'transport') $('fleet-pickup').value = job.goals[0];
           $('fleet-target').value = job.goals.at(-1);
-          editOriginal = {session:value.session,connection:value.connection,expected:[job.kind,job.goals,job.priority]};
+          const requirements = job.requirements ?? {};
+          $('fleet-via').value = (requirements.via ?? []).join(', ');
+          $('fleet-models').value = (requirements.models ?? []).join(', ');
+          $('fleet-deadline').value = requirements.deadline_s ?? '';
+          $('fleet-payload').value = requirements.payload_kg ?? '';
+          $('fleet-pallet').value = requirements.pallet ?? '';
+          $('fleet-requirements').open = Object.keys(requirements).length > 0;
+          editOriginal = {session:value.session,connection:value.connection,mapVersion,
+            expected:[job.kind,job.goals,job.priority], expected_requirements:requirements};
           $('fleet-submit').textContent = '保存修改';
         } else {
           result('该任务已分配车辆或不处于可编辑状态，请返回队列核对。',true);
@@ -513,7 +544,7 @@
     try {
       const response = await fetch('/api/fleet/commands', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({session: live.session, connection:live.connection, request: command}),
+        body: JSON.stringify({session: live.session, connection:live.connection, map_version:mapVersion, request: command}),
       });
       const receipt = await response.json();
       if (receipt.event === 'request_accepted' && response.ok) {
@@ -582,7 +613,21 @@
     const command = {id: $('fleet-job-id').value.trim(), type, priority: Number($('fleet-priority').value)};
     if (type === 'transport') Object.assign(command, {pickup: $('fleet-pickup').value, dropoff: goal});
     else command.goal = goal;
-    send(editing ? {operation:'update',id:requestedJob,task:command,expected:editOriginal?.expected} : command);
+    if (type === 'transport' && command.pickup === command.dropoff) {
+      result('请选择不同的取货站点和卸货站点。', true);
+      return;
+    }
+    command.requirements = {};
+    for (const [key, id] of [['via', 'fleet-via'], ['models', 'fleet-models']]) {
+      const values = $(id).value.split(/[,，]/).map(value => value.trim()).filter(Boolean);
+      if (values.length) command.requirements[key] = values;
+    }
+    for (const [key, id] of [['deadline_s', 'fleet-deadline'], ['payload_kg', 'fleet-payload'], ['pallet', 'fleet-pallet']]) {
+      const input = $(id);
+      if (!input.disabled && input.value) command.requirements[key] = input.type === 'number' ? input.valueAsNumber : input.value;
+    }
+    send(editing ? {operation:'update',id:requestedJob,task:command,expected:editOriginal?.expected,
+      expected_requirements:editOriginal?.expected_requirements} : command);
   });
   $('fleet-kind')?.addEventListener('change', () => loadStations(false));
   for (const id of ['fleet-pickup', 'fleet-target']) $(id)?.addEventListener('change', renderMap);
@@ -598,7 +643,7 @@
       result('请填写包含 1 至 100 项任务的 JSON 数组。', true);
     }
   });
-  for (const id of ['fleet-search', 'fleet-filter', 'fleet-system']) $(id)?.addEventListener('input', () => {
+  for (const id of ['fleet-search', 'fleet-filter', 'fleet-type-filter', 'fleet-system']) $(id)?.addEventListener('input', () => {
     renderJobs();
     updateButtons();
   });

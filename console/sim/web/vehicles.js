@@ -3,11 +3,11 @@ const simulationName = new URLSearchParams(window.location.search).get('robot');
 const simulationStates = {enabled: '已纳入调度', disabled: '已停用', removed: '已移出调度'};
 
 function simulationDispatchLabel(robot) {
+  if (robot.blocked) return '已隔离';
   if (robot.job) return robot.dispatch_state === 'disabled' ? '停用中，任务收尾' : '执行中';
   if (robot.dispatch_state === 'disabled' || robot.dispatch_state === 'removed') {
     return simulationStates[robot.dispatch_state];
   }
-  if (robot.blocked) return '已隔离';
   if (!robot.feedback_fresh) return '等待就绪';
   if (robot.soc < simulation.state?.charging_policy?.low_soc) return '电量偏低';
   return '允许调度';
@@ -37,7 +37,7 @@ function updateSimulationPicker() {
   link.href = '/fleet';
   link.textContent = '前往车队运行';
   if (!simulation?.fresh) {
-    discovery.replaceChildren('等待 Gazebo 车队状态。', link);
+    discovery.replaceChildren('等待仿真车队状态。', link);
   } else {
     discovery.textContent = available.length ? '选择已移出的场景车辆，重新纳入调度。'
       : `已发现 ${vehicles.length} 台场景车辆，当前均已登记在车队中。`;
@@ -48,7 +48,7 @@ function renderSimulationRecord() {
   const state = simulation?.state;
   const robot = Object.entries(state?.robots ?? {}).find(([name]) => name === simulationName)?.[1];
   $('simulation-name').textContent = simulationName || '仿真车辆';
-  $('simulation-status').textContent = !simulation?.fresh ? '等待 Gazebo 车队状态'
+  $('simulation-status').textContent = !simulation?.fresh ? '等待仿真车队状态'
     : robot ? simulationDispatchLabel(robot) : '当前场景未发现该车辆';
   if (!robot) {
     setMarkup($('simulation-details'), '');
@@ -63,10 +63,21 @@ function renderSimulationRecord() {
     job.requested_robot === simulationName && !['DONE', 'FAILED', 'CANCELLED'].includes(job.state));
   const active = robot.dispatch_state === 'enabled' || robot.dispatch_state == null;
   const removed = robot.dispatch_state === 'removed';
+  const telemetry = state.telemetry?.[simulationName];
+  const position = telemetry?.pose;
+  const loc = telemetry?.localization;
+  const unavailable = state.traffic?.feedback_unavailable?.includes(simulationName) || loc?.ok === false;
+  const fork = state.handling?.joints?.[simulationName];
+  const light = simulation.source === 'LIVE_LIGHTWEIGHT_SIMULATION';
   setMarkup($('simulation-details'), fields([
-    ['车辆来源', 'Gazebo 仿真'], ['车况连接', simulation.fresh && robot.feedback_fresh ? '实时车况' : '状态待更新'],
+    ['车辆来源', light ? '轻量仿真' : 'ROS2 / Gazebo'], ['车况连接', simulation.fresh && robot.feedback_fresh ? '实时车况' : '状态待更新'],
     ['仿真服务', simulation.url],
-    ['站点', robot.station], ['电量', robot.soc == null ? '未上报' : `${(100*robot.soc).toFixed(1)}%`],
+    ['车型', robot.model], ['额定载荷', Number.isFinite(robot.payload_kg) ? `${robot.payload_kg} kg` : '—'],
+    ['最近确认站点', robot.station], ['仿真电量', robot.soc == null ? '未上报' : `${(100*robot.soc).toFixed(1)}%`],
+    ['定位', unavailable ? loc?.reason ?? '反馈不可用' : loc?.ok ? '可信' : position ? '模型位姿' : '待反馈'],
+    ['坐标（米）', position?.slice(0, 2).map(value => value.toFixed(2)).join(', ')],
+    ['车身朝向', Number.isFinite(position?.[2]) ? `${(position[2] * 180 / Math.PI).toFixed(1)}°` : '—'],
+    ['货叉高度', Number.isFinite(fork) ? `${fork.toFixed(3)} m` : '—'], ['货物编号', state.handling?.loads?.[simulationName]],
     ['调度状态', simulationStates[robot.dispatch_state] ?? '已纳入调度'],
     ['充电状态', charging?.state === 'CHARGING' ? '充电中' : charging?.reason || (charging ? '已安排去充电' : '未充电')],
   ]) + (current ? `<p><a class="record-link" href="/tasks/detail?job=${encodeURIComponent(current)}">查看任务 ${escape(current)}</a></p>` : '')
@@ -99,7 +110,7 @@ async function sendSimulationOperation(operation, robot, id) {
   if (!simulation?.can_command) throw new Error('调度服务尚未就绪');
   const command = {operation, robot};
   if (id) command.id = id;
-  const value = await request('/api/fleet/commands', {session: simulation.session,
+  const value = await request('/api/fleet/commands', {session: simulation.session, map_version: simulation.map_version,
     connection: simulation.connection, request: command});
   if (value.event !== 'request_accepted') throw new Error(value.error ?? value.reason ?? '请核对任务状态');
 }

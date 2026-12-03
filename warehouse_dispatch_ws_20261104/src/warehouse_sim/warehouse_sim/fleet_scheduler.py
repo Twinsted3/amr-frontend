@@ -2,6 +2,7 @@
 import json
 import uuid
 import math
+import sqlite3
 import time
 from pathlib import Path
 
@@ -14,11 +15,12 @@ from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from ament_index_python.packages import get_package_share_directory
 from warehouse_sim.pose_tracker import PoseTracker
-from warehouse_sim.route_graph import RouteGraph, occupied_cells
+from warehouse_sim.route_graph import occupied_cells
 from warehouse_sim.fleet_core import Fleet
 from warehouse_sim.durable_dispatch import DurableDispatch, DurabilityError
 from warehouse_sim.domain_owner import DomainOwner
 from warehouse_sim.layout import parking_homes
+from warehouse_sim.gazebo_map_switch import GazeboMapSwitch, acknowledges_map_request
 
 
 class FleetScheduler(Node):
@@ -35,13 +37,25 @@ class FleetScheduler(Node):
         if not 1 <= len(names) <= 10:
             raise ValueError('robots must be 1..10')
         self.pose_tracker = PoseTracker(self, names)
-        self.graph = RouteGraph(self.get_parameter('smap_path').value)
-        self.fleet = Fleet(self.graph, names,feedback_handling=self.get_parameter('feedback_handling').value)
         database = self.get_parameter('durable_db').value
         self.owner=DomainOwner('scheduler') if database else None
+        self.map_switch = GazeboMapSwitch.from_environment(self.get_parameter('smap_path').value)
+        map_state = self.map_switch.state()
+        self.map_version = map_state['active']
+        if map_state['phase'] != 'stable' and database and Path(database).is_file():
+            # Recover the checkpoint if the process stopped between checkpoint and
+            # publishing the stable version. The barrier remains closed.
+            with sqlite3.connect(database) as connection:
+                row = connection.execute('SELECT body FROM state WHERE id=1').fetchone()
+            if row:
+                saved = json.loads(row[0])['map_name']
+                if saved in (map_state['active'], map_state['target']):
+                    self.map_version = saved
+        self.graph = self.map_switch.graph(self.map_version)
+        self.fleet = Fleet(self.graph, names,feedback_handling=self.get_parameter('feedback_handling').value)
         if database and self.get_parameter('demo_controls').value and not self.fleet.feedback_handling:
             raise ValueError('persistent simulation controls require explicit feedback_handling=true')
-        self.durable = DurableDispatch(self.fleet, database, 'warehouse',simulation_controls=self.get_parameter('demo_controls').value) if database else None
+        self.durable = DurableDispatch(self.fleet, database, self.map_version,simulation_controls=self.get_parameter('demo_controls').value) if database else None
         self.telemetry = {n: {} for n in names}
         self.sent_at = {}
         self.active_since = {}
@@ -141,6 +155,18 @@ class FleetScheduler(Node):
             req = json.loads(msg.data)
             if not isinstance(req, dict):
                 raise ValueError('request must be an object')
+            map_switch = getattr(self, 'map_switch', None)
+            if map_switch and map_switch.state()['phase'] != 'stable':
+                raise ValueError('等待调度与执行端确认地图版本')
+            if req.get('operation') == 'apply_smap':
+                if not map_switch:
+                    raise ValueError('换图接口未启用')
+                self.map_switch_idle(received)
+                map_switch.starter(req['candidate'], req['request_id'], req['expected_map'])
+                self.fleet.emit('map_switch_started', target=req['candidate'])
+                return
+            if 'expected_map' in req and req['expected_map'] != self.map_version:
+                raise ValueError('运行地图已变化，请重新核对任务站点')
             assignment = {}
             if req.get('operation')=='recover_execution':
                 self.recovery_preflight(req['id'])
@@ -172,8 +198,82 @@ class FleetScheduler(Node):
         except DurabilityError as error:
             self.get_logger().fatal(str(error))
             self.fleet.emit('request_rejected',request_id=req.get('request_id') if isinstance(locals().get('req'),dict) else None,reason=str(error),storage_fault=True)
-        except (ValueError, KeyError, TypeError) as error:
+        except (ValueError, KeyError, TypeError, OSError) as error:
             self.fleet.emit('request_rejected', request_id=req.get('request_id') if isinstance(locals().get('req'),dict) else None,task_id=req.get('id') if isinstance(locals().get('req'), dict) else None, reason=str(error))
+
+    def map_switch_idle(self, now):
+        if not self.map_switch.root or not self.durable or not self.adapters_ready or self.durable.failed or self.durable.fenced:
+            raise ValueError('持久化调度和执行端尚未就绪')
+        if (any(job.state not in ('DONE', 'FAILED', 'CANCELLED') for job in self.fleet.jobs.values())
+                or any(robot.job or robot.blocked for robot in self.fleet.robots.values())
+                or self.fleet.workstations or self.fleet.chargers or self.durable.regional_holds
+                or any(self.traffic.get(field) for field in ('active', 'waiting', 'deadlocks'))):
+            raise ValueError('仍有任务、工位预约或车道路权')
+        for name, robot in self.fleet.robots.items():
+            reading = self.pose_tracker.read(name)
+            telemetry = self.telemetry[name]
+            station = self.graph.stations.get(robot.station)
+            if (reading is None or station is None or now - telemetry.get('odom_at', -math.inf) > .5
+                    or now - telemetry.get('stopped_since', now) < 2
+                    or math.dist(reading[0][:2], (station['pos']['x'], station['pos']['y'])) > .65):
+                raise ValueError(f'{name} 尚未在站点停稳或反馈不可信')
+        for key in ('route', 'actions'):
+            seen, snapshot = self.adapter_states.get(key, (-math.inf, {}))
+            if (now - seen >= 2 or snapshot.get('map_name') != self.map_version
+                    or any(snapshot.get(field) for field in ('active', 'pending', 'failed', 'loads'))):
+                raise ValueError(f'{key} 尚未确认空闲及同一旧版路网')
+
+    def install_dispatch_map(self, version):
+        if version == self.map_version:
+            return
+        graph = self.map_switch.graph(version)
+        previous = self.durable.map_name
+        self.durable.map_name = version
+        try:
+            self.durable.checkpoint()
+        except Exception:
+            self.durable.map_name = previous
+            raise
+        self.map_version = version
+        self.graph = self.fleet.graph = graph
+        self.fleet.reserved_cells = frozenset()
+        self.fleet.edge_wait_s.clear()
+        self.fleet.route_headings.clear()
+
+    def progress_map_switch(self, now):
+        state = self.map_switch.state()
+        phase = state['phase']
+        if phase == 'stable':
+            return False
+        peers = [snapshot for key, (seen, snapshot) in self.adapter_states.items()
+                 if key in ('route', 'actions') and now - seen < 2
+                 and snapshot.get('database_id') == self.durable.adapter_ids.get(key)]
+        confirmations = [peer.get('map_ack') for peer in peers]
+        acks = [ack for ack in confirmations if acknowledges_map_request(ack, state)]
+        failed = next((ack for ack in acks if not ack.get('ok')), None)
+        try:
+            if phase != 'rollback' and (failed or time.time() >= state['deadline']):
+                self.map_switch.set_state({**state, 'phase': 'rollback',
+                                           'reason': (failed or {}).get('reason', '执行端版本确认超时')})
+            elif len(acks) == 2 and not failed:
+                if phase == 'prepare' and all(peer['map_name'] == state['active'] for peer in peers):
+                    self.map_switch.set_state({**state, 'phase': 'activate', 'deadline': time.time() + 6})
+                elif phase in ('activate', 'rollback'):
+                    version = state['target'] if phase == 'activate' else state['active']
+                    if all(peer['map_name'] == version for peer in peers):
+                        self.install_dispatch_map(version)
+                        self.map_switch.set_state({'active': version, 'phase': 'stable'})
+                        accepted = phase == 'activate'
+                        self.fleet.emit('map_applied' if accepted else 'map_rollback_confirmed', map_version=version)
+                        self.fleet.emit('request_accepted' if accepted else 'request_rejected',
+                                        request_id=state['request_id'], map_version=version,
+                                        reason=None if accepted else state.get('reason'))
+        except (OSError, ValueError, sqlite3.Error, DurabilityError) as error:
+            self.get_logger().error(f'地图切换保持冻结：{error}')
+            if phase != 'rollback':
+                self.map_switch.set_state({**state, 'phase': 'rollback', 'reason': str(error)})
+        self.adapters_ready = False
+        return True
 
     def route_event(self, msg):
         try:
@@ -241,14 +341,17 @@ class FleetScheduler(Node):
                                   self.graph.stations[station]['pos']['y']-p[1])
             if distance <= .65 or self.fleet.robots[name].job or self.fleet.robots[name].blocked:
                 self.fleet.update(name, station, t['soc'], now)
-        if self.get_parameter('auto_return').value:
+        switching = self.progress_map_switch(now)
+        if not switching and self.get_parameter('auto_return').value:
             homes=parking_homes(self.fleet.robots)
             try:
                 if self.durable:self.durable.queue_returns(homes,now)
                 else:self.fleet.queue_returns(self.fleet.return_plan(homes),now)
             except DurabilityError as error:self.get_logger().fatal(str(error))
         try:
-            if self.durable and self.fleet.feedback_handling:
+            if switching:
+                commands = []
+            elif self.durable and self.fleet.feedback_handling:
                 adapters={key:value for key,(at,value) in self.adapter_states.items() if now-at<2.}
                 for command in self.durable.reconcile(adapters.get('route'),adapters.get('actions'),now):self.send(command)
                 valid=(len(adapters)==2 and bool(self.durable.adapter_ids) and all(not v.get('map_change_requires_restart') and v.get('map_name')==self.durable.map_name and v.get('database_id')==self.durable.adapter_ids.get(k) for k,v in adapters.items()))
@@ -285,6 +388,7 @@ class FleetScheduler(Node):
         snapshot['execution_adapter'] = self.adapter_states.get('route',(None,{}))[1]
         snapshot['durability'] = dict(enabled=self.durable is not None, fenced=self.durable.fenced if self.durable else False, storage_fault=self.durable.failed if self.durable else False, revision=self.durable.revision if self.durable else None)
         snapshot['durability']['adapters_ready']=self.adapters_ready
+        snapshot['map_version'] = self.map_version
         if self.durable:
             snapshot['durability']['regional_holds'] = self.durable.regional_holds
         self.state.publish(String(data=json.dumps(snapshot, ensure_ascii=False)))
