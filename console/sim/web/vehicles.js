@@ -17,18 +17,6 @@ function simulationDispatchLabel(robot) {
   return '允许调度';
 }
 
-function simulationRows() {
-  return Object.entries(simulation?.state?.robots ?? {}).filter(([, robot]) => robot.dispatch_state !== 'removed')
-    .map(([name, robot]) => {
-      const href = `/vehicles/sim?robot=${encodeURIComponent(name)}`;
-      const fresh = simulation.fresh && robot.feedback_fresh;
-      return `<tr><td><a class="record-link" href="${href}">${escape(name)}</a></td><td><span class="badge environment">仿真</span></td>
-        <td>${fresh ? '实时车况' : '状态待更新'}</td><td>${simulation.fresh ? simulationDispatchLabel(robot) : '等待连接'}</td>
-        <td><div class="row-actions"><a class="button" href="${href}">详情与控制</a>
-        <a class="button" href="${simDebugUrl(name)}">进入调试模式</a></div></td></tr>`;
-    });
-}
-
 function updateSimulationPicker() {
   const select = $('simulation-vehicle');
   const vehicles = Object.entries(simulation?.state?.robots ?? {});
@@ -109,16 +97,13 @@ async function sendSimulationOperation(operation, robot, id) {
   if (value.event !== 'request_accepted') throw new Error(value.error ?? value.reason ?? '请核对任务状态');
 }
 
-$('vehicle-source')?.addEventListener('change', event => {
-  const sample = event.target.value === 'sample';
-  $('vehicle-add').hidden = !sample;
-  $('simulation-add').hidden = sample;
-  $('simulation-discovery').hidden = sample;
-});
 $('simulation-add')?.addEventListener('submit', event => {
   event.preventDefault();
   const name = $('simulation-vehicle').value;
-  if (name) perform(() => sendSimulationOperation('enable_vehicle', name), '已纳入调度');
+  if (name) perform(async () => {
+    await sendSimulationOperation('enable_vehicle', name);
+    $('simulation-picker-dialog')?.close();
+  }, '已纳入调度');
 });
 $('simulation-controls')?.addEventListener('click', event => {
   const button = event.target.closest('[data-simulation-operation]');

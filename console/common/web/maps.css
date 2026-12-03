@@ -1,0 +1,111 @@
+.cas-map-status, .cas-map-library {
+  border-color: #ebeef5;
+  padding: 16px;
+}
+.cas-map-status { margin-bottom: 12px; }
+.cas-map-status-line, .cas-map-current, .cas-map-list-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+.cas-map-status-line { align-items: center; gap: 12px 28px; }
+.cas-map-current { gap: 8px; }
+.cas-map-current span, #map-count { color: #909399; font-size: 13px; }
+.cas-map-current strong { color: #303133; overflow-wrap: anywhere; }
+#field-map-readiness, #field-map-detail, #map-service-version { color: #606266; font-size: 13px; }
+#field-map-readiness, #map-service-version { margin: 8px 0 0; }
+#field-map-detail:empty { display: none; }
+.cas-map-list-heading { gap: 10px; margin-bottom: 12px; }
+.cas-map-list-heading h2 { color: #303133; font-size: 16px; }
+.cas-map-list-heading #map-import-open { margin-left: auto; }
+#map-service-version { margin-bottom: 10px; color: #946516; }
+.cas-map-library .table-wrap { width: 100%; }
+.cas-map-library table {
+  width: 100%;
+  min-width: 980px;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 14px;
+  color: #606266;
+  background: #fff;
+}
+.cas-map-library .map-col-name { width: 180px; }
+.cas-map-library .map-col-version { width: 100px; }
+.cas-map-library .map-col-time { width: 180px; }
+.cas-map-library .map-col-actions { width: 394px; }
+.cas-map-library th, .cas-map-library td, .cas-map-library tr:last-child td {
+  padding: 10px 12px;
+  border: 1px solid #ebeef5;
+  font-size: inherit;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+.cas-map-library th { background: #f5f7fa; color: #909399; font-weight: 600; }
+.cas-map-library tbody tr:nth-child(even) { background: #fafafa; }
+.cas-map-library tbody tr:hover { background: #f5f7fa; }
+.cas-map-library .record-link { color: #409eff; font-weight: 500; }
+.cas-map-library .record-link:hover { color: #66b1ff; }
+.cas-map-library .map-list-empty { height: 60px; text-align: center; color: #909399; }
+.cas-map-library .row-actions { gap: 8px; margin: 0; }
+.cas-map-library .row-actions :is(button, .button) {
+  min-height: 24px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 14px;
+}
+.cas-map-library .row-actions .map-button-primary { color: #409eff; background: #ecf5ff; border-color: #b3d8ff; }
+.cas-map-library .row-actions .map-button-success { color: #529b2e; background: #f0f9eb; border-color: #c2e7b0; }
+.cas-map-library .row-actions .map-button-warning { color: #b88230; background: #fdf6ec; border-color: #f3d19e; }
+.cas-map-library .row-actions .map-button-danger { color: #c45656; background: #fef0f0; border-color: #fab6b6; }
+.cas-map-library .row-actions .map-button-primary:hover { background: #409eff; border-color: #409eff; color: #fff; }
+.cas-map-library .row-actions .map-button-success:enabled:hover { background: #67c23a; border-color: #67c23a; color: #fff; }
+.cas-map-library .row-actions .map-button-warning:hover { background: #e6a23c; border-color: #e6a23c; color: #fff; }
+.cas-map-library .row-actions .map-button-danger:enabled:hover { background: #f56c6c; border-color: #f56c6c; color: #fff; }
+.map-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.map-tag {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 0 5px;
+  border: 1px solid #e9e9eb;
+  border-radius: 4px;
+  background: #f4f4f5;
+  color: #606266;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.map-tag-active { color: #529b2e; border-color: #e1f3d8; background: #f0f9eb; }
+.map-tag-preview { color: #337ecc; border-color: #d9ecff; background: #ecf5ff; }
+.map-tag-draft { color: #b88230; border-color: #faecd8; background: #fdf6ec; }
+.cas-map-import-dialog {
+  position: fixed;
+  width: min(484px, calc(100vw - 32px));
+  max-width: none;
+  padding: 16px;
+  border: 0;
+  border-radius: 4px;
+  background: #fff;
+  box-shadow: 0 12px 32px #0002;
+  color: #606266;
+}
+.cas-map-import-dialog::backdrop { background: #0008; }
+.cas-map-import-dialog header, .cas-map-import-dialog footer { display: flex; align-items: center; gap: 12px; }
+.cas-map-import-dialog header { justify-content: space-between; margin-bottom: 16px; }
+.cas-map-import-dialog h2 { color: #303133; font-size: 18px; font-weight: 500; }
+.cas-map-import-dialog header button { min-width: 28px; min-height: 28px; padding: 0; border: 0; color: #909399; font-size: 21px; }
+.cas-map-import-dialog .map-dialog-body { display: grid; gap: 6px; padding-block: 4px 16px; }
+.cas-map-import-dialog label { font-size: 14px; }
+.cas-map-import-dialog input::file-selector-button {
+  margin-right: 10px;
+  padding: 4px 8px;
+  border: 1px solid #dcdfe6;
+  border-radius: 4px;
+  color: #606266;
+  background: #f5f7fa;
+  font: inherit;
+  cursor: pointer;
+}
+.cas-map-import-dialog footer { justify-content: flex-end; }
+#map-import-error { color: #c45656; margin-block: 2px; }

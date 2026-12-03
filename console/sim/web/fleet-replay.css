@@ -1,6 +1,6 @@
 #fleet-replay {
-  --replay-grid: #dbe5f1;
-  --replay-blue: #254cd1;
+  --replay-grid: #ebeef5;
+  --replay-blue: #1676d5;
   --replay-chart: #0b192a;
   --replay-idle: #a0b2c8;
   --replay-moving: #73c1ff;
@@ -18,12 +18,12 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  background: #eaf1fe;
-  border: 1px solid #d1def7;
-  border-radius: 10px;
+  background: #fff;
+  border: 1px solid var(--replay-grid);
+  border-radius: 5px;
   padding: 12px 16px;
 }
-.replay-source-tag { color: #284173; font-weight: 750; }
+.replay-source-tag { color: #303133; font-weight: 700; }
 .replay-source p { font-size: 12px; }
 #replay-error { margin-bottom: 0; }
 #replay-content { display: grid; gap: 14px; }
@@ -37,12 +37,12 @@
   min-width: 0;
   border: 1px solid var(--replay-grid);
   background: #fff;
-  border-radius: 8px;
+  border-radius: 5px;
   padding: 9px 13px;
 }
 .replay-metrics dt { color: var(--muted); font-size: 12px; }
 .replay-metrics dd {
-  color: #233e6a;
+  color: #303133;
   margin: 0;
   font-size: clamp(17px, 2.25vw, 27px);
   font-weight: 750;

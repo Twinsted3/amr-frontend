@@ -1,0 +1,132 @@
+<section class="cas-workspace" aria-label="任务管理">
+  <div class="cas-task-toolbar">
+    <div class="cas-task-tabs" role="group" aria-label="任务分组">
+      <button type="button" data-cas-kind="path" aria-pressed="true">路径任务</button>
+      <button type="button" data-cas-kind="chain" aria-pressed="false">自定义任务</button>
+    </div>
+    <div class="actions" id="cas-task-heading-actions"><button type="button" id="cas-task-new" class="primary">新建任务</button>
+      <button type="button" id="cas-task-refresh">刷新</button></div>
+  </div>
+  <div class="cas-task-stats" id="cas-task-stats" aria-label="路径任务统计">
+    <div>
+      <span class="cas-task-stat-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/></svg>
+      </span>
+      <span class="cas-task-stat-value"><strong data-cas-stat="total">—</strong>总任务数</span>
+    </div>
+    <div>
+      <span class="cas-task-stat-icon" data-tone="running" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 1-9 9"/><path d="M7 4.5 6 5.2m-1.9 2.3-.5 1.1"/></svg>
+      </span>
+      <span class="cas-task-stat-value"><strong data-cas-stat="running">—</strong>进行中</span>
+    </div>
+    <div>
+      <span class="cas-task-stat-icon" data-tone="completed" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/></svg>
+      </span>
+      <span class="cas-task-stat-value"><strong data-cas-stat="completed">—</strong>已完成</span>
+    </div>
+    <div>
+      <span class="cas-task-stat-icon" data-tone="pending" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      </span>
+      <span class="cas-task-stat-value"><strong data-cas-stat="pending">—</strong>待分配</span>
+    </div>
+  </div>
+  <form class="cas-task-filters" id="cas-task-filters" aria-label="筛选任务">
+    <label><span class="cas-task-visually-hidden">任务搜索</span><input name="search" type="search" maxlength="100" placeholder="搜索任务编号、名称或类型"></label>
+    <label><span class="cas-task-visually-hidden">任务状态</span><select name="state">
+      <option value="">全部状态</option><option value="pending">待执行</option><option value="running">进行中</option>
+      <option value="paused">已暂停</option><option value="completed">已完成</option>
+      <option value="cancelled">已取消</option><option value="issue">异常与待确认</option>
+    </select></label>
+    <label data-cas-path-filter><span class="cas-task-visually-hidden">优先级</span><select name="priority"><option value="">全部优先级</option>
+      <option value="high">高</option><option value="medium">中</option><option value="low">低</option></select></label>
+    <div class="cas-task-date-range" data-cas-path-filter>
+      <label><span class="cas-task-visually-hidden">开始日期</span><input name="from" type="date" title="开始日期"></label>
+      <span aria-hidden="true">至</span>
+      <label><span class="cas-task-visually-hidden">结束日期</span><input name="to" type="date" title="结束日期"></label>
+    </div>
+    <div class="actions"><button type="submit" class="primary">查询</button><button type="reset">重置</button></div>
+  </form>
+  <p class="cas-task-notice" id="cas-task-notice" role="status" aria-live="polite"></p>
+  <div class="cas-task-table" id="cas-task-table" aria-label="任务列表" role="region" tabindex="0" aria-busy="true"><p>正在读取任务。</p></div>
+  <div class="cas-task-pagination">
+    <span id="cas-task-count" role="status"></span>
+    <label><span class="cas-task-visually-hidden">每页条数</span><select id="cas-task-size">
+      <option value="10">10 条 / 页</option><option value="20">20 条 / 页</option><option value="50">50 条 / 页</option>
+    </select></label>
+    <div class="cas-task-pages">
+      <button type="button" id="cas-task-previous" aria-label="上一页" disabled>‹</button>
+      <span id="cas-task-current" aria-live="polite">1</span>
+      <button type="button" id="cas-task-next" aria-label="下一页" disabled>›</button>
+    </div>
+    <label class="cas-task-jump">前往 <input id="cas-task-jump" type="number" aria-label="页码" min="1" max="1" step="1" value="1"> 页</label>
+  </div>
+
+  <dialog class="cas-task-dialog" id="cas-task-form-dialog" aria-labelledby="cas-task-modal-title">
+    <form id="cas-task-form">
+      <div class="cas-task-dialog-head"><h2 id="cas-task-modal-title">新建任务</h2><button type="button" data-cas-close aria-label="关闭">×</button></div>
+      <div class="cas-task-dialog-body">
+        <div id="cas-task-path-form" class="cas-task-form-grid">
+          <label><span><span class="cas-task-required" aria-hidden="true">*</span>任务类型</span><select name="taskType" required>
+            <option value="transport">物料搬运</option><option value="maintenance">设备维护</option>
+            <option value="inspection">安全检查</option><option value="charging">充电任务</option>
+          </select></label>
+          <label><span><span class="cas-task-required" aria-hidden="true">*</span>任务名称</span><input name="pathName" maxlength="100" placeholder="请输入任务名称" required></label>
+          <fieldset><legend>起始位置</legend>
+            <label>站点<select name="startStation"><option value="">暂不指定</option></select></label>
+            <label>动作<select name="startOperation"><option value="none">无</option><option value="pickup">取货</option><option value="dropoff">卸货</option></select></label>
+            <label data-cas-height="start" hidden>货叉高度（m）<input type="number" name="startHeight" min="0" max="10" step="0.01"></label>
+          </fieldset>
+          <fieldset><legend>目标位置</legend>
+            <label>站点<select name="endStation"><option value="">暂不指定</option></select></label>
+            <label>动作<select name="endOperation"><option value="none">无</option><option value="pickup">取货</option><option value="dropoff">卸货</option></select></label>
+            <label data-cas-height="end" hidden>货叉高度（m）<input type="number" name="endHeight" min="0" max="10" step="0.01"></label>
+          </fieldset>
+          <fieldset><legend>必经点</legend><ol id="cas-task-waypoints" class="cas-task-waypoints"></ol>
+            <button type="button" id="cas-task-add-waypoint">添加必经点</button></fieldset>
+          <label>停靠点<select name="endPoint"><option value="">暂不指定</option></select></label>
+          <label>运货高度（m）<input type="number" name="runHeight" min="0" max="10" step="0.01"></label>
+          <label class="cas-task-cycle">是否循环<span class="cas-task-switch">
+            <span aria-hidden="true">否</span><input name="isCycle" type="checkbox"><span aria-hidden="true">是</span>
+          </span></label>
+          <label>优先级<select name="pry"><option value="high">高</option><option value="medium" selected>中</option><option value="low">低</option></select></label>
+          <label class="cas-task-full">备注<textarea name="pathDesc" rows="2" maxlength="2000" placeholder="请输入任务备注信息"></textarea></label>
+        </div>
+        <div id="cas-task-chain-form" class="cas-task-form-grid cas-task-chain-form" hidden>
+          <label><span><span class="cas-task-required" aria-hidden="true">*</span>名称</span><input name="chainName" maxlength="100" required></label>
+          <label>备注<textarea name="chainDesc" rows="2" maxlength="2000"></textarea></label>
+          <label><span><span class="cas-task-required" aria-hidden="true">*</span>任务链 JSON</span><textarea name="chainJson" rows="9" spellcheck="false" maxlength="65536" required aria-describedby="cas-task-chain-help"></textarea></label>
+          <p id="cas-task-chain-help">子任务填写起点 source_id 和目标 id。可填写 operation、fork_mid_height、method、maxSpeed。</p>
+        </div>
+        <p id="cas-task-form-status" class="cas-task-notice" role="status"></p>
+      </div>
+      <div class="cas-task-dialog-actions"><button type="button" data-cas-close>取消</button>
+        <button type="submit" class="primary" id="cas-task-save">创建任务</button></div>
+    </form>
+  </dialog>
+  <dialog class="cas-task-dialog" id="cas-task-charge-dialog" aria-labelledby="cas-task-charge-title">
+    <form id="cas-task-charge-form">
+      <div class="cas-task-dialog-head"><h2 id="cas-task-charge-title">执行充电任务</h2><button type="button" data-cas-close aria-label="关闭">×</button></div>
+      <div class="cas-task-dialog-body">
+        <label>车辆<select name="robot" required></select></label>
+        <p id="cas-task-charge-status" class="cas-task-notice" role="status"></p>
+      </div>
+      <div class="cas-task-dialog-actions"><button type="button" data-cas-close>取消</button><button type="submit" class="primary">执行</button></div>
+    </form>
+  </dialog>
+  <dialog class="cas-task-dialog cas-task-confirm" id="cas-task-confirm-dialog" aria-labelledby="cas-task-confirm-title">
+    <form method="dialog">
+      <div class="cas-task-dialog-head"><h2 id="cas-task-confirm-title">操作确认</h2><button type="button" data-cas-close aria-label="关闭">×</button></div>
+      <p id="cas-task-confirm-message"></p>
+      <div class="cas-task-dialog-actions"><button type="submit" value="dismiss" autofocus>返回</button>
+        <button type="submit" class="primary cas-task-danger" id="cas-task-confirm-button" value="confirm">确定</button></div>
+    </form>
+  </dialog>
+  <dialog class="cas-task-dialog" id="cas-task-detail-dialog" aria-labelledby="cas-task-detail-title">
+    <div class="cas-task-dialog-head"><h2 id="cas-task-detail-title">任务详情</h2><button type="button" data-cas-close aria-label="关闭">×</button></div>
+    <div class="cas-task-dialog-body" id="cas-task-detail"></div>
+    <div class="cas-task-dialog-actions"><button type="button" data-cas-close>关闭</button></div>
+  </dialog>
+</section>

@@ -7,19 +7,23 @@ import os
 from http import HTTPStatus
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address
 from pathlib import Path
 import re
 import socket
 import sqlite3
 import threading
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 import webbrowser
 
 from common.dispatch import Dispatch
 from common.maps import export_name
 from common.telemetry import Telemetry, invalid_constant
 from common.views import DIST, NOT_FOUND, find_page, render_page, web_asset
+from field.execution import RosEndpoints, ros_namespace
+from field.operations import FieldError, TASK_ID, offline_state
+from field.task_records import TaskRecords, UUID
 
 
 ROOT = Path(__file__).resolve().parent
@@ -27,7 +31,13 @@ MAX_BODY = 12_000_000
 MAX_REPLAY = 32_000_000
 MAP_CAPABILITIES = {'archive': True, 'versioned_save': True}
 PORTS = {'field': 8081, 'sim': 8082}
-DB_IDS = {'field': 0x414D5201, 'sim': 0x414D5202, 'lightweight': 0x414D5203}
+DB_IDS = {'field': 0x414D5201, 'sim': 0x414D5202, 'lightweight': 0x414D5203,
+          'field-fixture': 0x414D5204, 'field-gazebo': 0x414D5205, 'field-shadow': 0x414D5206,
+          'field-site': 0x414D5207, 'sim-jog': 0x414D5208}
+FIELD_DOMAINS = {'fixture': '68', 'gazebo': '69'}
+TASK_RECORDS_PATH = '/api/field/task-records'
+TASK_RECORD_PATH = re.compile(rf'{TASK_RECORDS_PATH}/({UUID})(/archive)?')
+CAS_TASK = re.compile(rf'/api/task-management/(path|chain)(?:/({UUID})(/delete)?)?')
 DEBUG_CONTROL = re.compile(r'/api/vehicles/([1-9][0-9]{0,17})/debug-control')
 
 
@@ -46,6 +56,16 @@ def claim_database(path, mode):
 def simulation_route(path):
     return (path == '/api/fleet' or path.startswith('/api/fleet/')
             or path == '/api/telemetry/source')
+
+
+def task_filters(query):
+    try:
+        values = parse_qs(query, keep_blank_values=True, max_num_fields=12)
+    except ValueError as error:
+        raise FieldError('查询参数过多', 400) from error
+    if any(len(items) != 1 for items in values.values()):
+        raise FieldError('查询参数不能重复', 400)
+    return {key: items[0] for key, items in values.items()}
 
 
 def open_replay(path):
@@ -106,11 +126,31 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             self.reply({'error': '请通过本机地址访问'}, 403)
             return
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         dispatch = self.server.dispatch
         try:
             if self.server.fleet is None and simulation_route(path):
                 self.reply({'error': '接口不存在'}, 404)
+                return
+            cas_task = CAS_TASK.fullmatch(path)
+            if cas_task and not cas_task[3]:
+                records = self.server.task_records
+                result = (records.get(cas_task[2], kind=cas_task[1]) if cas_task[2]
+                          else records.listing(task_filters(url.query), kind=cas_task[1]))
+                self.reply(result)
+                return
+            if self.server.mode == 'field':
+                record = TASK_RECORD_PATH.fullmatch(path)
+                if path == TASK_RECORDS_PATH:
+                    self.reply(self.server.task_records.listing(task_filters(url.query)))
+                    return
+                if record and not record[2]:
+                    self.reply(self.server.task_records.get(record[1]))
+                    return
+            field = getattr(self.server, 'field_operations', None)
+            if path == '/api/field/state' and self.server.mode == 'field':
+                self.reply(field.snapshot() if field else offline_state())
                 return
             if path == '/api/state':
                 state = {**dispatch.map_snapshot(), 'map_capabilities': MAP_CAPABILITIES,
@@ -118,6 +158,11 @@ class Handler(BaseHTTPRequestHandler):
                 if getattr(self.server.fleet, 'lightweight', False):
                     with self.server.fleet.lock:
                         state['running_map_id'] = self.server.fleet.map_id
+                if self.server.mode == 'field':
+                    field_state = field.map_state() if field else offline_state()
+                    state['field_map_application'] = field_state['map_status']
+                    state['active_map_id'] = state['running_map_id'] = field_state['active_map_id']
+                    state['active_warehouse'] = field_state.get('active_warehouse')
                 if self.server.telemetry:
                     state['telemetry'] = self.server.telemetry.snapshot()
                 self.reply(state)
@@ -127,7 +172,7 @@ class Handler(BaseHTTPRequestHandler):
                             'map_capabilities': MAP_CAPABILITIES})
                 return
             debug = DEBUG_CONTROL.fullmatch(path)
-            if debug and self.server.mode == 'field':
+            if debug and (self.server.mode == 'field' or getattr(self.server, 'sim_manual', False)):
                 status, result = self.server.vehicles.debug_control(int(debug[1]), {'operation': 'status'})
                 self.reply(result, status)
                 return
@@ -166,8 +211,10 @@ class Handler(BaseHTTPRequestHandler):
             editor_map = re.fullmatch(r'/api/maps/([1-9][0-9]{0,17})/edit', path)
             if editor_map:
                 with dispatch.lock:
-                    document = dispatch.map(int(editor_map[1]), raw=True)
-                self.reply({'map': document, 'map_path': document['header']['mapName'],
+                    map_id = int(editor_map[1])
+                    document = dispatch.map(map_id, raw=True)
+                    metadata = dispatch.map_metadata(map_id)
+                self.reply({'map': document, 'map_path': document['header']['mapName'], **metadata,
                             'versioned_save': True, 'can_use': not (self.server.fleet and self.server.fleet.address)})
                 return
             editor_assets = {'index.html': 'text/html', 'app.js': 'application/javascript', 'style.css': 'text/css'}
@@ -177,7 +224,9 @@ class Handler(BaseHTTPRequestHandler):
                 if name == 'index.html':
                     if self.server.mode == 'field' or getattr(self.server.fleet, 'lightweight', False):
                         content = content.replace('Gazebo 世界坐标', '地图坐标').replace('Gazebo 实体', '地图实体')
-                    if getattr(self.server.fleet, 'lightweight', False):
+                    if self.server.mode == 'field':
+                        content = content.replace('保存并使用', '保存并设为预览')
+                    elif getattr(self.server.fleet, 'lightweight', False):
                         content = content.replace('保存并使用', '保存并应用')
                 self.reply(content.encode(), media=editor_assets[name]+'; charset=utf-8', embedded=True)
                 return
@@ -194,21 +243,16 @@ class Handler(BaseHTTPRequestHandler):
                 with dispatch.lock:
                     if page[0] == 'map-detail':
                         dispatch.map(record_id)
-                    elif page[0] in ('vehicle-detail', 'vehicle-debug') and record_id is not None:
+                    elif page[0] in ('vehicles', 'vehicle-debug') and record_id is not None:
                         if not self.server.vehicles.exists(record_id):
                             raise ValueError('车辆未登记')
-                        # 收藏或手输的调试地址也要验证当前车辆的在线状态。
-                        if page[0] == 'vehicle-debug' and self.server.mode == 'field' and not self.server.vehicles.online(record_id):
-                            self.send_response(HTTPStatus.FOUND)
-                            self.send_header('Location', f'/vehicles/{record_id}')
-                            self.send_header('Cache-Control', 'no-store')
-                            self.end_headers()
-                            return
             except ValueError:
                 page, record_id = NOT_FOUND, None
             self.reply(render_page(page, record_id, self.server.mode,
                                    lightweight=getattr(self.server.fleet, 'lightweight', False)),
                        404 if page == NOT_FOUND else 200, 'text/html; charset=utf-8')
+        except FieldError as error:
+            self.reply({'error': str(error)}, error.status)
         except ValueError as error:
             self.reply({'error': str(error)}, 404)
 
@@ -227,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({'error': '接口不存在'}, 404)
                 return
             debug = DEBUG_CONTROL.fullmatch(path)
-            if debug and self.server.mode != 'field':
+            if debug and self.server.mode != 'field' and not getattr(self.server, 'sim_manual', False):
                 self.reply({'error': '接口不存在'}, 404)
                 return
             size = int(self.headers.get('Content-Length', '0'))
@@ -246,6 +290,22 @@ class Handler(BaseHTTPRequestHandler):
                 status, result = self.server.vehicles.debug_control(int(debug[1]), body)
                 self.reply(result, status)
                 return
+            cas_task = CAS_TASK.fullmatch(path)
+            if cas_task:
+                records = self.server.task_records
+                if cas_task[2]:
+                    self.reply(records.change(cas_task[2], body, archive=bool(cas_task[3]), kind=cas_task[1]))
+                else:
+                    self.reply(records.create(body, kind=cas_task[1]), HTTPStatus.CREATED)
+                return
+            if self.server.mode == 'field':
+                record = TASK_RECORD_PATH.fullmatch(path)
+                if path == TASK_RECORDS_PATH:
+                    self.reply(self.server.task_records.create(body), HTTPStatus.CREATED)
+                    return
+                if record:
+                    self.reply(self.server.task_records.change(record[1], body, archive=bool(record[2])))
+                    return
             if path == '/api/fleet/commands':
                 if getattr(self.server.fleet, 'lightweight', False):
                     status, result = self.server.fleet.command(body, received_ns=received_ns)
@@ -254,9 +314,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(result, status)
                 return
             if path == '/api/fleet/config':
+                if getattr(self.server, 'sim_manual', False):
+                    self.reply({'error': '仿真手动调试须与车队自动运行分开启动'}, 409)
+                    return
                 self.reply(self.server.fleet.configure(body.get('url')))
                 return
-            vehicle_match = re.fullmatch(r'/api/vehicles/(\d+)/(connect|disconnect|remove)', path)
+            field = getattr(self.server, 'field_operations', None)
+            cancel = re.fullmatch(rf'/api/field/tasks/({TASK_ID})/cancel', path)
+            if self.server.mode == 'field' and (path == '/api/field/tasks' or cancel):
+                if field is None:
+                    raise FieldError('ROS 2 任务执行端未配置')
+                self.reply(field.cancel(cancel[1]) if cancel else field.create(body))
+                return
+            vehicle_match = re.fullmatch(r'/api/vehicles/([1-9][0-9]{0,17})/(connect|disconnect|remove|edit)', path)
             editor_map = re.fullmatch(r'/api/maps/([1-9][0-9]{0,17})/edit', path)
             delete_map = re.fullmatch(r'/api/maps/([1-9][0-9]{0,17})/archive', path)
             if editor_map:
@@ -279,11 +349,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply({'error': '车队换图尚未接通，请先用「保存新版本」保留修改。'}, 409)
                     return
                 else:
-                    result = dispatch.save_map_version(int(editor_map[1]), body.get('map'), use=use)
+                    result = dispatch.save_map_version(int(editor_map[1]), body.get('map'), use=use,
+                                                       allow_empty=self.server.mode == 'field')
+                    if use and self.server.mode == 'field':
+                        result['preview_map_id'] = result['id']
             elif path == '/api/field/map-application' and self.server.mode == 'field':
                 if type(body.get('id')) is not int:
                     raise ValueError('地图编号无效')
-                coordinator = getattr(self.server, 'map_cutover', None)
+                coordinator = field or getattr(self.server, 'map_cutover', None)
                 if coordinator is None:
                     self.reply({'error': '现场调度与车端地图确认接口尚未接通'}, 409)
                     return
@@ -291,11 +364,22 @@ class Handler(BaseHTTPRequestHandler):
             elif delete_map:
                 result = dispatch.archive_map(int(delete_map[1]))
             elif vehicle_match:
-                result = self.server.vehicles.command(int(vehicle_match[1]), vehicle_match[2], body.get('mode','tcp'))
+                vehicle_id, action = int(vehicle_match[1]), vehicle_match[2]
+                if action == 'edit':
+                    result = self.server.vehicles.edit(vehicle_id, body)
+                else:
+                    result = self.server.vehicles.command(vehicle_id, action, body.get('mode', 'tcp'))
             elif path == '/api/vehicles':
                 result = self.server.vehicles.add(body)
             elif path == '/api/maps':
-                result = dispatch.add_map(body.get('document'))
+                if self.server.mode == 'field':
+                    assignment = getattr(self.server, 'field_warehouse', None)
+                    requested = body.get('warehouse')
+                    if assignment is not None and requested not in (None, assignment):
+                        raise FieldError('地图归属与当前部署配置不一致', 409)
+                    result = dispatch.add_map(body.get('document'), allow_empty=True, warehouse=assignment or requested)
+                else:
+                    result = dispatch.add_map(body.get('document'))
             elif path == '/api/fleet/map-application' and getattr(self.server.fleet, 'lightweight', False):
                 if type(body.get('id')) is not int:
                     raise ValueError('地图编号无效')
@@ -321,6 +405,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({'error': '接口不存在'}, 404)
                 return
             self.reply(result)
+        except FieldError as error:
+            self.reply({'error': str(error)}, error.status)
         except (ValueError, OverflowError, TimeoutError, RecursionError) as error:
             self.reply({'error': str(error)}, HTTPStatus.BAD_REQUEST)
 
@@ -329,9 +415,22 @@ def main():
     parser = argparse.ArgumentParser(description='AMR 调度控制台')
     parser.add_argument('--mode', choices=PORTS, default='field')
     parser.add_argument('--port', type=int)
+    parser.add_argument('--field-ros', choices=(*FIELD_DOMAINS, 'shadow'),
+                        help='启用隔离执行或只读 ROS 2 联调')
+    parser.add_argument('--field-endpoints', type=Path, help='ROS 2 话题、动作和服务名 JSON 文件')
+    parser.add_argument('--field-site-config', type=Path, help='现场单车适配器部署配置 JSON 文件')
+    parser.add_argument('--field-warehouse', help='现场地图库的新图归属，仅用于后端部署')
+    parser.add_argument('--field-vehicle', default='agv01', help='ROS 2 车辆展示编号')
+    parser.add_argument('--field-namespace', default='agv01', help='车辆 ROS 2 命名空间')
     parser.add_argument('--db', type=Path)
     parser.add_argument('--debug-target', nargs=2, action='append', metavar=('VEHICLE_ID', 'LOCAL_PORT'),
                         default=[], help='实车编号和对应的本机 SSH 转发端口，可重复指定')
+    parser.add_argument('--sim-debug-target', nargs=2, action='append', metavar=('VEHICLE_ID', 'LOCAL_PORT'),
+                        default=[], help='仿真车辆编号和 Gazebo 调试网关的本机端口')
+    parser.add_argument('--vehicle-address-binding', nargs=3, action='append', default=[],
+                        metavar=('IP', 'VEHICLE_PORT', 'VEHICLE_ID'), help='将表单地址绑定到受信任车端编号')
+    parser.add_argument('--ros-status-target', nargs=2, action='append', metavar=('VEHICLE_ID', 'LOCAL_PORT'),
+                        default=[], help='仅接收该车号的 ROS 2 车况，可重复指定')
     parser.add_argument('--gazebo-url', help='已运行的 ROS/Gazebo 调度接口，例如 http://127.0.0.1:8866')
     parser.add_argument('--lightweight', action='store_true', help='启用控制台内置轻量仿真执行端')
     parser.add_argument('--resume-sim', action='store_true', help='从一致的轻量仿真检查点接续')
@@ -340,6 +439,40 @@ def main():
     parser.add_argument('--fleet-replay', type=Path, help='载入百台联测实际记录以供网页回放')
     parser.add_argument('--open-browser', action='store_true', help='启动后打开控制台')
     args = parser.parse_args()
+    if args.debug_target and (args.mode != 'field' or args.field_ros or args.field_site_config):
+        parser.error('--debug-target 需单独运行实车手动调试，不能与 --field-ros 或 --field-site-config 同时启用')
+    if args.sim_debug_target and (args.mode != 'sim' or args.gazebo_url or args.lightweight or args.fleet_replay):
+        parser.error('--sim-debug-target 需单独运行仿真手动调试')
+    if args.field_warehouse is not None and (args.mode != 'field'
+                                             or not re.fullmatch(r'[\w.-]{1,64}', args.field_warehouse)):
+        parser.error('--field-warehouse 仅用于实车部署，填写有效的仓库编号')
+    if args.field_ros in FIELD_DOMAINS:
+        parser.error('仿真和测试车辆须从 --mode sim 的相关入口运行，实车配置仅允许 --field-ros shadow')
+    if args.ros_status_target and args.mode != 'field':
+        parser.error('--ros-status-target 需搭配 --mode field')
+    if args.field_site_config and (args.mode != 'field' or args.field_ros):
+        parser.error('--field-site-config 需搭配 --mode field，并独立于 --field-ros')
+    endpoints = None
+    if args.field_endpoints and not args.field_ros:
+        parser.error('--field-endpoints 需搭配 --field-ros')
+    if args.field_ros:
+        if args.mode != 'field':
+            parser.error('--field-ros 需搭配 --mode field')
+        domain = os.environ.get('ROS_DOMAIN_ID', '')
+        discovery = os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE')
+        if os.environ.get('RMW_IMPLEMENTATION', 'rmw_fastrtps_cpp') != 'rmw_fastrtps_cpp':
+            parser.error('此 ROS 2 联调入口使用 Fast DDS')
+        if not re.fullmatch(r'[0-9]{1,3}', domain) or int(domain) > 232 or discovery not in {'LOCALHOST', 'SUBNET'}:
+            parser.error('只读联调需显式设置 ROS_DOMAIN_ID 和 LOCALHOST 或 SUBNET 发现范围')
+        if not re.fullmatch(TASK_ID, args.field_vehicle):
+            parser.error('车辆编号无效')
+        try:
+            args.field_namespace = ros_namespace(args.field_namespace)
+            if args.field_endpoints:
+                config = json.loads(args.field_endpoints.read_text(encoding='utf-8-sig'), parse_constant=invalid_constant)
+                endpoints = RosEndpoints(**config)
+        except (TypeError, ValueError, OSError) as error:
+            parser.error(f'无法读取 ROS 2 接口配置：{error}')
     if args.mode == 'field' and args.gazebo_url is not None:
         parser.error('实车部署不接受仿真服务地址，请明确选择 --mode sim')
     if args.lightweight and (args.mode != 'sim' or args.gazebo_url is not None):
@@ -358,18 +491,38 @@ def main():
     port = PORTS[args.mode] if args.port is None else args.port
     if port == PORTS[other] or not 1 <= port <= 65535:
         parser.error('端口无效或为另一部署的默认端口')
-    if args.debug_target and args.mode != 'field':
-        parser.error('--debug-target 仅用于实车部署')
-    debug_targets = {}
-    for identity, value in args.debug_target:
-        if not value.isascii() or not value.isdecimal() or len(value) > 5:
-            parser.error('调试转发端口无效')
-        local_port = int(value)
-        if (not 1 <= local_port <= 65535 or local_port == port or local_port in debug_targets.values()
-                or not 1 <= len(identity) <= 120 or identity != identity.strip() or identity in debug_targets):
-            parser.error('每辆调试车辆须使用唯一的登记编号和本机转发端口')
-        debug_targets[identity] = local_port
-    profile = 'lightweight' if args.lightweight else args.mode
+    debug_targets, ros_status_targets, sim_debug_targets = {}, {}, {}
+    bound_vehicles, bound_ports = {}, {}
+    for entries, targets in ((args.debug_target, debug_targets), (args.ros_status_target, ros_status_targets),
+                             (args.sim_debug_target, sim_debug_targets)):
+        for identity, value in entries:
+            if not value.isascii() or not value.isdecimal() or len(value) > 5:
+                parser.error('ROS 2 网关本机端口无效')
+            local_port = int(value)
+            if (not 1 <= local_port <= 65535 or local_port == port or not 1 <= len(identity) <= 120
+                    or identity != identity.strip() or identity in targets
+                    or bound_ports.get(local_port, identity) != identity
+                    or bound_vehicles.get(identity, local_port) != local_port):
+                parser.error('每辆车须使用唯一的登记编号和本机网关端口，车况与调试使用同一绑定')
+            targets[identity] = local_port
+            bound_vehicles[identity] = local_port
+            bound_ports[local_port] = identity
+    address_bindings = {}
+    for host, value, identity in args.vehicle_address_binding:
+        try:
+            address = IPv4Address(host)
+            if (address.is_unspecified or address.is_multicast or (args.mode == 'field' and address.is_loopback)
+                    or not re.fullmatch(r'[0-9]{1,5}', value) or not 1 <= int(value) <= 65535
+                    or not 1 <= len(identity) <= 120 or identity != identity.strip()):
+                raise ValueError('地址、端口或车号无效')
+            key = (str(address), int(value))
+            if key in address_bindings or identity in address_bindings.values():
+                raise ValueError('每个地址和车号只允许绑定一次')
+            address_bindings[key] = identity
+        except ValueError as error:
+            parser.error(f'--vehicle-address-binding 无效：{error}')
+    profile = ('field-site' if args.field_site_config else f'field-{args.field_ros}' if args.field_ros
+               else 'lightweight' if args.lightweight else 'sim-jog' if sim_debug_targets else args.mode)
     default_file = (f'forklift-cross-100-{args.fleet_benchmark_seed}.sqlite3' if args.fleet_benchmark_seed is not None
                     else f'shared-{args.shared_vehicles}.sqlite3' if args.shared_vehicles else 'console.sqlite3')
     db_path = (args.db or ROOT/'runtime'/profile/default_file).resolve()
@@ -379,10 +532,18 @@ def main():
         if getattr(error, 'winerror', None) in (10013, 10048) or error.errno == errno.EADDRINUSE:
             parser.error(f'端口 {port} 无法独占绑定。请检查占用该端口的进程，关闭旧控制台后重试。')
         raise
+    site_lock = None
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        if args.field_site_config:
+            from field.site_execution import lock_site_database
+
+            site_lock = lock_site_database(db_path)
         claim_database(db_path, profile)
         server.mode = args.mode
+        server.site_profile = bool(args.field_site_config)
+        server.field_warehouse = args.field_warehouse
+        server.sim_manual = bool(sim_debug_targets)
         server.fleet_replay = replay
         if args.mode == 'sim':
             from sim.fleet import Fleet
@@ -398,14 +559,40 @@ def main():
             else:
                 server.fleet = Fleet(args.gazebo_url, server.dispatch)
             server.telemetry = Telemetry(SAMPLE_DIR, identity_prefix=SAMPLE_PREFIX)
-            server.vehicles = SimVehicles(server.dispatch)
+            server.vehicles = SimVehicles(server.dispatch, debug_targets=sim_debug_targets,
+                                           address_bindings=address_bindings)
         else:
             from field.vehicles import FieldVehicles
 
             server.dispatch = Dispatch(db_path, None, local_executor=False)
             server.fleet = server.telemetry = None
-            server.vehicles = FieldVehicles(server.dispatch, debug_targets)
-    except (OSError, sqlite3.Error, ValueError) as error:
+            server.vehicles = FieldVehicles(server.dispatch, debug_targets, ros_status_targets,
+                                             address_bindings=address_bindings)
+            if args.field_site_config:
+                from field.site_execution import load_site_config
+                from field.site_operations import SiteOperations
+
+                vehicle_id, allow_commands, adapter = load_site_config(args.field_site_config, allow_fixture=False)
+                try:
+                    server.field_operations = SiteOperations(server.dispatch, adapter, vehicle_id, allow_commands)
+                except Exception:
+                    adapter.close()
+                    raise
+            elif args.field_ros:
+                from field.operations import FieldOperations
+                from field.ros_adapter import Ros2FieldAdapter
+
+                adapter = Ros2FieldAdapter(args.field_vehicle, args.field_namespace, endpoints=endpoints,
+                                           read_only=True)
+                try:
+                    server.field_operations = FieldOperations(server.dispatch, adapter, None, 'shadow')
+                except Exception:
+                    adapter.close()
+                    raise
+        server.task_records = TaskRecords(server.dispatch)
+    except (ImportError, OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+        if site_lock is not None:
+            site_lock.close()
         server.server_close()
         parser.error(str(error))
     entry = 'fleet/replay' if replay else 'fleet' if server.fleet else ''
@@ -422,8 +609,13 @@ def main():
             server.telemetry.stop.set()
         if getattr(server.fleet, 'lightweight', False):
             server.fleet.close()
+        field = getattr(server, 'field_operations', None)
+        if field:
+            field.close()
         server.vehicles.close()
         server.server_close()
+        if site_lock is not None:
+            site_lock.close()
 
 
 if __name__ == '__main__':

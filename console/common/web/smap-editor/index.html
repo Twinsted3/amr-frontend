@@ -9,8 +9,7 @@
 <body>
   <header>
     <div class="brand">
-      <span class="brand-mark">R</span>
-      <div><strong>仓库路线编辑器</strong><small>Gazebo 世界坐标（米）</small></div>
+      <div><strong>SMAP 路网编辑</strong><small>Gazebo 世界坐标（米）</small></div>
     </div>
     <div class="header-actions">
       <span id="saveState" class="status">正在载入…</span>
@@ -34,8 +33,8 @@
       <button class="tool danger" id="deleteBtn" title="删除 Delete"><b>⌫</b><span>删除</span></button>
     </aside>
 
-    <section class="workspace" id="workspace">
-      <canvas id="mapCanvas"></canvas>
+    <section class="workspace" id="workspace" aria-label="地图编辑画布">
+      <canvas id="mapCanvas" aria-label="站点与路径"></canvas>
       <div class="floating top-left">
         <label>新路径方向
           <select id="newPathDirection">

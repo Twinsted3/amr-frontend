@@ -1,0 +1,326 @@
+.vehicle-debug-console {
+  min-width: 0;
+  min-height: calc(100vh - 170px);
+  padding: 16px;
+  border: 1px solid #ebeef5;
+  border-radius: 8px;
+  background: #fff;
+  color: #303133;
+  container-type: inline-size;
+}
+.vehicle-debug-console .debug-toolbar {
+  align-items: center;
+  margin-bottom: 14px;
+}
+.vehicle-debug-console .debug-toolbar h2 { margin: 0; font-size: 24px; }
+.vehicle-debug-console #debug-exit {
+  min-height: 24px;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 14px;
+}
+.vehicle-debug-console .debug-session {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  margin-bottom: 10px;
+  background: #f5f7fa;
+  border: 1px solid #e4e7ed;
+  border-radius: 4px;
+}
+.vehicle-debug-console #debug-halt { min-height: 26px; padding: 4px 9px; font-size: 12px; }
+.vehicle-debug-console .debug-session p { margin: 0; font-size: 13px; }
+.vehicle-debug-console .debug-tabs {
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid #dcdfe6;
+  border-radius: 0;
+  margin-bottom: 0;
+}
+.vehicle-debug-console .debug-tabs button {
+  flex: 0 1 150px;
+  min-height: 40px;
+  margin: 0 0 -1px;
+  padding: 0 10px;
+  border: 1px solid #dcdfe6;
+  border-radius: 0;
+  font-weight: 500;
+}
+.vehicle-debug-console .debug-tabs button + button { border-left: 0; }
+.vehicle-debug-console .debug-tabs button:first-child { border-top-left-radius: 4px; }
+.vehicle-debug-console .debug-tabs button:last-child { border-top-right-radius: 4px; }
+.vehicle-debug-console .debug-tabs [aria-selected="true"] { background: #f5f7fa; color: #409eff; font-weight: 700; }
+.vehicle-debug-console #debug-panel {
+  grid-template-columns: minmax(174px, .9fr) minmax(0, 1.95fr) minmax(0, 2fr);
+  align-items: start;
+  gap: 16px;
+}
+.vehicle-debug-console .debug-control-side { display: grid; gap: 16px; min-width: 0; }
+.vehicle-debug-console .debug-card {
+  min-width: 0;
+  padding: 10px 12px;
+  gap: 8px;
+  border: 1px solid #f0f0f0;
+  border-radius: 6px;
+  box-shadow: 0 1px 3px #0000000a;
+}
+.vehicle-debug-console .debug-card h2, .vehicle-debug-console .debug-ros-panel h2 {
+  color: #303133;
+  font-size: 14px;
+  font-weight: 600;
+}
+.vehicle-debug-console .debug-note { margin: 0; font-size: 12px; color: #757880; }
+.vehicle-debug-console .debug-actions { gap: 8px; }
+.vehicle-debug-console button { min-height: 32px; padding: 5px 8px; white-space: normal; }
+.vehicle-debug-console .debug-start { color: #fff; background: #67c23a; border-color: #67c23a; }
+.vehicle-debug-console .debug-warning { color: #fff; background: #e6a23c; border-color: #e6a23c; }
+.vehicle-debug-console .debug-stop { color: #fff; background: #f56c6c; border-color: #f56c6c; }
+.vehicle-debug-console button:disabled { opacity: .62; }
+.vehicle-debug-console input {
+  min-height: 25px;
+  padding: 2px 5px;
+  border: 1px solid #dcdfe6;
+  border-radius: 4px;
+  color: #606266;
+  font-weight: 400;
+  text-align: center;
+}
+.vehicle-debug-console input:disabled { background: #f5f7fa; color: #909399; }
+.vehicle-debug-console .debug-motion {
+  padding: 8px;
+  border: 2px solid #ccc;
+  border-radius: 0;
+}
+.vehicle-debug-console .debug-motion legend { padding: 0 8px; color: #606266; font-size: 14px; }
+.vehicle-debug-console .debug-open-loop { grid-template-columns: minmax(0, 1fr) minmax(0, 1.8fr); }
+.vehicle-debug-console .debug-open-loop form, .vehicle-debug-console .debug-nav-row,
+.vehicle-debug-console .debug-fork-target {
+  padding: 6px 8px;
+  border: 1px solid #e4e7ed;
+  border-radius: 4px;
+  background: #f5f7fa;
+}
+.vehicle-debug-console .debug-open-loop form { align-content: space-between; background: #fafbfc; }
+.vehicle-debug-console .debug-open-loop .debug-actions { max-width: 156px; width: 100%; margin: 0 auto; }
+.vehicle-debug-console .debug-open-loop [data-debug-action] { width: 100%; height: 72px; }
+.vehicle-debug-console .debug-nav-row {
+  align-items: end;
+  grid-auto-flow: row;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(126px, 1.35fr);
+}
+.vehicle-debug-console .debug-arc-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.vehicle-debug-console .debug-arc-row .debug-actions { grid-column: 1 / -1; justify-self: start; }
+.vehicle-debug-console .debug-fork {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  align-items: end;
+  padding: 0;
+  border: 0;
+}
+.vehicle-debug-console .debug-fork form { padding: 0; background: transparent; }
+.vehicle-debug-console .debug-fork p { grid-column: 1 / -1; }
+.vehicle-debug-console .debug-fork-target {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+}
+.vehicle-debug-console .debug-pose {
+  min-width: 0;
+  margin: 0;
+  padding: 8px 0 0;
+  border: 0;
+  border-top: 1px dashed #dcdfe6;
+}
+.vehicle-debug-console .debug-pose legend { padding: 0 5px 0 0; color: #909399; font-size: 12px; }
+.vehicle-debug-console .debug-ros-panel { min-width: 0; align-self: stretch; display: flex; flex-direction: column; }
+.vehicle-debug-console #debug-ros-map {
+  flex: 1;
+  min-height: clamp(380px, 57vh, 640px);
+  margin-top: 8px;
+  padding: 12px;
+  border: 1px solid #dcdfe6;
+  border-radius: 4px;
+  background: #f8f8f8;
+  text-align: center;
+}
+.vehicle-debug-console #debug-ros-map p { color: #757880; font-size: 14px; }
+.vehicle-debug-console #debug-charge-panel, .vehicle-debug-console #debug-position-panel {
+  gap: 14px;
+  padding: 14px 0 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.vehicle-debug-console .debug-charge-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 12px;
+  border: 1px solid #e4e7ed;
+  border-radius: 4px;
+  background: #f5f7fa;
+}
+.vehicle-debug-console .debug-charge-actions button { min-width: 96px; min-height: 40px; }
+.vehicle-debug-console .debug-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 135px), 1fr));
+  gap: 8px;
+  margin: 0;
+}
+.vehicle-debug-console .debug-metrics > div {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #ebeef5;
+  border-radius: 6px;
+  background: #fff;
+}
+.vehicle-debug-console .debug-metrics dt { color: #606266; }
+.vehicle-debug-console .debug-metrics dd { margin: 4px 0 0; font-variant-numeric: tabular-nums; font-weight: 600; }
+.vehicle-debug-console .debug-charge-summary { grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); }
+.vehicle-debug-console .debug-charge-summary > div {
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  gap: 12px;
+  min-height: 166px;
+  background: #f9fafc;
+}
+.vehicle-debug-console .debug-charge-summary dt { font-weight: 600; }
+.vehicle-debug-console #debug-charge-state { margin: 32px 0 0; color: #606266; font-size: 18px; }
+.vehicle-debug-console #debug-charge-gauge {
+  display: grid;
+  place-items: center;
+  width: 98px;
+  height: 98px;
+  margin: 0;
+  border-radius: 50%;
+  background: conic-gradient(#67c23a var(--battery-charge, 0%), #e9ebef 0);
+}
+.vehicle-debug-console #debug-charge-gauge span {
+  display: grid;
+  place-items: center;
+  width: 84px;
+  height: 84px;
+  border-radius: inherit;
+  background: #f9fafc;
+}
+/* CAS PositionAdjust uses a single scrollable control strip and a fill-width map. */
+.vehicle-debug-console #debug-position-panel { gap: 12px; padding-top: 8px; }
+.vehicle-debug-console .debug-position-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  border: 2px solid #dcdfe6;
+  border-radius: 8px;
+  background: #fafafa;
+}
+.vehicle-debug-console .debug-position-toolbar form,
+.vehicle-debug-console .debug-position-toolbar label {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  color: #606266;
+  font-weight: 400;
+  white-space: nowrap;
+}
+.vehicle-debug-console .debug-position-toolbar form + form { padding-left: 14px; border-left: 1px solid #dcdfe6; }
+.vehicle-debug-console .debug-position-toolbar input { width: 108px; height: 26px; }
+.vehicle-debug-console .debug-position-toolbar input[name="angular_rad_s"] { width: 118px; }
+.vehicle-debug-console .debug-position-toolbar button { flex-shrink: 0; padding-inline: 14px; white-space: nowrap; }
+.vehicle-debug-console .position-adjust-map-wrap {
+  min-height: 420px;
+  height: max(420px, calc(100dvh - 438px));
+  overflow: hidden;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  background: #fff;
+}
+.position-adjust-map-wrap canvas:not([data-map-loaded="true"]) { cursor: default; }
+.position-adjust-map-wrap .debug-position-states {
+  position: absolute;
+  inset: 8px auto auto 8px;
+  max-width: calc(100% - 16px);
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: #fffffff2;
+  color: #606266;
+  pointer-events: none;
+  font-size: 12px;
+}
+.debug-position-states p { margin: 0; overflow-wrap: anywhere; }
+.debug-position-states [data-state="visible"] { color: #18804b; }
+.position-adjust-map-wrap #map-tip { inset: auto auto 12px 12px; }
+.position-adjust-map-wrap #debug-position-map-empty {
+  position: absolute;
+  inset: 50% 12px auto;
+  transform: translateY(-50%);
+  margin: 0;
+  color: #606266;
+  text-align: center;
+  pointer-events: none;
+}
+.vehicle-debug-console .debug-position-zoom {
+  position: absolute;
+  right: 12px;
+  bottom: clamp(12px, 10vh, 88px);
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid #ebeef5;
+  border-radius: 8px;
+  background: #fff;
+  color: #607d8b;
+  box-shadow: 0 2px 10px #0000001f;
+  font-size: 12px;
+}
+.vehicle-debug-console .debug-position-zoom button {
+  min-width: 40px;
+  min-height: 32px;
+  padding: 0;
+  border: 1px solid #cfd8dc;
+  border-radius: 6px;
+  color: #37474f;
+  font-size: 18px;
+  line-height: 1;
+}
+.vehicle-debug-console .debug-position-zoom button:hover:not(:disabled) { background: #eceff1; color: #1665af; }
+.vehicle-debug-console .debug-position-zoom #fit { font-size: 13px; font-weight: 600; }
+.debug-position-zoom .debug-position-pan-hint { width: 100%; border-top: 1px solid #ebeef5; padding-top: 6px; text-align: center; }
+.debug-position-details summary { cursor: pointer; color: #606266; font-size: 13px; }
+.debug-position-details[open] > p { margin: 6px 0; }
+.vehicle-debug-console [data-debug-action] { touch-action: none; user-select: none; }
+@container (min-width: 1200px) {
+  .vehicle-debug-console :is(.debug-open-loop, .debug-nav-row, .debug-fork-target) label {
+    grid-template-columns: max-content minmax(42px, 110px);
+    align-items: center;
+    gap: 6px;
+    font-weight: 400;
+  }
+  .vehicle-debug-console .debug-nav-row { align-items: center; }
+}
+@container (max-width: 1080px) {
+  .vehicle-debug-console #debug-panel { grid-template-columns: minmax(174px, .9fr) minmax(0, 2.15fr) minmax(0, 1.65fr); }
+  .vehicle-debug-console .debug-nav-row:not(.debug-arc-row) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .vehicle-debug-console .debug-nav-row .debug-actions { grid-column: 1 / -1; justify-self: start; }
+}
+@container (max-width: 880px) {
+  .vehicle-debug-console #debug-panel { grid-template-columns: minmax(165px, .9fr) minmax(0, 2fr); }
+  .vehicle-debug-console .debug-ros-panel { grid-column: 1 / -1; }
+  .vehicle-debug-console #debug-ros-map { min-height: 310px; }
+}
+@container (max-width: 540px) {
+  .vehicle-debug-console #debug-panel { grid-template-columns: minmax(0, 1fr); }
+  .vehicle-debug-console .debug-tabs button { flex: 1 1 auto; width: auto; min-width: 0; padding: 0 4px; font-size: 12px; }
+  .vehicle-debug-console .debug-toolbar h2 { font-size: 20px; }
+  .vehicle-debug-console .debug-session { flex-direction: column; align-items: stretch; }
+}

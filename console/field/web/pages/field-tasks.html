@@ -1,4 +1,122 @@
-<article class="panel">
-  <div class="panel-head"><h2>任务服务</h2><span class="badge">未接通</span></div>
-  <p class="panel-body">当前可以查看车辆状态。车端任务服务接通后才可派发任务。</p>
-</article>
+<link rel="stylesheet" href="/field-business.css">
+<div class="field-context" aria-label="调度环境">
+  <span><small>数据来源</small><strong id="field-source">正在读取环境</strong></span>
+  <span><small>联调车辆</small><strong id="field-vehicle-id">—</strong></span>
+  <span><small>当前生效地图</small><strong id="field-active-map">—</strong></span>
+  <a class="button" href="/vehicles/ros-debug">查看联调状态</a>
+</div>
+<div class="field-task-layout">
+  <article class="panel field-task-queue">
+    <div class="panel-head field-task-switch">
+      <h2>任务列表</h2>
+      <div class="actions" role="group" aria-label="任务列表类别">
+        <button type="button" id="field-live-tab" aria-pressed="true" aria-controls="field-live-records">到站任务</button>
+        <button type="button" id="field-draft-tab" aria-pressed="false" aria-controls="field-draft-records">业务草稿</button>
+      </div>
+    </div>
+    <div id="field-live-records">
+      <div class="panel-body field-filters">
+        <label>搜索任务<input id="field-task-search" type="search" placeholder="任务编号、名称或目标站点"></label>
+        <label>任务状态
+          <select id="field-task-filter">
+            <option value="">全部</option>
+            <option value="open">处理中</option>
+            <option value="succeeded">已完成</option>
+            <option value="cancelled">已取消</option>
+            <option value="problem">异常与待确认</option>
+          </select>
+        </label>
+        <div class="actions"><span class="badge" id="field-task-count">正在读取</span><a class="button field-new-link" href="#field-task-create">新建任务</a></div>
+      </div>
+      <div id="field-task-list"><p class="panel-body">正在读取任务。</p></div>
+      <section class="panel-body ruled" id="field-task-detail" aria-label="任务详情" hidden></section>
+    </div>
+    <section id="field-draft-records" aria-label="业务草稿列表" hidden>
+      <form id="field-draft-filters" class="panel-body field-draft-filters">
+        <label>搜索草稿<input name="search" type="search" placeholder="草稿名称或编号" maxlength="100"></label>
+        <label>任务类型
+          <select name="type">
+            <option value="">全部</option><option value="transport">物料搬运</option>
+            <option value="maintenance">设备维护</option><option value="inspection">安全检查</option>
+            <option value="charging">充电任务</option>
+          </select>
+        </label>
+        <label>优先级<select name="priority"><option value="">全部</option><option value="high">高</option><option value="medium">中</option><option value="low">低</option></select></label>
+        <label>状态<select name="state"><option value="">全部</option><option value="draft" selected>草稿</option><option value="archived">已归档</option></select></label>
+        <label>创建起始日期<input name="from" type="date"></label>
+        <label>创建截止日期<input name="to" type="date"></label>
+        <div class="actions">
+          <button type="submit">查询</button>
+          <button type="reset">重置</button>
+          <button type="button" class="primary" id="field-draft-new">新建草稿</button>
+        </div>
+      </form>
+      <div id="field-draft-list" aria-busy="false"></div>
+      <div class="panel-body actions field-draft-pages">
+        <span id="field-draft-count" role="status"></span>
+        <button type="button" id="field-draft-previous" disabled>上一页</button>
+        <button type="button" id="field-draft-next" disabled>下一页</button>
+      </div>
+    </section>
+  </article>
+  <article id="field-task-create" class="panel field-task-create" tabindex="-1">
+    <div class="panel-head"><h2 id="field-create-title">新建任务</h2></div>
+    <form id="field-task-form" class="panel-body field-form">
+      <label>任务类型
+        <select id="field-task-type" name="taskType">
+          <option value="standby">到站待命</option>
+          <optgroup label="CAS 业务草稿">
+            <option value="transport">物料搬运</option>
+            <option value="maintenance">设备维护</option>
+            <option value="inspection">安全检查</option>
+            <option value="charging">充电任务</option>
+          </optgroup>
+        </select>
+      </label>
+      <label>任务名称<input id="field-task-name" name="taskName" maxlength="100" placeholder="例如 到 LM8 待命" required></label>
+      <fieldset id="field-navigation-fields" class="field-form">
+        <label>目标站点
+          <select id="field-task-target" name="target" required disabled>
+            <option value="">等待生效地图</option>
+          </select>
+        </label>
+      </fieldset>
+      <fieldset id="field-cas-fields" class="field-form field-cas-fields" hidden disabled>
+        <legend>业务参数</legend>
+        <div id="field-draft-meta" class="field-draft-meta" hidden></div>
+        <label>关联地图<select id="field-draft-map" disabled><option value="">稍后选择</option></select></label>
+        <p id="field-draft-map-message" class="field-help" role="status">选择地图后填写站点。</p>
+        <fieldset class="field-draft-endpoint">
+          <legend>起始位置</legend>
+          <label>站点<select id="field-draft-start-station" disabled><option value="">暂不指定</option></select></label>
+          <label>动作<select id="field-draft-start-operation" disabled><option value="none">无</option><option value="pickup">取货</option><option value="dropoff">卸货</option></select></label>
+          <label id="field-draft-start-height-label" hidden>货叉高度（m）<input id="field-draft-start-height" type="number" min="0" max="10" step="any" disabled></label>
+        </fieldset>
+        <fieldset class="field-draft-endpoint">
+          <legend>目标位置</legend>
+          <label>站点<select id="field-draft-end-station" disabled><option value="">暂不指定</option></select></label>
+          <label>动作<select id="field-draft-end-operation" disabled><option value="none">无</option><option value="pickup">取货</option><option value="dropoff">卸货</option></select></label>
+          <label id="field-draft-end-height-label" hidden>货叉高度（m）<input id="field-draft-end-height" type="number" min="0" max="10" step="any" disabled></label>
+        </fieldset>
+        <fieldset class="field-draft-endpoint">
+          <legend>必经点</legend>
+          <ol class="field-waypoint-list" id="field-draft-waypoints"></ol>
+          <button type="button" id="field-draft-add-waypoint" disabled>添加必经点</button>
+        </fieldset>
+        <label>停靠点<select id="field-draft-end-point" disabled><option value="">暂不指定</option></select></label>
+        <label>运货高度（m）<input name="runHeight" type="number" min="0" max="10" step="any" placeholder="可留空"></label>
+        <label class="toggle"><input type="checkbox" name="isCycle">循环执行</label>
+        <label>优先级<select name="pry"><option value="medium">中</option><option value="high">高</option><option value="low">低</option></select></label>
+        <label>备注<textarea name="desc" rows="2" maxlength="2000"></textarea></label>
+      </fieldset>
+      <p id="field-task-readiness" class="field-help" role="status">正在读取车辆和地图状态。</p>
+      <div id="field-draft-actions" class="actions" hidden>
+        <button id="field-business-save" type="submit" class="primary" disabled>保存草稿</button>
+        <button id="field-draft-archive" type="button" hidden>归档草稿</button>
+        <button id="field-draft-clear" type="button">新建草稿</button>
+      </div>
+      <button id="field-task-submit" type="submit" class="primary" disabled>下发任务</button>
+    </form>
+  </article>
+</div>
+<script src="/field-business.js" defer></script>
