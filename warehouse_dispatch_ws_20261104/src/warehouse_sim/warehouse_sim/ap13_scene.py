@@ -1,0 +1,76 @@
+"""Geometry for the dedicated AP13 Gazebo workcell in the existing warehouse world."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+
+from warehouse_sim.route_graph import RouteGraph
+
+
+LM7 = 'LM7'
+LM8 = 'LM8'
+AP13 = 'AP13'
+EXIT = 'AP13_EXIT'
+EXIT_TURN = 'AP13_EXIT_TURN'
+WAIT = 'AP13_WAIT'
+
+
+def selected_scene():
+    path = os.environ.get('SIM_AP13_SCENE')
+    return json.loads(Path(path).read_text(encoding='utf-8')) if path else None
+
+
+def prepare(original, output):
+    document = json.loads(original.read_text(encoding='utf-8-sig'))
+    stations = {p['instanceName']: p.copy() for p in document['advancedPointList']
+                if p['instanceName'] in (LM7, LM8, AP13)}
+    prepoint = next((field.get('stringValue') for field in stations[AP13].get('property', ())
+                     if field.get('key') == 'prepoint'), None)
+    if prepoint != LM8:
+        raise ValueError('原始 AP13 的前置点应为 LM8')
+    for station in stations.values():
+        station['dir'] = -math.pi
+    for name, x, y, yaw in ((EXIT_TURN, 2.8, 8.35, math.pi / 2), (EXIT, 2.8, 11.7, math.pi / 2),
+                            (WAIT, 11.0, 11.1, -math.pi / 2)):
+        stations[name] = dict(instanceName=name, pos={'x': x, 'y': y}, dir=yaw)
+    inwards = {(LM7, LM8), (LM8, AP13)}
+    required = inwards | {(LM8, LM7), (AP13, LM8)}
+    curves = {}
+    for data in document['advancedCurveList']:
+        edge = data['startPos']['instanceName'], data['endPos']['instanceName']
+        if edge in required:
+            curves[edge] = {**data, 'drive_reverse': edge in inwards}
+    if set(curves) != required:
+        raise ValueError('原图缺少 AP13 进出站路线')
+    for a, b, c1, c2 in (
+            (LM7, EXIT_TURN, (3.9, 5.16), (2.8, 6.85)),
+            (EXIT_TURN, EXIT, (2.8, 9.45), (2.8, 10.6)),
+            (WAIT, LM7, (11.0, 8.0), (8.5, 5.16))):
+        curves[a, b] = dict(startPos=stations[a], endPos=stations[b], drive_reverse=False,
+                            controlPos1=dict(zip(('x', 'y'), c1)),
+                            controlPos2=dict(zip(('x', 'y'), c2)))
+    graph_path = output / 'ap13-routing.smap'
+    derived = {'header': {**document['header'], 'mapName': 'default-AP13-Gazebo'},
+               'advancedPointList': list(stations.values()), 'advancedCurveList': list(curves.values())}
+    RouteGraph(document=derived)
+    output.mkdir(parents=True, exist_ok=True)
+    graph_path.write_text(json.dumps(derived, ensure_ascii=False), encoding='utf-8')
+    spawns = [[stations[name]['pos']['x'], stations[name]['pos']['y'], stations[name]['dir']]
+              for name in (LM7, WAIT)]
+    fixture = output / 'scene.json'
+    fixture.write_text(json.dumps({'spawns': spawns, 'dispatch_smap': str(graph_path.resolve())}), encoding='utf-8')
+    return fixture
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('original', type=Path)
+    parser.add_argument('output', type=Path)
+    args = parser.parse_args()
+    print(prepare(args.original, args.output).resolve())
+
+
+if __name__ == '__main__':
+    main()

@@ -1676,7 +1676,7 @@ class Fleet:
             values = request.get('task')
             if not isinstance(values, dict) or values.get('id') != j.id or values.get('type') not in ('transport', 'move', 'standby'):
                 raise ValueError('编辑参数须保留任务编号，并使用搬运、移动或待命类型')
-            values = {'requirements': j.requirements, **values}
+            values = {'requirements': j.requirements, 'robot': j.requested_robot, 'allow_transfer': j.allow_transfer, **values}
             _, kind, goals, priority, robot, transfer, fingerprint, requirements = self.validate_submission(values)
             current = [j.kind, j.goals, j.priority]
             desired = [kind, goals, priority]

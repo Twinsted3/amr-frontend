@@ -67,7 +67,7 @@ class Fleet:
     def call(self, path, data=None):
         if self.address is None:
             raise ConnectionError('请在车队运行页面填写仿真地址并连接')
-        connection = HTTPConnection(*self.address, timeout=2 if data is None else 11)
+        connection = HTTPConnection(*self.address, timeout=2 if data is None else 25 if path == '/api/map-application' else 11)
         try:
             method = 'GET' if data is None else 'POST'
             body = None if data is None else json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
@@ -107,7 +107,7 @@ class Fleet:
                      and durability.get('adapters_ready') is True and not durability.get('storage_fault')
                      and not durability.get('fenced'))
             return {**value, **self.config(), 'connected': True, 'fresh': fresh, 'can_command': ready, 'session': session,
-                    'map_name': adapter.get('map_name')}
+                    'map_name': adapter.get('map_name'), 'map_version': state.get('map_version')}
         except (OSError, HTTPException, ValueError, RecursionError):
             message = ('仿真接口无法连接或返回无效状态' if self.address
                        else '请先填写仿真服务地址并点击保存并连接')
@@ -125,6 +125,26 @@ class Fleet:
         with self.lock:
             return self.send_command(body)
 
+    def apply_map(self, map_id):
+        with self.lock:
+            current = self.read_snapshot()
+            version = current.get('map_version')
+            if not current.get('map_application') or not current.get('can_command') or not version:
+                raise ValueError('ROS2/Gazebo 的换图接口未就绪')
+            with self.storage.lock:
+                document = self.storage.map(map_id, raw=True)
+            try:
+                status, reply = self.call('/api/map-application', {'document': document, 'expected_map': version})
+            except (OSError, HTTPException, ValueError, RecursionError) as error:
+                raise ValueError('未取得换图确认，请先核对运行地图和执行端版本') from error
+            if status != 200 or reply.get('event') != 'request_accepted' or not reply.get('map_version'):
+                raise ValueError(reply.get('reason') or reply.get('error') or '未取得换图确认')
+            with self.storage.lock, self.storage.db:
+                state = self.storage.state()
+                state.update(preview_map_id=map_id, gazebo_map_id=map_id, gazebo_map_version=reply['map_version'])
+                self.storage.store_state(state)
+            return {'map_id': map_id, 'map_name': document['header']['mapName'], 'map_version': reply['map_version']}
+
     def send_command(self, body):
         request = body.get('request')
         if not isinstance(request, dict) or ('operation' in request and request['operation'] not in OPERATIONS):
@@ -138,6 +158,10 @@ class Fleet:
             return 409, {'error': '仿真会话已变化，本次未提交。请核对当前地图和任务'}
         if body.get('connection') != self.connection_id:
             return 409, {'error': '连接配置已变化，请刷新车队状态后重新操作'}
+        if current.get('map_version') and body.get('map_version') not in (None, current['map_version']):
+            return 409, {'error': '运行地图已变化，请核对当前地图'}
+        if current.get('map_version'):
+            request = {**request, 'expected_map': current['map_version']}
         try:
             return self.call('/api/tasks', request)
         except (OSError, HTTPException, ValueError, RecursionError):

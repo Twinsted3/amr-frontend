@@ -6,6 +6,7 @@ Neither elapsed time nor a scheduler request can complete a handling operation.
 """
 import json
 import math
+import os
 from pathlib import Path
 import time
 import uuid
@@ -19,8 +20,9 @@ from nav_msgs.msg import Odometry
 from ament_index_python.packages import get_package_share_directory
 from warehouse_sim.execution_store import ExecutionStore
 from warehouse_sim.pose_tracker import PoseTracker
-from warehouse_sim.route_graph import RouteGraph
 from warehouse_sim.domain_owner import DomainOwner
+from warehouse_sim.gazebo_map_switch import GazeboMapSwitch, MapSwitchPeer
+from warehouse_sim.ap13_scene import selected_scene
 
 
 class SimActions(Node):
@@ -31,9 +33,11 @@ class SimActions(Node):
         self.names=[f'agv{i:02d}' for i in range(1,int(self.get_parameter('robots').value)+1)]
         self.store=ExecutionStore(self.get_parameter('database').value)
         self.owner=DomainOwner('actions')
-        self.path=Path(get_package_share_directory('warehouse_sim'))/'maps/warehouse.smap'
-        self.graph=RouteGraph(self.path)
-        self.map_sha='warehouse'
+        fixture = selected_scene()
+        self.path = (Path(fixture['dispatch_smap']) if fixture else
+                     Path(get_package_share_directory('warehouse_sim')) / 'maps/warehouse.smap')
+        self.map_peer=MapSwitchPeer(GazeboMapSwitch.from_environment(self.path))
+        self.graph=self.map_peer.switch.graph(self.map_peer.version)
         self.session=uuid.uuid4().hex
         self.tracker=PoseTracker(self,self.names)
         self.joints,self.speeds,self.active={},{},{}
@@ -79,7 +83,9 @@ class SimActions(Node):
             c=json.loads(msg.data);n=c['robot'];station=c['goal'];action=c['action'];cargo=c['cargo_id']
             if station not in self.graph.stations or not isinstance(cargo,str) or not cargo:
                 raise ValueError('invalid handling command')
-            if c.get('map_name') != self.map_sha:raise ValueError('handling map mismatch')
+            switch = self.map_peer.switch.state()
+            if switch['phase'] != 'stable' or c.get('map_name') != self.map_peer.version or switch['active'] != self.map_peer.version:
+                raise ValueError('handling map mismatch or switch in progress')
             if action=='stock' and n=='station':
                 self.stock(c)
                 return
@@ -140,7 +146,19 @@ class SimActions(Node):
         self.cargo = cargo
         self.status.publish(String(data=json.dumps(event)))
 
+    def map_switch_idle(self):
+        if self.active or self.loads:
+            raise ValueError('仍有装卸动作或载货车辆')
+
+    def install_map(self, graph, stops):
+        root = self.map_peer.switch.root
+        if os.environ.get('SIM_MAP_SWITCH_TEST') == 'true' and root and (root / 'fail-actions-once').is_file():
+            (root / 'fail-actions-once').unlink()
+            raise ValueError('验收注入：装卸执行端拒绝加载')
+        self.graph = graph
+
     def tick(self):
+        self.map_peer.update(self.map_switch_idle, self.install_map)
         now=time.monotonic()
         for n,a in list(self.active.items()):
             c=a['command'];joint=self.joints.get(n)
@@ -176,7 +194,9 @@ class SimActions(Node):
             if n not in self.active and any(r['state']=='INTERRUPTED' and r['body']['robot']==n for r in self.store.records()) and n in self.joints:
                 self.targets[n]=self.joints[n][1]
             p.publish(Float64(data=float(self.targets[n])))
-        self.state.publish(String(data=json.dumps(dict(session=self.session,database_id=self.store.database_id,map_name=self.map_sha,records=self.store.records(),loads=self.loads,cargo=self.cargo,joints={n:v[1] for n,v in self.joints.items()}))))
+        self.state.publish(String(data=json.dumps(dict(session=self.session,database_id=self.store.database_id,
+            map_name=self.map_peer.version,map_ack=self.map_peer.ack,active=list(self.active),
+            records=self.store.records(),loads=self.loads,cargo=self.cargo,joints={n:v[1] for n,v in self.joints.items()}))))
 
 
 def main():

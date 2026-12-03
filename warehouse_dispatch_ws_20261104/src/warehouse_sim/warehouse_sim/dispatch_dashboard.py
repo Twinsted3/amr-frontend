@@ -4,6 +4,7 @@ import math
 import threading
 import time
 import queue
+import uuid
 from datetime import datetime, timezone
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +14,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from std_msgs.msg import String
 from ament_index_python.packages import get_package_share_directory
-from warehouse_sim.route_graph import RouteGraph
+from warehouse_sim.gazebo_map_switch import GazeboMapSwitch
 from warehouse_sim.layout import obstacle_rectangles
 from warehouse_sim.web_requests import validate_request
 
@@ -25,10 +26,10 @@ class Dashboard(Node):
         self.declare_parameter('port', 8866)
         share = Path(get_package_share_directory('warehouse_sim'))
         self.page = (share/'web/dashboard.html').read_bytes()
-        graph = RouteGraph(share/'maps/warehouse.smap')
-        self.map = dict(width=72, height=52, stations=graph.stations,
-                        paths=[dict(start=a, end=b, points=graph.path_points([a,b])) for a,b in graph.edges],
-                        obstacles=obstacle_rectangles())
+        self.route_display = (share/'web/route-display.js').read_bytes()
+        self.map_switch = GazeboMapSwitch.from_environment(share/'maps/warehouse.smap')
+        self.map = {}
+        self.map_for(self.map_switch.state()['active'])
         self.latest, self.updated, self.scenario = {}, 0., {}
         self.events = deque(maxlen=150)
         self.lock = threading.Lock()
@@ -54,7 +55,8 @@ class Dashboard(Node):
                 self.end_headers();self.wfile.write(body)
 
             def do_POST(self):
-                if self.path!='/api/tasks':
+                applying = self.path == '/api/map-application' and bool(owner.map_switch.root)
+                if self.path != '/api/tasks' and not applying:
                     return self.reply(404,dict(error='接口不存在'))
                 origin=self.headers.get('Origin')
                 if origin and origin not in ('http://'+self.headers.get('Host',''),'https://'+self.headers.get('Host','')):
@@ -64,9 +66,21 @@ class Dashboard(Node):
                 request=None
                 try:
                     size=int(self.headers.get('Content-Length','0'))
-                    if not 0<size<=262144:raise ValueError('请求长度无效')
+                    if not 0 < size <= (12_000_000 if applying else 262144):raise ValueError('请求长度无效')
                     self.connection.settimeout(5)
-                    request=validate_request(json.loads(self.rfile.read(size)),owner.map['stations'])
+                    data = json.loads(self.rfile.read(size))
+                    switch = owner.map_switch.state()
+                    if applying:
+                        if not isinstance(data.get('document'), dict) or data.get('expected_map') != switch['active']:
+                            raise ValueError('必须提供候选地图和当前在用版本')
+                        candidate = owner.map_switch.stage(data['document'])
+                        request = dict(operation='apply_smap', request_id=uuid.uuid4().hex,
+                                       candidate=candidate, expected_map=switch['active'])
+                    else:
+                        if data.get('expected_map', switch['active']) != switch['active']:
+                            return self.reply(409, dict(error='地图已变化，请重新核对站点'))
+                        request = validate_request(data, owner.map_for(switch['active'])['stations'])
+                        request['expected_map'] = switch['active']
                     waiter=dict(ready=threading.Event(),result=None,deadline=time.monotonic()+8)
                     with owner.lock:
                         if time.monotonic()-owner.updated>3 or not owner.latest:
@@ -74,11 +88,11 @@ class Dashboard(Node):
                         if len(owner.pending)>=32:return self.reply(429,dict(error='请求过多，请稍后'))
                         owner.pending[request['request_id']]=waiter
                     owner.requests.put_nowait((request,waiter))
-                    if not waiter['ready'].wait(9):
+                    if not waiter['ready'].wait(22 if applying else 9):
                         return self.reply(202,dict(status='UNKNOWN',request_id=request['request_id'],id=request.get('id'),error='未收到调度确认；先查询队列，同编号重试，勿换编号重复下单'))
                     event=waiter['result']
                     return self.reply(200 if event['event']=='request_accepted' else 409,event)
-                except (ValueError,TypeError,queue.Full) as error:
+                except (ValueError,TypeError,AttributeError,OSError,queue.Full) as error:
                     return self.reply(400,dict(error=str(error)))
                 finally:
                     if request:
@@ -87,13 +101,16 @@ class Dashboard(Node):
             def do_GET(self):
                 if self.path in ('/', '/index.html'):
                     body, mime = owner.page, 'text/html; charset=utf-8'
+                elif self.path == '/route-display.js':
+                    body, mime = owner.route_display, 'application/javascript; charset=utf-8'
                 elif self.path == '/api/map':
-                    body, mime = json.dumps(owner.map).encode(), 'application/json'
+                    body, mime = json.dumps(owner.map_for(owner.map_switch.state()['active'])).encode(), 'application/json'
                 elif self.path == '/api/state':
                     with owner.lock:
                         body = json.dumps(dict(state=owner.latest, events=list(owner.events),
                                                scenario=owner.scenario, age_s=time.monotonic()-owner.updated,
-                                               tracks=owner.tracks, commands_ready=owner.task_pub.get_subscription_count()>0, source='LIVE_ROS_GAZEBO_AMCL')).encode()
+                                               tracks=owner.tracks, commands_ready=owner.task_pub.get_subscription_count()>0,
+                                               map_application=bool(owner.map_switch.root), source='LIVE_ROS_GAZEBO_AMCL')).encode()
                     mime = 'application/json'
                 else:
                     self.send_error(404)
@@ -110,6 +127,15 @@ class Dashboard(Node):
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.get_logger().info('Interactive simulation dashboard on http://0.0.0.0:8866')
+
+    def map_for(self, version):
+        if self.map.get('map_version') != version:
+            graph = self.map_switch.graph(version)
+            name = json.loads(graph.path.read_text(encoding='utf-8'))['header']['mapName']
+            self.map = dict(width=72, height=52, stations=graph.stations,
+                            paths=[dict(start=a, end=b, points=graph.path_points([a,b])) for a,b in graph.edges],
+                            obstacles=obstacle_rectangles(), map_version=version, map_name=name)
+        return self.map
 
     def publish_requests(self):
         while not self.requests.empty():

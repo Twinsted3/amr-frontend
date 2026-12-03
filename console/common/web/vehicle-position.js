@@ -53,7 +53,7 @@ function debugFleetPosition(fleet, profile, data) {
     : robot?.feedback_fresh === true;
   const online = Boolean(scene && robot && robot.dispatch_state !== 'removed' && robot.feedback_fresh !== false && available);
   if (scene) {
-    const key = JSON.stringify([fleet.connection, fleet.session, fleet.map_id, fleet.map_name]);
+    const key = JSON.stringify([fleet.connection, fleet.session, fleet.map_id, fleet.map_version, fleet.map_name]);
     const located = online && (lightweight || sample?.localization?.ok === true);
     return {map: {key, path: '/api/fleet/map', name: fleet.map_name, label: '仿真运行地图', fleet},
       online: online || profile?.telemetry?.online === true, pose: located ? debugPoseFrom(sample?.pose, name) : null,
@@ -69,7 +69,8 @@ function debugFleetGeometry(value, fleet) {
   if (value.connection !== fleet.connection) return null;
   if (value.session != null && value.session !== fleet.session) return null;
   if (fleet.map_id != null && (value.map_id !== fleet.map_id || value.session !== fleet.session)) return null;
-  const versionConfirmed = fleet.map_id != null ||
+  if (fleet.map_version != null && value.map_version !== fleet.map_version) return null;
+  const versionConfirmed = fleet.map_id != null || fleet.map_version != null ||
     (value.map_name != null ? value.map_name === fleet.map_name : fleet.map_name === 'warehouse');
   const finitePoint = point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite);
   const stations = Object.fromEntries(Object.entries(value.stations ?? {}).flatMap(([name, station]) => {

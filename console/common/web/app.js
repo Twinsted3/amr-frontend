@@ -221,9 +221,9 @@ function render() {
     const applied = !isSimulation && recordId === snapshot.active_map_id;
     $('map-detail-status').textContent = isSimulation ? (enabled ? (running ? '运行中' : '使用中') : '已导入') :
       [applied ? '调度生效' : '', enabled ? '浏览器预览' : ''].filter(Boolean).join(' · ') || '已导入';
-    $('map-enable').textContent = isSimulation ? (running ? '应用到仿真' : '使用') : '设为浏览器预览';
+    $('map-enable').textContent = isSimulation ? (snapshot.map_application ? '应用到仿真' : '使用') : '设为浏览器预览';
     $('map-detail-status').classList.toggle('teal', applied || (isSimulation && enabled));
-    $('map-enable').disabled = enabled;
+    $('map-enable').disabled = enabled && (!snapshot.map_application || Boolean(running));
     setMarkup($('map-detail-stats'), fields([['地图版本', `#${recordId}`],
       ['站点', Object.keys(geometry.stations).length], ['路径', geometry.edges.length], ['底图点', geometry.background.length]]));
     drawMap();
@@ -526,7 +526,7 @@ function renderMaps() {
       selectedForPreview ? '<span class="map-tag map-tag-preview">浏览器预览</span>' : '',
       map.scan_draft ? '<span class="map-tag map-tag-draft">待布站或连线</span>' : '',
     ].filter(Boolean).join('');
-    const action = isSimulation ? (running ? '应用' : '使用') : '设为预览';
+    const action = isSimulation ? (snapshot.map_application ? '应用' : '使用') : '设为预览';
     const apply = isSimulation || map.scan_draft ? '' :
       `<button type="button" class="map-button-success" data-field-map-apply="${map.id}" disabled>应用到导航</button>`;
     const preserve = !canDeleteMap || map.id === selected || applied || selectedForPreview;
@@ -536,7 +536,7 @@ function renderMaps() {
       <td class="map-storage-address">${renderMapStorage(map)}</td>
       <td><div class="row-actions">
         <a class="button map-button-primary" href="/maps/${map.id}">预览</a>
-        <button type="button" class="map-button-success" data-map="${map.id}" ${map.id === selected ? 'disabled' : ''}>${action}</button>${apply}
+        <button type="button" class="map-button-success" data-map="${map.id}" ${map.id === selected && (!snapshot.map_application || running) ? 'disabled' : ''}>${action}</button>${apply}
         <a class="button" href="/api/maps/${map.id}/file" download>下载</a>
         <a class="button map-button-warning" href="/map-editor?id=${map.id}">编辑</a>
         <button type="button" class="map-button-danger" data-delete-map="${map.id}" ${preserve ? 'disabled' : ''}>删除</button>
@@ -555,7 +555,7 @@ function renderMaps() {
 }
 
 function selectMap(id) {
-  const applyToFleet = isSimulation && snapshot.running_map_id;
+  const applyToFleet = isSimulation && snapshot.map_application === true;
   perform(() => request(applyToFleet ? '/api/fleet/map-application' : '/api/map-selection', {id}),
     applyToFleet ? '已应用仿真地图' : isSimulation ? '已使用地图' : '已设置浏览器预览地图');
 }

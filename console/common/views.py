@@ -7,6 +7,7 @@ from string import Template
 
 DIST = Path(__file__).resolve().parent / 'web'
 MODE_WEB = {mode: DIST.parent.parent / mode / 'web' for mode in ('field', 'sim')}
+ROUTE_DISPLAY = DIST.parent.parent.parent / 'warehouse_dispatch_ws_20261104/src/warehouse_sim/web/route-display.js'
 ASSET_TYPES = {'.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml'}
 PAGES = {
     '/': ('overview', 'overview', '地图总览', '查看当前使用的地图，或开启编辑。'),
@@ -37,7 +38,7 @@ def web_file(mode, name):
 def web_asset(mode, path):
     if not re.fullmatch(r'/[a-zA-Z0-9_-]+\.(?:js|css|svg)', path):
         return None
-    file = web_file(mode, path.removeprefix('/'))
+    file = ROUTE_DISPLAY if mode == 'sim' and path == '/route-display.js' else web_file(mode, path.removeprefix('/'))
     return (file, ASSET_TYPES[file.suffix]) if file.is_file() else None
 
 
@@ -81,7 +82,7 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False):
                                       web_file(mode, f'pages/{filename}.html').read_text(encoding='utf-8'))
     shell = Template(web_file(mode, 'shell.html').read_text(encoding='utf-8'))
     script = 'vehicle-debug.js' if name == 'vehicle-debug' else pages.PAGE_SCRIPTS.get(name)
-    scripts = f'<script src="/{script}" defer></script>' if script else ''
+    scripts = ''.join(f'<script src="/{asset}" defer></script>' for asset in (script or '').split())
     stylesheet = getattr(pages, 'PAGE_STYLESHEET', None)
     stylesheets = [stylesheet] if stylesheet else []
     if name in ('vehicle-debug', 'cas-tasks'):

@@ -33,6 +33,10 @@ case "${1:-help}" in
      echo 'SIM_TRAFFIC_POLICY 应指向交通规则 JSON 文件'; exit 1
    fi
    mkdir -p "$SIM_SESSION"
+   if [ "${SIM_MAP_SWITCH:-false}" = true ]; then
+     export SIM_MAP_SWITCH_DIR="$SIM_SESSION/smap-switch"
+     mkdir -p "$SIM_MAP_SWITCH_DIR"
+   fi
    if [ -n "${SIM_TRAFFIC_POLICY:-}" ]; then
      cp -- "$SIM_TRAFFIC_POLICY" "$SIM_SESSION/traffic_policy.json"
      export SIM_TRAFFIC_POLICY="$SIM_SESSION/traffic_policy.json"

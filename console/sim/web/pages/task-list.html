@@ -1,7 +1,8 @@
 <article class="panel">
       <div class="panel-head"><h2>调度任务队列</h2><div class="actions">
         <label>查找任务<input id="fleet-search" placeholder="编号、站点或车辆"></label>
-        <label>状态<select id="fleet-filter"><option value="all">全部</option><option value="active">未结束</option><option value="DONE">已完成</option><option value="FAILED">失败</option><option value="CANCELLED">已取消</option></select></label>
+        <label>状态<select id="fleet-filter"><option value="all">全部</option><option value="active">未结束</option><option value="QUEUED">排队中</option><option value="running">执行中</option><option value="paused">暂停中</option><option value="DONE">已完成</option><option value="FAILED">失败</option><option value="CANCELLED">已取消</option></select></label>
+        <label>类型<select id="fleet-type-filter"><option value="">全部类型</option><option value="transport">搬运</option><option value="move">移动后返程</option><option value="standby">到站待命</option><option value="charge">充电</option><option value="return">自动返程</option></select></label>
         <label class="toggle"><input type="checkbox" id="fleet-system" checked>显示自动充电和返程</label>
       </div></div>
       <div id="fleet-jobs"></div>

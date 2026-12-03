@@ -42,7 +42,7 @@ Gazebo 仿真版在「车队运行」连接 Ubuntu 的 ROS 调度服务。该服
 
 车辆管理可直接登记 ROS 2 车况。车端在现有 ROS 2 环境启动 `vehicle_gateway.py` 后，调度端使用 `--ros-status-target FIELD-01 18767` 绑定转发端口。在车端加 `--read-only` 时，网关只有订阅者。网页选 ROS 2 登记并点连接，显示里程计、诊断和相对叉高。旧 TCP 车况仍可通过同一台账登记。手动调试以 `--debug-target` 明确启用，且车辆和同一网关绑定时也会接收 ROS 2 车况。
 
-实车车辆详情收到登记编号匹配的在线车况后，可进入调试模式。登记的 `19301` 端口只用于车况。调试指令经本机控制台、SSH 转发和车端 ROS 2 网关，发送到诺达佳底盘的 `/cmd_vel`（`TwistStamped`）和 `/nuodajia/fork_command`（`Int8`）。
+已登记的实车可打开调试页面。启动实际动作需要登记匹配的在线车况和调试许可。登记的 `19301` 端口只用于车况。调试指令经本机控制台、SSH 转发和车端 ROS 2 网关，发送到诺达佳底盘的 `/cmd_vel`（`TwistStamped`）和 `/nuodajia/fork_command`（`Int8`）。
 
 1. 将 `field/vehicle_gateway.py` 放到车端。在与 `nuodajia_ros_bridge` 同用户、同 ROS 2 Kilted 环境、同 `ROS_DOMAIN_ID` 的终端运行。`FIELD-01` 替换为控制台的精确登记编号，ROS 发现范围可继续使用 `LOCALHOST`。
 
