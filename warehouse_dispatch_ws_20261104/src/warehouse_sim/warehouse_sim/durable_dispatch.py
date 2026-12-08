@@ -13,6 +13,7 @@ import math
 import time
 import uuid
 
+from warehouse_sim import task_trace as trace
 from warehouse_sim.fleet_core import Job, Robot
 from warehouse_sim.web_requests import MAX_BATCH_TASKS
 from warehouse_sim.scheduling_policy import validate_policy
@@ -209,8 +210,16 @@ class DurableDispatch:
         f.emit('restart_reconciliation_required', pending_commands=len(self.journal.commands()))
 
     def checkpoint(self, commands=(), acknowledgements=(), uncertain=False):
+        started = time.perf_counter_ns() if trace.stream else None
         self.revision = self.journal.commit(self.revision, self.state(for_storage=True), commands,
                                             self.fleet.events[self.event_cursor:], acknowledgements, uncertain)
+        if trace.stream:
+            jobs = {event.get('task_id') for event in self.fleet.events[self.event_cursor:]}
+            for event in self.fleet.events[self.event_cursor:]:
+                jobs.update(event.get('task_ids', ()))
+            jobs.update(self.fleet.robots[c['robot']].job for c in commands if c.get('robot') in self.fleet.robots)
+            trace.record('commit', revision=self.revision, start_ns=started, jobs=sorted(jobs - {None}),
+                         commands=[c['command_id'] for c in commands])
         self.event_cursor = len(self.fleet.events)
 
     def apply(self, action, *, fresh_admission=None):
@@ -646,6 +655,8 @@ class DurableDispatch:
                     self.fleet.emit('reconciliation_observation', robot=name, execution_id=execution,
                                     observed_event=event.get('event'))
                     continue
+                if trace.stream:
+                    trace.record('feedback', job=r.job, model=now, event=event.get('event'), command=event.get('command_id'))
                 self.fleet.on_route(event, now)
                 kind = {
                     'queued': 'goal', 'dispatched': 'goal', 'arrived': 'goal',

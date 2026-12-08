@@ -5,6 +5,7 @@ import math
 import json
 import time
 from datetime import datetime, timezone
+from warehouse_sim import task_trace as trace
 from warehouse_sim.assignment import match_job_resources, match_jobs, SOLVER
 from warehouse_sim.charging_policy import (
     ChargerObservation, ChargerProfile, UNMONITORED_CHARGER, WorkloadChargingPolicy,
@@ -149,6 +150,7 @@ class Fleet:
     def charger_distance(self, station, *, robot=None, now=None):
         return self.charger_escape(station, robot=robot, now=now)[0]
 
+    @trace.route
     def charger_escape(self, station, *, robot=None, now=None):
         candidates = []
         reserve = self.policy['reserve_soc']
@@ -178,6 +180,8 @@ class Fleet:
         return distance, floor
 
     def emit(self, event, **fields):
+        if trace.stream and event in {'created', 'assigned', 'next_vehicle_reserved', 'completed', 'sim_command_received'}:
+            trace.record(event, job=fields.get('task_id'), robot=fields.get('robot'))
         self.events.append(dict(event=event, **fields))
 
     def update(self, name, station, soc, now):
@@ -307,6 +311,7 @@ class Fleet:
     def distance(self, start, goal):
         return self.graph.distance(start, goal)
 
+    @trace.route
     def dispatch_distance(self, start, goal):
         return self.graph.bid_distance(start, goal, self.dispatch_closed_edges)
 
@@ -324,6 +329,7 @@ class Fleet:
                 profile.get('loaded_soc_per_m', self.policy['energy_per_m']),
                 profile.get('handling_s', self.policy['handling_s']))
 
+    @trace.route
     def dispatch_trip(self, start, stops, *, transport, loaded=False, robot=None, pallet=None, yaw=None):
         if robot is not None and forklift_footprint(robot.model):
             empty, carrying, _ = self.forklift_trip(start, stops, robot, pallet, yaw,
@@ -335,6 +341,7 @@ class Fleet:
             return 0., approach + onward
         return (approach, onward) if transport else (approach + onward, 0.)
 
+    @trace.route
     def forklift_trip(self, start, stops, robot, pallet, yaw, *, transport, loaded=False):
         empty, carrying, route = 0., 0., [start]
         blocked_chargers = {bay for bay, name in self.chargers.items() if (
@@ -429,7 +436,10 @@ class Fleet:
                                                         forecasts, escapes)
                 window.append((job, bids, reasons))
                 cursor += 1
+            solve_start = time.perf_counter_ns() if trace.stream else None
             chosen = match_jobs([{'id': job.id, 'bids': bids} for job, bids, _ in window if bids])
+            if trace.stream:
+                trace.record('pre_match', jobs=[job.id for job, _, _ in window], start_ns=solve_start, model=now)
             for job, bids, rejected in window:
                 vehicle = chosen.get(job.id)
                 if vehicle:
@@ -454,6 +464,7 @@ class Fleet:
         job.first_allocation_at = job.first_allocation_at or job.next_assigned_at
         self.emit('next_vehicle_reserved', task_id=job.id, robot=vehicle)
 
+    @trace.route
     def reservation_pose(self, name, robot):
         current = self.jobs.get(robot.job)
         if current and (current.kind == 'charge' or current.state not in ('EXECUTING', 'HANDLING', 'NEXT_LEG')
@@ -475,6 +486,7 @@ class Fleet:
                 remaining_time += handling
         return station, heading, remaining_time, used_soc
 
+    @trace.offers
     def reservation_offers(self, job, now, feedback_unavailable, owners, charging, forecasts, escapes):
         stops = self.remaining_stops(job)
         try:
@@ -557,6 +569,7 @@ class Fleet:
         return {edge for edge, cells in self.graph.edge_cells.items()
                 if not cells.isdisjoint(self.reserved_cells)}
 
+    @trace.offers
     def bids(self, job, now, *, occupied_edges=None, feedback_unavailable=(), charging_candidates=None,
              unbound=False):
         self.refresh_policy(now)
@@ -857,7 +870,10 @@ class Fleet:
                     bids = [{**bid, 'cost': min(1e9, bid['cost'] + penalty)}
                             if bid['robot'] in critical else bid for bid in bids]
                 candidates.append(dict(id=j.id, bids=bids, resources=tuple(dict.fromkeys(resources))))
+            solve_start = time.perf_counter_ns() if trace.stream else None
             selected, optimal = match_job_resources(candidates)
+            if trace.stream:
+                trace.record('match', jobs=[j.id for j in group], start_ns=solve_start, model=now, selected=selected)
             compute_ms=(time.perf_counter()-decision_started)*1000
             if selected:self.emit('assignment_planned',allocation=selected,total_cost=sum(next(b['cost'] for b in j.bids if b['robot']==selected[j.id]) for j in group if j.id in selected),window=len(group),rule='maximize_count_then_FIFO_then_cost',decision_compute_ms=compute_ms, optimal=optimal)
             for j in group:
@@ -1071,6 +1087,7 @@ class Fleet:
         return any(other != name and (robot.station == station or
                    station in self.charger_occupancy.get(other, ())) for other, robot in self.robots.items())
 
+    @trace.route
     def charge_path(self, start, goal, *, robot=None, start_yaw=None):
         shape = forklift_footprint(robot.model) if robot is not None else None
         path, distance = self.graph.vehicle_bid_route(

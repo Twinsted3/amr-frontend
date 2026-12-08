@@ -12,6 +12,7 @@ ROS_SOURCE = WORKSPACE / 'warehouse_dispatch_ws_20261104/src/warehouse_sim'
 sys.path.insert(0, str(ROS_SOURCE))
 sys.path.insert(0, str(WORKSPACE))
 
+from warehouse_sim import task_trace as trace
 from warehouse_sim.cycle_recovery import PARKING_RADIUS
 from warehouse_sim.durable_dispatch import DurabilityError, DurableDispatch
 from warehouse_sim.fleet_core import Fleet, Job, Robot
@@ -402,6 +403,8 @@ class LightweightFleet:
                 if operation == 'recover_execution':
                     raise ValueError('请在原仿真会话查看故障记录')
                 tasks = request.get('tasks', [request] if operation is None else [])
+                if trace.stream and tasks:
+                    trace.record('request_validated', jobs=[item['id'] for item in tasks], received_ns=received_ns, model=engine.tick)
                 validated = [request['task']] if operation == 'update' else tasks
                 for task in validated:
                     goals = [task[key] for key in ('pickup', 'dropoff', 'goal') if key in task]
@@ -419,6 +422,9 @@ class LightweightFleet:
                                        preassign_batch=engine.rolling_admission,
                                        feedback_unavailable=engine.feedback_unavailable)
                 committed_ns = time.perf_counter_ns()
+                if trace.stream and tasks:
+                    trace.record('enqueued', jobs=[item['id'] for item in tasks], model=engine.tick,
+                                 admissions={item['id']: engine.fleet.jobs[item['id']].admission for item in tasks})
                 assignments = {}
                 admission = {}
                 for task in tasks if operation is None or engine.rolling_admission else ():

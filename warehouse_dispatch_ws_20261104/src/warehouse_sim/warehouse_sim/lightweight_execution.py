@@ -1088,6 +1088,7 @@ class LightweightExecution:
         return False
 
     def step(self):
+        from warehouse_sim import task_trace as trace
         self.tick += 1
         self.hold_blocked_segments()
         feedback = self.finish_segments()
@@ -1123,6 +1124,9 @@ class LightweightExecution:
             # cannot release workstations or update charger occupation.
             positions = {name: pose for name, pose in self.poses().items()
                          if name not in self.feedback_unavailable}
+            if trace.stream and eligible is not None:
+                trace.record('outside_window', model=self.tick, jobs=[j.id for j in self.fleet.jobs.values()
+                             if j.state == 'QUEUED' and j.id not in eligible])
             commands = self.service.tick(self.tick, positions=positions,
                                          eligible=eligible,
                                          feedback_unavailable=self.feedback_unavailable)
@@ -1138,6 +1142,8 @@ class LightweightExecution:
             commands = ()
         feedback = []
         for command in commands:
+            if trace.stream:
+                trace.record('sim_send', job=self.fleet.robots[command['robot']].job, model=self.tick, command=command['command_id'])
             self.service.published(command)
             robot = command['robot']
             if command.get('action'):
