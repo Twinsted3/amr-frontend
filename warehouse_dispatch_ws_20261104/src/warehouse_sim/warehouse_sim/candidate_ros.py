@@ -62,11 +62,24 @@ class CandidateBridge:
     def poll(self):
         for name, publisher in self.transmit.items():
             if publisher.get_subscription_count():
-                publish(publisher, self.service.query(name))
+                self.prompt(name)
+
+    def prompt(self, name):
+        with self.service.lock:
+            pending = self.service.challenges.get(name)
+            if pending and self.service.clock() - pending[1] < self.service.freshness:
+                return
+            publish(self.transmit[name], self.service.query(name))
 
     def receive(self, name, msg):
         try:
-            for envelope in self.service.observe(name, unpack(msg)):
+            received_ns = time.perf_counter_ns()
+            body = unpack(msg)
+            if body.get('op') == 'state_changed':
+                if body.get('robot') == name and body.get('server') == self.service.session:
+                    self.prompt(name)
+                return
+            for envelope in self.service.observe(name, body, received_ns):
                 command = envelope['command']
                 publish(self.transmit[name], envelope)
                 if trace.stream:
@@ -74,6 +87,10 @@ class CandidateBridge:
                 with self.service.lock:
                     self.service.core.published(command)
                 self.node.get_logger().info(f"sent {name} {command['op']} {command['command_id']}")
+            if body.get('phase') == 'cleared' and body.get('retired') is True:
+                for other, state in self.service.vehicles.items():
+                    if name in state.get('blockers', ()):
+                        self.prompt(other)
         except (ValueError, TypeError, KeyError, OverflowError, RuntimeError) as error:
             self.service.rejected(name, error)
             self.node.get_logger().warning(f'{name}: {error}', throttle_duration_sec=1)

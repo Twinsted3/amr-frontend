@@ -38,6 +38,31 @@ def prepare(path, count=2):
     return dest
 
 
+def prepare_traffic(path):
+    path.mkdir(parents=True, exist_ok=False)
+    xy = dict(A=(0, 0), B=(28, 0), Y=(14, 12), C=(0, -15), D=(0, 15),
+              P=(-12, -10), Q=(-12, 10), E=(45, -15), F=(45, 15), CP_TEST=(29, 30))
+    points = {n: dict(instanceName=n, pos=dict(x=x, y=y)) for n, (x,y) in xy.items()}
+    curves = []
+    for a, b in [('A','B'), ('B','A'), ('A','Y'), ('Y','B'), ('Y','A'), ('C','A'), ('A','D'),
+                 ('C','P'), ('P','Q'), ('Q','D'), ('E','F'), ('D','CP_TEST'), ('F','CP_TEST'), ('B','CP_TEST')]:
+        p, q = points[a]['pos'], points[b]['pos']
+        controls = [{k: p[k]+(q[k]-p[k])*t for k in p} for t in (1/3, 2/3)]
+        curves.append(dict(startPos=points[a], endPos=points[b], controlPos1=controls[0], controlPos2=controls[1],
+                           clearance_width_m=4.))
+    document = dict(header=dict(mapName='g2-traffic', mapType='2D-Map', resolution=.1),
+                    advancedPointList=list(points.values()), advancedCurveList=curves)
+    profile = dict(vehicles=dict(v_1='A', v_2='B', v_3='C', v_4='E'), smap='candidate.smap', map_version=1,
+                   stops=['A','B','Y','C','D','E','F','CP_TEST'], yield_bays=['Y'],
+                   virtual_free_space_m=[-20,-20,53,37], traffic_resources={
+                       'aisle': dict(edges=[['A','B'],['B','A']], capacity=1),
+                       'cross-zone': dict(edges=[['E','F'],['C','P'],['C','A']], capacity=1)})
+    (path/profile['smap']).write_text(json.dumps(document))
+    target = path/'profile.json'
+    target.write_text(json.dumps(profile, indent=2))
+    return target
+
+
 def verify_ledger(path):
     profile = json.loads((path/'profile.json').read_text())
     graph = candidate_graph(profile, json.loads((path/profile['smap']).read_text()))
@@ -72,7 +97,7 @@ def verify_ledger(path):
     return dict(grants=checks, matched_outbox_inbox=len(commands), open_grants=len(active))
 
 
-def exercise(path, profile, *, roster_smoke=False):
+def exercise(path, profile, *, roster_smoke=False, traffic=False):
     from warehouse_sim.candidate_ros import isolated_domain, publish, qos, unpack
     import rclpy
     from rclpy.node import Node
@@ -98,7 +123,8 @@ def exercise(path, profile, *, roster_smoke=False):
     injection = {}
     def record(topic, message):
         body = unpack(message)
-        latest[topic] = body
+        if body.get('op') != 'state_changed':
+            latest[topic] = body
         command = body.get('command', {})
         if command.get('job') == 'warmup' and command['command_id'] not in repeated:
             repeated.add(command['command_id'])
@@ -136,7 +162,7 @@ def exercise(path, profile, *, roster_smoke=False):
         args = ([str(ROOT/'console/app.py'), '--mode','field','--candidate-fleet',str(profile),
                  '--db',str(path/'console.db'),'--port',str(port)] if name == 'server' else
                 ['-m','warehouse_sim.virtual_peer',str(profile),name,str(path/(name+'.db')),
-                 '--virtual-clear-file',str(path/(name+'.place'))])
+                 *([] if traffic else ['--virtual-clear-file',str(path/(name+'.place'))])])
         log = (path/(name+'.log')).open('a')
         try:
             children[name] = subprocess.Popen([sys.executable,'-u',*args], cwd=ROOT, env=env, stdout=log, stderr=log)
@@ -162,6 +188,20 @@ def exercise(path, profile, *, roster_smoke=False):
         expected_nodes.add(('coordinator','/amr_candidate'))
         wait('graph_discovered', lambda _: expected_nodes <= set(observer.get_node_names_and_namespaces()))
         nodes = observer.get_node_names_and_namespaces()
+        if traffic:
+            api(order('region-first','v_4','F'))
+            wait('region_claimed', lambda s: s['vehicles']['v_4']['grant'])
+            api(order('detour','v_3','D'))
+            wait('region_wait', lambda s: 'v_4' in s['vehicles']['v_3'].get('blockers', []))
+            wait('detour_committed', lambda s: 'P' in (s['vehicles']['v_3']['grant'] or {}).get('nodes', []))
+            wait('detour_complete', state_is('detour', 'DONE'))
+            api(order('swap-a','v_1','B'))
+            api(order('swap-b','v_2','A'))
+            wait('joint_recovery_committed', lambda s: s.get('recovery'))
+            final = wait('original_tasks_completed', lambda s: all(j['state']=='DONE' for j in s['jobs'].values()))
+            assert final['vehicles']['v_1']['station']=='B' and final['vehicles']['v_2']['station']=='A'
+            assert any(e['event']=='traffic_recovery_clear' and not e['remaining'] for e in final['audit'])
+            return dict(passed=True, nodes=nodes, port=port, transitions=transitions)
         if roster_smoke:
             for index in range(len(roster)):
                 api(dict(id=f'roster-{index}', type='move', goal=f'DROP_{index}'))
@@ -257,11 +297,12 @@ if __name__ == '__main__':
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--roster-smoke', type=int, choices=range(1, 5),
                         help='verify independent sessions and unpinned orders for the selected roster size')
+    parser.add_argument('--traffic', action='store_true', help='four-peer zone, detour and cyclic swap')
     args = parser.parse_args()
     path = args.new_directory.resolve()
-    profile = prepare(path, count=args.roster_smoke or 2)
+    profile = prepare_traffic(path) if args.traffic else prepare(path, count=args.roster_smoke or 2)
     if not args.prepare_only:
-        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None)
+        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None, traffic=args.traffic)
         result['ledger'] = verify_ledger(path)
         (path/'result.json').write_text(json.dumps({k:v for k,v in result.items() if k != 'transitions'}, indent=2))
         print('PASS', path, flush=True)

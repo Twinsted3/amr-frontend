@@ -11,7 +11,10 @@ import uuid
 
 from warehouse_sim.durable_dispatch import DurableDispatch
 from warehouse_sim.fleet_core import Fleet
-from warehouse_sim.route_graph import RouteGraph, occupied_cells
+from warehouse_sim.route_graph import RouteGraph, RouteError
+from warehouse_sim.traffic_authority import TrafficAuthority, VIRTUAL_RADIUS_M
+from warehouse_sim.traffic_policy import wait_cycles
+from warehouse_sim.cycle_recovery import CycleVehicle, plan_cycle
 from warehouse_sim.vehicle_contract import (AuthorizedMotion, ExecutionRef, HandlingCommand, SegmentArrival,
                                             StopRequest, VehicleIdentity, VehicleTelemetry, identifier, number)
 from warehouse_sim import task_trace as trace
@@ -24,9 +27,6 @@ def uid():
 def pose_at(graph, station):
     point = graph.stations[station]
     return [point['pos']['x'], point['pos']['y'], point.get('dir', 0.)]
-
-
-VIRTUAL_RADIUS_M = 2.3
 
 
 def candidate_graph(config, document):
@@ -58,6 +58,12 @@ class CandidateDispatch(DurableDispatch):
         if saved.get('traffic', {}).get('configuration') != self.initial['configuration']:
             raise ValueError('candidate map, roster or holding points changed; reconcile before use')
         super().restore(saved, now)
+        for v in self.traffic['vehicles'].values():
+            v.update(safe=False, forecast=None, blockers=[], waiting_for=None)
+            v.pop('wait_since', None)
+            v.pop('expected_clear', None)
+        for incident in self.traffic.get('wait_events', {}).values():
+            incident.pop('retry', None)
 
 
 class FleetExecution:
@@ -74,6 +80,7 @@ class FleetExecution:
                 or len(set(self.homes.values())) != len(self.homes)
                 or not set(self.homes.values()) <= self.graph.stations.keys()):
             raise ValueError('invalid candidate vehicle roster or homes')
+        self.authority = TrafficAuthority(self.graph, config)
         self.stops = set(config['stops'])
         if not set(self.homes.values()) <= self.stops <= self.graph.stations.keys():
             raise ValueError('unknown or missing holding point')
@@ -115,6 +122,17 @@ class FleetExecution:
     def request(self, data, received_ns=None):
         with self.lock:
             now = self.clock()
+            if data.get('operation') == 'set_closures':
+                closed = self.authority.edges(data.get('edges'))
+                if type(data.get('map_version')) is not int or data['map_version'] != self.version:
+                    raise ValueError('closure map version differs')
+                def restrict():
+                    self.discard_recovery('road restrictions changed')
+                    self.core.traffic['closures'] = sorted(closed)
+                    self.event('closure_changed', name=None, edges=sorted(closed))
+                    return None, [], []
+                self.core.apply(restrict)
+                return dict(id='closures', state='applied')
             if data.get('operation') == 'confirm_stock':
                 job = self.fleet.jobs.get(data.get('id'))
                 if not job or job.kind != 'transport' or data.get('station') != job.goals[0]:
@@ -137,6 +155,8 @@ class FleetExecution:
                         return None, [], []
                     if job.state == 'RECONCILING':
                         raise ValueError('reconcile vehicle before changing execution')
+                    if job.robot in self.core.traffic.get('recovery', {}).get('members', []):
+                        self.discard_recovery('member cancelled')
                     command = self.fleet.cancel(job.id, now=now)
                     if command:
                         v = self.vehicles[job.robot]
@@ -151,6 +171,7 @@ class FleetExecution:
                     raise ValueError('task endpoint must be a configured holding point')
                 if set(data.get('requirements', {}).get('via', [])) - self.stops:
                     raise ValueError('via must be a holding point')
+                self.authority.stops.validate_destinations([data[k] for k in ('goal', 'dropoff', 'pickup') if k in data])
                 self.fleet.validate_submission(data)
                 if trace.stream:
                     trace.record('request_validated', jobs=[data['id']], received_ns=received_ns or time.perf_counter_ns())
@@ -167,8 +188,10 @@ class FleetExecution:
                 job = self.fleet.jobs[data['id']]
             return dict(id=job.id, state=job.state, reserved=job.next_robot, robot=job.robot)
 
-    def observe(self, name, msg):
+    def observe(self, name, msg, received_ns=None):
+        queued_ns = time.perf_counter_ns()
         with self.lock:
+            acquired_ns = time.perf_counter_ns()
             now = self.clock()
             challenge = self.challenges.get(name)
             if msg.get('robot') != name:
@@ -226,7 +249,20 @@ class FleetExecution:
                     if command:
                         commands.append(command)
                 return None, commands, acks
-            _, commands = self.core.apply(transaction)
+            decision_ns = []
+            def timed_transaction():
+                result = transaction()
+                decision_ns.append(time.perf_counter_ns())
+                return result
+            _, commands = self.core.apply(timed_transaction)
+            if trace.stream:
+                trace.record('traffic_commit', robot=name, boot=msg.get('boot'), seq=msg.get('seq'),
+                             phase=msg.get('phase'), source_wall_ns=msg.get('source_wall_ns'),
+                             received_ns=received_ns or queued_ns, queued_ns=queued_ns, acquired_ns=acquired_ns,
+                             decision_ns=decision_ns[0], revision=self.core.revision,
+                             waiting=self.vehicles[name].get('blockers', []),
+                             command=commands[0]['command_id'] if commands else None,
+                             feedback_command=msg.get('command_id'))
             return [dict(command=c, nonce=msg['nonce'], peer_nonce=msg['peer_nonce'], server=self.session) for c in commands]
 
     def hold(self, name, reason):
@@ -251,7 +287,7 @@ class FleetExecution:
             if phase not in ('accepted', 'executing', 'done', 'cleared', 'stopped', 'interrupted'):
                 self.hold(name, 'unknown execution state')
                 return
-            if not self.footprint(sample.pose) <= set(map(tuple, grant['cells'])):
+            if not self.authority.parked(sample.pose, bool(sample.cargo_id)) <= set(map(tuple, grant['cells'])):
                 self.hold(name, 'pose outside granted envelope')
                 return
             if grant['op'] == 'handling' and phase == 'cleared':
@@ -264,7 +300,7 @@ class FleetExecution:
               or math.dist(sample.pose[:2], pose_at(self.graph, v['station'])[:2]) > .05):
             self.hold(name, 'idle position, execution or load mismatch')
             return
-        v.update(pose=list(sample.pose), safe=True, reason='', phase=phase)
+        v.update(pose=list(sample.pose), safe=True, reason='', phase=phase, loaded=bool(sample.cargo_id))
         self.fleet.update(name, v['station'], sample.soc, self.clock())
         if job and job.state == 'RECONCILING':
             job.state = job.reconcile_state
@@ -289,6 +325,7 @@ class FleetExecution:
         self.fleet.update(name, v['station'], sample.soc, self.clock())
         self.event('grant_cleared', name, task_id=job.id, grant_id=grant['grant_id'], station=v['station'],
                    stopped=sample.stopped, pose=list(sample.pose), boot=v['boot'])
+        self.advance_recovery(name, grant)
         acks.append((grant['task_id'], 'goal', grant['command_id']))
         v.pop('stop_id', None)
         if grant['op'] == 'handling':
@@ -306,7 +343,7 @@ class FleetExecution:
     def finish_cancel(self, name, job):
         v = self.vehicles[name]
         self.fleet.fail(job, job.cancel_reason, cancelled=True)
-        v.update(cancel=False, intent=None)
+        v.update(cancel=False, intent=None, blockers=[], waiting_for=None, forecast=None)
 
     def schedule(self, now):
         absent = {name for name in self.homes if not self.fresh(name)}
@@ -317,10 +354,152 @@ class FleetExecution:
         for intent in self.fleet.tick(now, feedback_unavailable=absent, supplied=supplied):
             self.vehicles[intent['robot']]['intent'] = intent
 
-    @staticmethod
-    def footprint(pose):
-        # Conservative circular envelope for the configured virtual unloaded/loaded peer.
-        return occupied_cells([pose[:2]], radius=VIRTUAL_RADIUS_M)
+    def occupied(self, name):
+        v = self.vehicles[name]
+        grant = v['grant']
+        if grant:
+            return set(map(tuple, grant['cells'])), self.authority.claims(tuple(grant['nodes']))
+        resources = self.authority.claims((v['station'],))
+        parked = self.authority.parked(v['pose'], v.get('loaded', False) or not self.fresh(name))
+        return self.authority.guard(parked, resources), resources
+
+    def choose_passage(self, name, intent, job, fixed=None):
+        v = self.vehicles[name]
+        authority = self.authority
+        others = {n: self.occupied(n) for n in self.vehicles if n != name}
+        closed = authority.closed | frozenset(map(tuple, self.core.traffic.get('closures', [])))
+        routes = [fixed] if fixed else authority.routes(v['station'], intent['goal'], v['pose'][2],
+                                                        bool(v.get('loaded')), closed)
+        now = self.clock()
+        options = []
+        for index, route in enumerate(routes):
+            end = next((i for i in range(1, len(route)) if route[i] in self.stops), len(route)-1)
+            nodes = tuple(route) if fixed else tuple(route[:end+1])
+            if nodes[0] != v['station'] or not closed.isdisjoint(zip(nodes, nodes[1:])):
+                continue
+            try:
+                passage = authority.passage(nodes, v['pose'], bool(v.get('loaded')), intent.get('action') == 'pickup')
+            except RouteError:
+                continue
+            blockers = authority.blockers(passage, others)
+            predicted = now
+            for owner in blockers:
+                other = self.vehicles[owner]
+                # A late or parked owner has an unknown release. Polls never retire that claim.
+                predicted = max(predicted, other.get('expected_clear', now) if other['grant'] else now + 30.)
+            # Pending exclusive-resource windows yield to an earlier eligible waiter.
+            for owner, other in self.vehicles.items():
+                window = other.get('forecast')
+                if (owner == name or fixed or not window or not self.fresh(owner) or other['grant']
+                        or not other['intent'] or other.get('cancel') or window['until'] < now
+                        or (other.get('wait_since', now), owner) >= (v.get('wait_since', now), name)):
+                    continue
+                if (set(window['exclusive']) & passage.resources and name not in other.get('blockers', [])):
+                    blockers.append(owner)
+                    predicted = max(predicted, window['until'])
+            duration = authority.length(route) / .5
+            switched = v.get('preferred') and v['preferred'] != list(route)
+            penalty = 2. if switched else 0.
+            options.append(((bool(blockers), predicted + duration + penalty, index), passage,
+                            sorted(set(blockers)), predicted, list(route)))
+        if not options:
+            raise RouteError('no permitted stop-to-stop trajectory')
+        rank, passage, blockers, predicted, route = min(options, key=lambda row: row[0])
+        if blockers:
+            if blockers != v.get('blockers'):
+                self.event('grant_wait', name, task_id=job.id, owner=blockers[0], blockers=blockers,
+                           resources=sorted(passage.resources), nodes=passage.nodes)
+            v.setdefault('wait_since', now)
+            v.update(blockers=blockers, waiting_for=blockers[0], preferred=route,
+                     forecast=dict(start=predicted, until=predicted + passage.distance/.5 + .2,
+                                   exclusive=sorted(r for r in passage.resources if authority.resources[r][0] == 1)))
+            return
+        if rank[-1]:
+            self.event('traffic_reroute', name, task_id=job.id, nominal=list(routes[0]), route=route)
+        v.pop('wait_since', None)
+        v.update(blockers=[], waiting_for=None, preferred=None, forecast=None,
+                 expected_clear=now + passage.distance/.5 + .2)
+        return passage
+
+    def discard_recovery(self, reason):
+        previous = self.core.traffic.pop('recovery', None)
+        if previous:
+            self.event('traffic_recovery_replan', None, incident=previous['id'], reason=reason)
+
+    def recovery_step(self, name):
+        ledger = self.core.traffic
+        recovery = ledger.get('recovery')
+        if recovery:
+            members = recovery['members']
+            if name not in members:
+                return None
+            if any(not self.fresh(n) or self.vehicles[n].get('cancel') for n in members):
+                return False
+            step = recovery['steps'][0]
+            if step['robot'] != name:
+                return False
+            if (self.vehicles[name]['intent'] or {}).get('task_id') != step['task']:
+                return False
+            return step['nodes']
+        waits = {n: dict(blockers=v['blockers']) for n, v in self.vehicles.items()
+                 if v.get('blockers') and v['intent'] and not v['grant'] and not v.get('cancel')}
+        groups = wait_cycles(waits)
+        incidents = ledger.setdefault('wait_events', {})
+        for key in list(incidents):
+            if key.split('|') not in groups:
+                incidents.pop(key)
+        for members in groups:
+            if name not in members or not all(self.fresh(n) and self.vehicles[n]['phase'] == 'idle' for n in members):
+                continue
+            key = '|'.join(members)
+            incident = incidents.get(key)
+            if not incident:
+                incident = incidents[key] = dict(id=uid(), status='detected')
+                self.event('traffic_cycle', name, members=members, incident=incident['id'])
+            if self.clock() < incident.get('retry', 0):
+                continue
+            outside = [n for n in self.vehicles if n not in members]
+            occupied = set().union(*(self.occupied(n)[0] for n in outside))
+            vehicles = []
+            for n in members:
+                v = self.vehicles[n]
+                vehicles.append(CycleVehicle(n, v['station'], v['intent']['goal'], 'loaded' if v.get('loaded') else None,
+                                             frozenset(self.occupied(n)[0]), tuple(v['pose'][:2]), v['pose'][2]))
+            def trajectory(robot, nodes, yaw):
+                loaded = bool(self.vehicles[robot].get('loaded'))
+                pose = pose_at(self.graph, nodes[0])
+                pose[2] = yaw
+                path = self.authority.passage(nodes, pose, loaded)
+                return path.cells, self.authority.parked(path.points[-1], loaded), path.points[-1][2]
+            started = time.perf_counter_ns()
+            moves, status = plan_cycle(self.graph, vehicles, self.authority.stops,
+                        {self.vehicles[n]['station'] for n in outside}, set(), occupied, waits=waits,
+                        closed_edges=self.authority.closed | set(map(tuple, ledger.get('closures', []))),
+                        trajectory=trajectory, geometry=lambda *_: {'split_reverse': True}, budget_s=.045)
+            if incident['status'] != status:
+                self.event('traffic_recovery_plan', name, incident=incident['id'], status=status,
+                           plan_ns=time.perf_counter_ns()-started, moves=len(moves))
+            incident.update(status=status, retry=self.clock()+1.)
+            if moves:
+                ledger['recovery'] = dict(id=incident['id'], members=members, steps=[
+                    dict(robot=m.robot, nodes=list(m.nodes), task=self.vehicles[m.robot]['intent']['task_id'])
+                    for m in moves])
+                return self.recovery_step(name)
+        return None
+
+    def advance_recovery(self, name, grant):
+        r = self.core.traffic.get('recovery')
+        if not r or grant.get('recovery') != r['id']:
+            return
+        step = r['steps'][0]
+        if (step['robot'], step['nodes'], step['task']) != (name, list(grant['nodes']), grant['task_id']):
+            raise ValueError('recovery clearance does not match committed step')
+        r['steps'].pop(0)
+        self.event('traffic_recovery_clear', name, incident=r['id'], grant_id=grant['grant_id'],
+                   remaining=len(r['steps']))
+        if not r['steps']:
+            self.core.traffic.pop('recovery')
+            self.core.traffic.get('wait_events', {}).pop('|'.join(r['members']), None)
 
     def next_command(self, name):
         v = self.vehicles[name]
@@ -343,42 +522,36 @@ class FleetExecution:
             return
         if any(not other['safe'] for other in self.vehicles.values()):
             return
-        route = self.graph.route(v['station'], intent['goal'])
-        end = next((i for i in range(1, len(route)) if route[i] in self.stops), len(route)-1)
-        nodes = route[:end+1]
-        points = [tuple(v['pose'])]
-        directions = {edge in self.graph.reverse_edges for edge in zip(nodes, nodes[1:])}
-        if len(directions) > 1:
-            v['reason'] = 'direction change requires a configured holding point'
+        step = self.recovery_step(name)
+        if step is False:
             return
-        for edge in zip(nodes, nodes[1:]):
-            points.extend(self.graph.vehicle_edge_points(edge))
-        if len(points) == 1:
-            points.append(points[0])
-        cells = occupied_cells([p[:2] for p in points], radius=VIRTUAL_RADIUS_M)
-        for other_name, other in self.vehicles.items():
-            if name == other_name:
-                continue
-            occupied = (set(map(tuple, other['grant']['cells'])) if other['grant'] else self.footprint(other['pose']))
-            if not cells.isdisjoint(occupied):
-                if v.get('waiting_for') != other_name:
-                    self.event('grant_wait', name, task_id=job.id, owner=other_name, conflict_cells=len(cells & occupied))
-                v['waiting_for'] = other_name
-                return
-        v['waiting_for'] = None
+        try:
+            passage = self.choose_passage(name, intent, job, fixed=step)
+        except RouteError as error:
+            if step:
+                self.discard_recovery(str(error))
+            v.update(reason=str(error), blockers=[], waiting_for=None, forecast=None)
+            return
+        if not passage:
+            if step:
+                self.discard_recovery('next step blocked')
+            return
+        nodes, points, cells = list(passage.nodes), passage.points, passage.cells
         v['generation'] += 1
         ident = VehicleIdentity(name, self.map_name, str(v['boot']))
         ref = ExecutionRef(ident, intent['task_id'], uid())
         motion = AuthorizedMotion(ref, uid(), v['generation'], tuple(points), self.lease, .5,
-                                  drive_reverse=True in directions)
-        if intent.get('action'):
+                                  drive_reverse=passage.reverse)
+        action = intent.get('action') if nodes[-1] == intent['goal'] and len(nodes) == 1 else None
+        if action:
             HandlingCommand(ref, intent['action'], intent['goal'], intent['cargo_id'])
-        grant = dict(op='handling' if intent.get('action') else 'segment', job=job.id, task_id=ref.execution_id,
+        grant = dict(op='handling' if action else 'segment', job=job.id, task_id=ref.execution_id,
                      robot=name, boot=v['boot'], map_version=self.version, command_id=ref.command_id,
                      grant_id=motion.grant_id, generation=motion.grant_sequence, nodes=nodes, end=nodes[-1],
                      points=list(motion.points), lease_s=motion.lease_s, max_speed_mps=motion.max_speed_mps,
                      drive_reverse=motion.drive_reverse,
-                     control_seq=v['generation'], action=intent.get('action'), cargo_id=intent.get('cargo_id'))
+                     control_seq=v['generation'], action=action, cargo_id=intent.get('cargo_id'),
+                     resources=sorted(passage.resources), recovery=self.core.traffic['recovery']['id'] if step else None)
         v['grant'] = {**grant, 'cells': sorted(cells)}
         self.event('grant_committed', name, task_id=job.id, grant_id=motion.grant_id, nodes=nodes,
                    cells=len(cells), generation=v['generation'], command_id=ref.command_id)
@@ -397,6 +570,7 @@ class FleetExecution:
                                       'feedback_ready': self.fresh(n)} for n, v in self.vehicles.items()},
                         jobs={k: dict(state=j.state, goals=j.goals, robot=j.robot, next_robot=j.next_robot, loaded=j.loaded,
                                       execution_id=j.execution_id) for k, j in self.fleet.jobs.items()},
+                        recovery=self.core.traffic.get('recovery'), closures=self.core.traffic.get('closures', []),
                         cargo=dict(self.core.traffic['cargo']), workstations=dict(self.fleet.workstations),
                         chargers=dict(self.fleet.chargers), audit=self.fleet.events[-60:]))
 

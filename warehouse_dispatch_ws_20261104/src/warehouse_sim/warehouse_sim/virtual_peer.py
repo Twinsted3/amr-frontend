@@ -5,6 +5,7 @@ from pathlib import Path
 import time
 import uuid
 
+from warehouse_sim import task_trace as trace
 from warehouse_sim.execution_store import ExecutionStore
 from warehouse_sim.fleet_execution import candidate_graph, pose_at
 from warehouse_sim.vehicle_contract import AuthorizedMotion, ExecutionRef, VehicleIdentity
@@ -156,16 +157,29 @@ def main():
                 publish(publisher, peer.query(body))
             else:
                 accepted = peer.accept(body)
+                if accepted:
+                    if trace.stream:
+                        trace.record('peer_accept', command=body['command']['command_id'], robot=args.robot)
+                    changed()
                 print(json.dumps(dict(event='inbox', fresh=accepted, command=body['command']['command_id'],
                                       boot=peer.boot, starts=peer.state['starts'])), flush=True)
         except (ValueError, KeyError, TypeError) as error:
             node.get_logger().warning(str(error))
 
+    def changed():
+        if peer.challenge:
+            publish(publisher, dict(op='state_changed', robot=args.robot, server=peer.challenge[0]))
+
     def step():
         path = args.virtual_clear_file
         active = peer.state['active']
         recover = bool(active and path and path.exists() and path.read_text().strip() == active['grant_id'])
+        previous = peer.state['phase']
         peer.advance(recover=recover)
+        if peer.state['phase'] != previous:
+            if trace.stream:
+                trace.record('peer_motion', robot=args.robot, phase=peer.state['phase'], command=active['command_id'])
+            changed()
 
     node.create_subscription(String, 'request', receive, qos())
     node.create_timer(.1, step)
