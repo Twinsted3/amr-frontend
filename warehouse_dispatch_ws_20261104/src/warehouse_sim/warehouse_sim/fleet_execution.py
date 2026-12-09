@@ -171,18 +171,21 @@ class FleetExecution:
         with self.lock:
             now = self.clock()
             challenge = self.challenges.get(name)
+            if msg.get('robot') != name:
+                raise ValueError('vehicle identity differs from subscription')
             if (not challenge or msg.get('nonce') != challenge[0] or now-challenge[1] > self.freshness
-                    or msg.get('server') != self.session or msg.get('robot') != name):
-                raise ValueError('foreign, expired or replayed observation')
+                    or msg.get('server') != self.session):
+                raise ValueError('expired or replayed query')
             identifier(msg.get('peer_nonce'), 'peer challenge')
             del self.challenges[name]
             def transaction():
                 v = self.vehicles[name]
                 boot, seq, box = msg.get('boot'), msg.get('seq'), msg.get('box')
                 identifier(box, 'execution inbox identity')
-                if (type(boot) is not int or boot < 1 or boot < v['boot'] or type(seq) is not int
-                        or seq < 0 or (boot == v['boot'] and seq <= v['seq'])):
-                    raise ValueError('old vehicle boot or sequence')
+                if type(boot) is not int or boot < 1 or boot < v['boot']:
+                    raise ValueError('old or invalid vehicle boot')
+                if type(seq) is not int or seq < 0 or (boot == v['boot'] and seq <= v['seq']):
+                    raise ValueError('non-increasing or invalid vehicle sequence')
                 if v['box'] not in (None, box):
                     self.hold(name, 'execution inbox changed')
                     return None, [], []

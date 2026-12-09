@@ -72,12 +72,13 @@ def verify_ledger(path):
     return dict(grants=checks, matched_outbox_inbox=len(commands), open_grants=len(active))
 
 
-def exercise(path, profile):
+def exercise(path, profile, *, roster_smoke=False):
     from warehouse_sim.candidate_ros import isolated_domain, publish, qos, unpack
     import rclpy
     from rclpy.node import Node
     from std_msgs.msg import String
     isolated_domain()
+    roster = list(json.loads(profile.read_text())['vehicles'])
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -107,7 +108,7 @@ def exercise(path, profile):
             publish(inject_state, outgoing)
         wire.write(json.dumps(dict(topic=topic, receive_mono_ns=time.monotonic_ns(), body=body)) + '\n')
 
-    for name in ('v_1','v_2'):
+    for name in roster:
         for suffix in ('request','state'):
             topic = f'/amr_candidate/{name}/{suffix}'
             observer.create_subscription(String, topic, lambda msg, t=topic: record(t, msg), qos())
@@ -154,15 +155,20 @@ def exercise(path, profile):
         return dict(id=key, type='move', robot=robot, goal=goal)
 
     try:
-        for name in ('server','v_1','v_2'):
+        for name in ['server', *roster]:
             launch(name)
-        wait('both_registered', lambda s: all(v['online'] for v in s['vehicles'].values()))
-        expected_nodes = {('executor','/amr_candidate/v_1'), ('executor','/amr_candidate/v_2'),
-                          ('coordinator','/amr_candidate')}
+        wait('roster_registered', lambda s: all(v['feedback_ready'] for v in s['vehicles'].values()))
+        expected_nodes = {('executor','/amr_candidate/' + name) for name in roster}
+        expected_nodes.add(('coordinator','/amr_candidate'))
         wait('graph_discovered', lambda _: expected_nodes <= set(observer.get_node_names_and_namespaces()))
         nodes = observer.get_node_names_and_namespaces()
-        assert all(('executor', '/amr_candidate/'+n) in nodes for n in ('v_1','v_2'))
-        assert ('coordinator','/amr_candidate') in nodes
+        if roster_smoke:
+            for index in range(len(roster)):
+                api(dict(id=f'roster-{index}', type='move', goal=f'DROP_{index}'))
+            final = wait('roster_jobs_complete', lambda s: len(s['jobs']) == len(roster)
+                         and all(j['state'] == 'DONE' for j in s['jobs'].values()))
+            assert {j['robot'] for j in final['jobs'].values()} == set(roster)
+            return dict(passed=True, nodes=nodes, port=port, transitions=transitions)
         api(order('warmup','v_1','DROP_0'))
         wait('first_peer_completed', state_is('warmup','DONE'))
         api(order('return','v_1','HOME_0'))
@@ -198,10 +204,10 @@ def exercise(path, profile):
         wait('paused_peer_times_out', lambda s: not s['vehicles']['v_1']['online'])
         observed = copy.deepcopy(latest[state_topic])
         for label, edits, reason in [
-            ('old_boot', {'boot':1}, 'old vehicle boot or sequence'),
-            ('out_of_order', {'seq':0}, 'old vehicle boot or sequence'),
-            ('wrong_identity', {'robot':'v_2'}, 'foreign, expired or replayed observation'),
-            ('expired_response', {'nonce':'old-query'}, 'foreign, expired or replayed observation')]:
+            ('old_boot', {'boot':1}, 'old or invalid vehicle boot'),
+            ('out_of_order', {'seq':0}, 'non-increasing or invalid vehicle sequence'),
+            ('wrong_identity', {'robot':'v_2'}, 'vehicle identity differs from subscription'),
+            ('expired_response', {'nonce':'old-query'}, 'expired or replayed query')]:
             count = api()['rejected'].get('v_1', {}).get('count', 0)
             injection.update(sample=observed, edits=edits)
             state = wait('wire_rejected_' + label, lambda s:
@@ -249,11 +255,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('new_directory', type=Path)
     parser.add_argument('--prepare-only', action='store_true')
+    parser.add_argument('--roster-smoke', type=int, choices=range(1, 5),
+                        help='verify independent sessions and unpinned orders for the selected roster size')
     args = parser.parse_args()
     path = args.new_directory.resolve()
-    profile = prepare(path)
+    profile = prepare(path, count=args.roster_smoke or 2)
     if not args.prepare_only:
-        result = exercise(path, profile)
+        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None)
         result['ledger'] = verify_ledger(path)
         (path/'result.json').write_text(json.dumps({k:v for k,v in result.items() if k != 'transitions'}, indent=2))
         print('PASS', path, flush=True)
