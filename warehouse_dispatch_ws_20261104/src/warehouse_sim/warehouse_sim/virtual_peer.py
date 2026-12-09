@@ -1,0 +1,185 @@
+"""Independent virtual execution inbox and local model; no physical actuator bindings."""
+import argparse
+import json
+from pathlib import Path
+import time
+import uuid
+
+from warehouse_sim.execution_store import ExecutionStore
+from warehouse_sim.fleet_execution import candidate_graph, pose_at
+from warehouse_sim.vehicle_contract import AuthorizedMotion, ExecutionRef, VehicleIdentity
+
+
+class VirtualPeer:
+    def __init__(self, name, config_path, db, clock=time.monotonic):
+        self.name, self.clock = name, clock
+        config = json.loads(Path(config_path).read_text(encoding='utf-8'))
+        doc = json.loads((Path(config_path).parent / config['smap']).read_text(encoding='utf-8'))
+        self.map_name, self.version = doc['header']['mapName'], config['map_version']
+        start_pose = pose_at(candidate_graph(config, doc), config['vehicles'][name])
+        self.store = ExecutionStore(db)
+        self.boot = self.store.metadata('boot', 0) + 1
+        self.state = self.store.metadata('model', dict(pose=start_pose, phase='idle', active=None,
+                                                       retired=False, cargo_id=None, generation=0, starts=0))
+        if self.state['active'] and self.state['phase'] != 'cleared':
+            self.state['phase'] = 'interrupted'
+        self.store.save_metadata(dict(boot=self.boot, model=self.state))
+        self.seq = 0
+        self.challenge = None
+        self.started = None
+
+    def query(self, query):
+        if (query.get('robot') != self.name or query.get('map_name') != self.map_name
+                or query.get('map_version') != self.version):
+            raise ValueError('query identity mismatch')
+        peer_nonce = uuid.uuid4().hex
+        self.challenge = query['server'], query['nonce'], peer_nonce, self.clock()
+        state = self.state
+        active = state['active'] or {}
+        if active and state['retired'] and active['grant_id'] == query.get('settled'):
+            state.update(active=None, phase='idle', retired=False)
+            self.store.save_metadata({'model': state})
+            active = {}
+        self.seq += 1
+        return dict(robot=self.name, map_name=self.map_name, map_version=self.version, boot=self.boot, seq=self.seq,
+                    server=query['server'], nonce=query['nonce'], peer_nonce=peer_nonce, box=self.store.database_id,
+                    source_wall_ns=time.time_ns(), pose=state['pose'], stopped=state['phase'] != 'executing',
+                    soc=.9, localized=True, control='auto', safety='ready', fault=False, cargo_known=True,
+                    cargo_id=state['cargo_id'], phase=state['phase'], retired=state['retired'],
+                    origin_boot=active.get('boot'), stop_command_id=state.get('stop_id'), starts=state['starts'],
+                    **{k: active.get(k) for k in ('job','task_id','command_id','grant_id','generation')})
+
+    def accept(self, envelope):
+        server, nonce, peer_nonce, issued = self.challenge or (None, None, None, -1e30)
+        command = envelope['command']
+        if (self.clock()-issued > .8 or envelope.get('peer_nonce') != peer_nonce
+                or (envelope.get('server'), envelope.get('nonce')) != (server, nonce)
+                or command.get('robot') != self.name or command.get('map_name') != self.map_name
+                or command.get('map_version') != self.version or command.get('boot') != self.boot):
+            raise ValueError('stale or foreign command')
+        old = self.store.get(command['command_id'])
+        if old:
+            if command != old['body']:
+                raise ValueError('changed command payload')
+            return False
+        state = self.state
+        if command['op'] == 'stop':
+            active = state['active']
+            if not active or any(command[k] != active[k] for k in ('grant_id','generation','task_id','job')):
+                raise ValueError('stop reference mismatch')
+            self.store.accept(command)
+            state['stop_id'] = command['command_id']
+            if not state['retired']:
+                state.update(phase='stopped')
+            self.store.transition(command['command_id'], 'SUCCEEDED', metadata={'model': state})
+            return True
+        if (command['op'] not in ('segment','handling') or state['active']
+                or command['generation'] <= state['generation']):
+            raise ValueError('conflicting execution or old authority')
+        identity = VehicleIdentity(self.name, self.map_name, str(self.boot))
+        ref = ExecutionRef(identity, command['task_id'], command['command_id'])
+        motion = AuthorizedMotion(ref, command['grant_id'], command['generation'], tuple(command['points']),
+                                  command['lease_s'], command['max_speed_mps'], command['drive_reverse'])
+        if tuple(state['pose']) != motion.points[0]:
+            raise ValueError('authorized start differs from current pose')
+        self.store.accept(command)
+        state.update(active=command, phase='accepted', retired=False, stop_id=None, generation=command['generation'],
+                     starts=state['starts']+1)
+        self.store.transition(command['command_id'], 'ACTIVE', metadata={'model': state})
+        self.started = self.clock()
+        return True
+
+    def advance(self, recover=False):
+        state = self.state
+        c = state['active']
+        if not c or state['retired']:
+            return
+        phase = state['phase']
+        if phase in ('interrupted', 'stopped'):
+            if not recover or c['op'] != 'segment':
+                return
+            # An explicit virtual recovery observation at the reserved endpoint.
+            state.update(pose=c['points'][-1], phase='done')
+        else:
+            elapsed = self.clock() - self.started
+            if elapsed > c['lease_s'] and phase != 'done':
+                state['phase'] = 'stopped'
+            elif elapsed < .30:
+                return
+            elif elapsed < .95:
+                state.update(phase='executing', pose=c['points'][len(c['points'])//2])
+            elif elapsed < 1.30:
+                state.update(phase='done', pose=c['points'][-1])
+            else:
+                state.update(phase='cleared', retired=True, pose=c['points'][-1])
+                if c['op'] == 'handling':
+                    if c['action'] == 'pickup' and state['cargo_id'] is None:
+                        state['cargo_id'] = c['cargo_id']
+                    elif c['action'] == 'dropoff' and state['cargo_id'] == c['cargo_id']:
+                        state['cargo_id'] = None
+                    else:
+                        state.update(phase='interrupted', retired=False)
+        if recover and state['phase'] == 'done':
+            state.update(phase='cleared', retired=True)
+        self.store.transition(c['command_id'], 'SUCCEEDED' if state['retired'] else 'ACTIVE',
+                              metadata={'model': state})
+
+    def close(self):
+        self.store.close()
+
+
+def main():
+    from warehouse_sim.candidate_ros import isolated_domain, publish, qos, unpack
+    from warehouse_sim.domain_owner import DomainOwner
+    import rclpy
+    from rclpy.node import Node
+    from std_msgs.msg import String
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('profile', type=Path)
+    parser.add_argument('robot')
+    parser.add_argument('database', type=Path)
+    parser.add_argument('--virtual-clear-file', type=Path,
+                        help='operator simulation only; file must contain the exact interrupted grant ID')
+    args = parser.parse_args()
+    isolated_domain()
+    owner = DomainOwner('candidate-peer-' + args.robot)
+    peer = VirtualPeer(args.robot, args.profile, args.database)
+    rclpy.init()
+    node = Node('executor', namespace='/amr_candidate/' + args.robot)
+    publisher = node.create_publisher(String, 'state', qos())
+
+    def receive(msg):
+        try:
+            body = unpack(msg)
+            if body.get('op') == 'query':
+                publish(publisher, peer.query(body))
+            else:
+                accepted = peer.accept(body)
+                print(json.dumps(dict(event='inbox', fresh=accepted, command=body['command']['command_id'],
+                                      boot=peer.boot, starts=peer.state['starts'])), flush=True)
+        except (ValueError, KeyError, TypeError) as error:
+            node.get_logger().warning(str(error))
+
+    def step():
+        path = args.virtual_clear_file
+        active = peer.state['active']
+        recover = bool(active and path and path.exists() and path.read_text().strip() == active['grant_id'])
+        peer.advance(recover=recover)
+
+    node.create_subscription(String, 'request', receive, qos())
+    node.create_timer(.1, step)
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        peer.close()
+        owner.close()
+
+
+if __name__ == '__main__':
+    main()

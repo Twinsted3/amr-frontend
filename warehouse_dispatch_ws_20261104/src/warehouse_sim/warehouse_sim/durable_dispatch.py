@@ -65,6 +65,7 @@ class Journal:
         encoded = [(c['command_id'], c['task_id'], next((k for k in ('cancel','pause','resume') if c.get(k)),'goal'),
                     json.dumps(c, allow_nan=False), time.time(), time.time()) for c in commands]
         audit = [(time.time(), json.dumps(e, allow_nan=False)) for e in events]
+        sql_started = time.perf_counter_ns() if trace.stream else None
         self.db.execute('BEGIN IMMEDIATE')
         try:
             current = self.db.execute('SELECT revision FROM state WHERE id=1').fetchone()
@@ -80,13 +81,21 @@ class Journal:
             self.db.executemany('INSERT INTO audit(at,body) VALUES(?,?)', audit)
             if uncertain:
                 self.db.execute("UPDATE commands SET status='UNCERTAIN',updated=? WHERE status IN ('PREPARED','PUBLISHED')", (time.time(),))
-            for execution, kind in acknowledgements:
+            for receipt in acknowledgements:
+                if len(receipt) == 3:
+                    execution, kind, command_id = receipt
+                    self.db.execute("UPDATE commands SET status='ACKNOWLEDGED',updated=? WHERE id=? AND execution_id=? AND kind=?",
+                                    (time.time(), command_id, execution, kind))
+                    continue
+                execution, kind = receipt
                 self.db.execute("UPDATE commands SET status='ACKNOWLEDGED',updated=? WHERE execution_id=? AND kind=? AND status IN ('PREPARED','PUBLISHED','UNCERTAIN')",
                                 (time.time(),execution,kind))
             self.db.execute('COMMIT')
         except BaseException:
             self.db.execute('ROLLBACK')
             raise
+        if trace.stream:
+            trace.record('sql_commit', revision=revision+1, start_ns=sql_started)
         return revision+1
 
     def published(self, command_id):

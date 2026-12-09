@@ -552,8 +552,11 @@ class Fleet:
             if name in owners:
                 rejected['slot_full'] += 1
                 continue
+            eta_start = time.perf_counter_ns() if trace.stream else 0
             duration = task_onward / loaded_speed + handling if job.kind == 'transport' else task_onward / empty_speed
             estimate = remaining_time + approach / empty_speed + duration
+            if trace.stream:
+                trace.eta_finished(eta_start)
             candidates.append({'cost': min(estimate, 1e9), 'robot': name})
         return sorted(candidates, key=lambda bid: (bid['cost'], bid['robot'])), rejected
 
@@ -681,10 +684,13 @@ class Fleet:
                         hold = self.edge_wait_s.get(edge, self.policy['occupied_wait_s'] if occupied else 0.)
                         wait = max(wait, hold)
                 predicted_soc = r.soc - consumption
+                eta_start = time.perf_counter_ns() if trace.stream else 0
                 parts = components(self.policy,empty_distance,loaded_distance,wait,predicted_soc,job.kind=='transport')
                 travel = empty_distance / empty_speed + loaded_distance / loaded_speed
                 if job.kind == 'transport':
                     travel += handling
+                if trace.stream:
+                    trace.eta_finished(eta_start)
                 parts['travel'] = travel
                 if self.policy['mode']=='distance':parts['travel']=distance/self.policy['empty_speed_mps']
                 weights=self.policy_state['weights']

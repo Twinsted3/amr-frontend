@@ -17,7 +17,7 @@ def summarize(path):
         for key in row.get('jobs', [row.get('job')]):
             if stage == 'request_validated':
                 jobs.setdefault(key, dict(job=key, received_ns=row['received_ns'], received_tick=row['model'],
-                                          candidates_ms=0., route_ms=0., window_solve_ms=0., outside_ticks=0))
+                                          candidates_ms=0., route_ms=0., eta_ms=0., window_solve_ms=0., outside_ticks=0))
             if key not in jobs:
                 continue
             job = jobs[key]
@@ -35,6 +35,7 @@ def summarize(path):
             if stage in ('bids', 'reservation_offers') and 'assigned_ms' not in job:
                 job['candidates_ms'] += (end - row['start_ns']) / 1e6
                 job['route_ms'] += row['route_ns'] / 1e6
+                job['eta_ms'] += row.get('eta_ns', 0) / 1e6
                 waiting[key].update(row['exclusions'])
             if stage in ('match', 'pre_match') and 'assigned_ms' not in job:
                 job['window_solve_ms'] += (end - row['start_ns']) / 1e6

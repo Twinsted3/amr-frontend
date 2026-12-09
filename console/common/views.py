@@ -98,7 +98,7 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False):
         page=name, record_id=record_id or '', title=title, subtitle=subtitle,
         navigation=''.join(navigation), content=content,
         mode=mode, mode_suffix='（仿真）' if mode == 'sim' else '',
-        environment=('仿真回放' if name == 'fleet-replay' else '轻量仿真' if lightweight
+        environment=('候选车端联测' if name == 'candidate-fleet' else '仿真回放' if name == 'fleet-replay' else '轻量仿真' if lightweight
                      else '仿真调度' if mode == 'sim' else '实车调度'),
         page_scripts=scripts, page_styles=styles,
     ).encode('utf-8')

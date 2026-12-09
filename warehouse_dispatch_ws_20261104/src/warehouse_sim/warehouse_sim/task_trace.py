@@ -4,23 +4,30 @@ from contextvars import ContextVar
 from functools import wraps
 import json
 import os
+import sys
 import threading
 import time
 import uuid
 
 path = os.environ.get('AMR_TASK_TRACE')
-stream = open(path, 'x', encoding='utf-8') if path else None
+stream = open(path.replace('{pid}', str(os.getpid())), 'x', encoding='utf-8') if path else None
 process = uuid.uuid4().hex
 lock = threading.Lock()
 candidate = ContextVar('candidate', default=None)
 
 
 def record(stage, **fields):
+    global stream
     if stream:
         row = dict(stage=stage, process=process, mono_ns=time.perf_counter_ns(),
                    wall_ns=time.time_ns(), **fields)
         with lock:
-            stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+            if stream:
+                try:
+                    stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+                except OSError as error:
+                    stream = None
+                    print(f'AMR task trace stopped: {error}', file=sys.stderr, flush=True)
 
 
 def offers(method):
@@ -29,7 +36,7 @@ def offers(method):
 
     @wraps(method)
     def measured(self, job, now, *args, **kwargs):
-        timing = {'route_ns': 0}
+        timing = {'route_ns': 0, 'eta_ns': 0}
         token = candidate.set(timing)
         start = time.perf_counter_ns()
         try:
@@ -44,6 +51,12 @@ def offers(method):
         finally:
             candidate.reset(token)
     return measured
+
+
+def eta_finished(start):
+    timing = candidate.get()
+    if timing is not None:
+        timing['eta_ns'] += time.perf_counter_ns() - start
 
 
 def route(method):

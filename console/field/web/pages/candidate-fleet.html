@@ -1,0 +1,21 @@
+<link rel="stylesheet" href="/field-business.css">
+<div class="field-task-layout">
+  <article class="panel">
+    <div class="panel-head"><h2>车辆与交通许可</h2></div>
+    <div class="panel-body" id="sessions"></div>
+    <div class="panel-head"><h2>业务任务</h2></div>
+    <div class="panel-body" id="orders"></div>
+  </article>
+  <article class="panel">
+    <div class="panel-head"><h2>提交候选车队任务</h2></div>
+    <form class="panel-body field-form" id="order">
+      <label>任务编号<input name="id" maxlength="120" required></label>
+      <label>作业类型<select name="type"><option value="move">到站</option><option value="transport">搬运</option></select></label>
+      <label>车辆<select name="robot"></select></label>
+      <label id="source-label" hidden>取货点<select name="pickup"></select></label>
+      <label>目的站<select name="destination" required></select></label>
+      <button class="primary" type="submit">提交任务</button>
+    </form>
+    <p class="panel-body" id="result" role="status"></p>
+  </article>
+</div>
