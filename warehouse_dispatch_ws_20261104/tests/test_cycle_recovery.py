@@ -272,7 +272,7 @@ class CycleRecoveryTests(unittest.TestCase):
 
 
     def test_large_rings_hold_then_execute_recovery(self):
-        for size in (6, 100):
+        for size in (6, 12, 100):
             with self.subTest(size=size):
                 self.exercise_ring_execution(size)
 

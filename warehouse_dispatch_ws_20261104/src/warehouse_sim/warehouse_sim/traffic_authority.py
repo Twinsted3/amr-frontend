@@ -1,11 +1,12 @@
 """Stop-to-stop planning for an isolated fleet. Physical claims outlive all estimates."""
 from dataclasses import dataclass
 from functools import lru_cache
+import math
 
 
 from warehouse_sim.route_graph import (FORKLIFT_MODEL, RouteError, forklift_footprint, heading_change,
                                        occupied_cells)
-from warehouse_sim.traffic_policy import TrafficStops
+from warehouse_sim.traffic_policy import TrafficStops, capacity_blockers
 
 VIRTUAL_RADIUS_M = 2.3
 
@@ -16,8 +17,34 @@ class Passage:
     points: list
     cells: set
     resources: frozenset
+    motion_cells: set
     distance: float
     reverse: bool
+
+
+def certified_curve(curve, radius, depth=0):
+    """Bound curvature on each cubic interval using convex hulls of both derivatives."""
+    def midpoint(a, b):
+        return tuple((x + y) / 2 for x, y in zip(a, b))
+    def safe(points, depth):
+        velocity = [(3*(b[0]-a[0]), 3*(b[1]-a[1])) for a,b in zip(points, points[1:])]
+        accel = [(2*(b[0]-a[0]), 2*(b[1]-a[1])) for a,b in zip(velocity, velocity[1:])]
+        chord = tuple(b-a for a,b in zip(points[0], points[-1]))
+        length = math.hypot(*chord)
+        if length < 1e-9:
+            return False
+        lower = min((x*chord[0] + y*chord[1])/length for x,y in velocity)
+        upper = max(abs(x*b-y*a) for x,y in velocity for a,b in accel)
+        if lower > 0 and radius * upper <= lower**3:
+            return True
+        if depth == 8:
+            return False
+        a,b,c = [midpoint(p,q) for p,q in zip(points,points[1:])]
+        d,e = midpoint(a,b), midpoint(b,c)
+        m = midpoint(d,e)
+        return safe((points[0],a,d,m), depth+1) and safe((m,e,c,points[-1]), depth+1)
+    control = (curve['startPos']['pos'], curve['controlPos1'], curve['controlPos2'], curve['endPos']['pos'])
+    return safe([(p['x'],p['y']) for p in control], depth)
 
 
 class TrafficAuthority:
@@ -26,6 +53,9 @@ class TrafficAuthority:
         self.model = config.get('geometry', 'virtual_disc')
         if self.model not in ('virtual_disc', FORKLIFT_MODEL):
             raise ValueError('unknown candidate geometry')
+        self.pallet = config.get('pallet', '1000x1200')
+        if self.pallet not in ('1000x1200','800x1200','1000x1000'):
+            raise ValueError('unknown pallet geometry')
         self.stations = frozenset(config['stops'])
         bays = frozenset(config.get('yield_bays', ()))
         if not bays <= self.stations:
@@ -33,8 +63,10 @@ class TrafficAuthority:
         self.stops = TrafficStops(self.stations, bays, frozenset(graph.stations) - self.stations)
         self.closed = self.edges(config.get('closed_edges', []))
         self.resources = {}
+        self.interiors = {}
+        self.directions = {}
         for name, rule in config.get('traffic_resources', {}).items():
-            if set(rule) - {'stations', 'edges', 'capacity', 'clearance'}:
+            if set(rule) - {'stations', 'edges', 'capacity', 'clearance', 'interior_m', 'forward_edges'}:
                 raise ValueError(f'unknown traffic resource field: {name}')
             capacity = rule.get('capacity', 1)
             members = frozenset(rule.get('stations', ()))
@@ -48,6 +80,17 @@ class TrafficAuthority:
                 p = graph.stations[station]['pos']
                 clearance.update(occupied_cells([(p['x'], p['y'])], radius=VIRTUAL_RADIUS_M))
             self.resources[name] = (capacity, members, edges, clearance)
+            if 'interior_m' in rule:
+                bounds = rule['interior_m']
+                if (len(bounds) != 4 or not all(type(x) in (float,int) and math.isfinite(x) for x in bounds)
+                        or bounds[0] >= bounds[2] or bounds[1] >= bounds[3]):
+                    raise ValueError('invalid traffic resource rectangle')
+                self.interiors[name] = tuple(bounds)
+            if 'forward_edges' in rule:
+                forward = self.edges(rule['forward_edges'])
+                if capacity != 1 or not forward or not forward < edges:
+                    raise ValueError('direction lock requires exclusive forward and reverse edges')
+                self.directions[name] = forward
 
         self.turn_locks = {}
         for node, compatible in config.get('compatible_turns', {}).items():
@@ -106,7 +149,7 @@ class TrafficAuthority:
         return frozenset(map(tuple, values))
 
     def shape(self, loaded):
-        return forklift_footprint(self.model, loaded=loaded)
+        return forklift_footprint(self.model, loaded=loaded, pallet=self.pallet)
 
     def parked(self, pose, loaded):
         shape = self.shape(loaded)
@@ -122,6 +165,21 @@ class TrafficAuthority:
         for turn in zip(nodes, nodes[1:], nodes[2:]):
             claimed.update(self.turn_locks.get(turn, ()))
         return frozenset(claimed)
+
+    def spatial_claims(self, cells):
+        return {key for key, (x0,y0,x1,y1) in self.interiors.items()
+                if any(x0-.25 <= x*.5 <= x1+.25 and y0-.25 <= y*.5 <= y1+.25 for x,y in cells)}
+
+    def travel_directions(self, nodes):
+        edges = set(zip(nodes, nodes[1:]))
+        directions = {}
+        for key, forward in self.directions.items():
+            inside = self.resources[key][2] & edges
+            if inside:
+                if inside & forward and inside - forward:
+                    raise RouteError('cannot reverse inside an exclusive aisle')
+                directions[key] = 'forward' if inside <= forward else 'reverse'
+        return directions
 
     def guard(self, cells, resources):
         for resource in resources:
@@ -143,7 +201,11 @@ class TrafficAuthority:
                     a, b = (previous, node), (node, following)
                     if heading_change(graph.vehicle_edge_points(a)[-1][2], graph.vehicle_edge_points(b)[0][2]) > .01:
                         turns.add((previous, node, following))
-        return edges | (graph.edges.keys() - graph.lane_widths.keys()), frozenset(turns)
+        inaccessible = set(edges) | (graph.edges.keys() - graph.lane_widths.keys())
+        for edge, (curve, _) in graph.edges.items():
+            if not certified_curve(curve, shape.minimum_radius_m):
+                inaccessible.add(edge)
+        return frozenset(inaccessible), frozenset(turns)
 
     @lru_cache(maxsize=2048)
     def routes(self, start, goal, yaw, loaded, closed):
@@ -196,14 +258,14 @@ class TrafficAuthority:
             cells = occupied_cells([p[:2] for p in points], radius=VIRTUAL_RADIUS_M) if not shape else set()
         cells.update(self.parked(pose, loaded))
         cells.update(self.parked(points[-1], loaded or pickup))
-        resources = self.claims(nodes)
-        return Passage(nodes, points if edges else points * 2, self.guard(cells, resources), resources,
-                       self.length(nodes), True in gears)
+        resources = self.claims(nodes) | self.spatial_claims(cells)
+        self.travel_directions(nodes)
+        return Passage(nodes, points if edges else points * 2, self.guard(set(cells), resources), resources,
+                       cells, self.length(nodes), True in gears)
 
     def blockers(self, passage, occupied):
         owners = {name for name, (cells, _) in occupied.items() if not passage.cells.isdisjoint(cells)}
         for key in passage.resources:
             users = {n for n, (_, resources) in occupied.items() if key in resources}
-            if len(users) >= self.resources[key][0]:
-                owners.update(users)
+            owners.update(capacity_blockers(users, self.resources[key][0], None))
         return sorted(owners)

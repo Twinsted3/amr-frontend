@@ -21,7 +21,7 @@ SOURCE = ROOT / 'warehouse_dispatch_ws_20261104/src/warehouse_sim'
 sys.path[:0] = [str(SOURCE), str(ROOT)]
 
 from warehouse_sim.shared_warehouse import shared_warehouse
-from warehouse_sim.route_graph import occupied_cells
+from warehouse_sim.route_graph import FORKLIFT_MODEL, forklift_footprint, occupied_cells
 from warehouse_sim.fleet_execution import VIRTUAL_RADIUS_M, candidate_graph, pose_at
 
 
@@ -55,7 +55,8 @@ def prepare_traffic(path):
     profile = dict(vehicles=dict(v_1='A', v_2='B', v_3='C', v_4='E'), smap='candidate.smap', map_version=1,
                    stops=['A','B','Y','C','D','E','F','CP_TEST'], yield_bays=['Y'],
                    virtual_free_space_m=[-20,-20,53,37], traffic_resources={
-                       'aisle': dict(edges=[['A','B'],['B','A']], capacity=1),
+                       'aisle': dict(edges=[['A','B'],['B','A']], forward_edges=[['A','B']],
+                                     interior_m=[7,-1,21,1], capacity=1),
                        'cross-zone': dict(edges=[['E','F'],['C','P'],['C','A']], capacity=1)})
     (path/profile['smap']).write_text(json.dumps(document))
     target = path/'profile.json'
@@ -63,11 +64,38 @@ def prepare_traffic(path):
     return target
 
 
+def prepare_forklift(path):
+    profile_path = prepare_traffic(path)
+    config = json.loads(profile_path.read_text())
+    config.update(geometry=FORKLIFT_MODEL, vehicles={'v_1':'A','v_2':'E'}, stops=['A','B','E','F','CP_TEST'],
+                  yield_bays=[], traffic_resources={'loading-zone':dict(edges=[['A','B'],['E','F']],capacity=1)})
+    doc = json.loads((path/config['smap']).read_text())
+    # Both docks have an explicit heading; the return edge preserves that heading in reverse gear.
+    for p in doc['advancedPointList']:
+        if p['instanceName'] in ('A','B'):
+            p['dir'] = 0.
+        if p['instanceName'] in ('E','F'):
+            p['dir'] = 1.5707963267948966
+    for c in doc['advancedCurveList']:
+        if (c['startPos']['instanceName'],c['endPos']['instanceName']) == ('B','A'):
+            c['drive_reverse'] = True
+    (path/config['smap']).write_text(json.dumps(doc))
+    profile_path.write_text(json.dumps(config))
+    return profile_path
+
+
 def verify_ledger(path):
     profile = json.loads((path/'profile.json').read_text())
     graph = candidate_graph(profile, json.loads((path/profile['smap']).read_text()))
-    parked = {name: occupied_cells([pose_at(graph, station)[:2]], radius=VIRTUAL_RADIUS_M)
-              for name, station in profile['vehicles'].items()}
+    loaded = dict.fromkeys(profile['vehicles'], False)
+    def footprint(points, robot, after_pickup=False):
+        shape = forklift_footprint(profile.get('geometry'), loaded=loaded[robot] or after_pickup,
+                                   pallet=profile.get('pallet'))
+        return (occupied_cells(points, footprint=shape) if shape else
+                occupied_cells([p[:2] for p in points], radius=VIRTUAL_RADIUS_M))
+    parked = {n: footprint([pose_at(graph, station)], n) for n,station in profile['vehicles'].items()}
+    holds = {n:set() for n in parked}
+    rules = profile.get('traffic_resources', {})
     active, checks = {}, []
     with sqlite3.connect(f'file:{path}/console.db.ledger?mode=ro', uri=True) as db:
         commands = {key: (status, json.loads(raw)) for key, status, raw in db.execute('SELECT id,status,body FROM commands')}
@@ -76,16 +104,39 @@ def verify_ledger(path):
             robot = e.get('robot')
             if e['event'] == 'grant_committed':
                 command = commands[e['command_id']][1]
-                cells = occupied_cells([p[:2] for p in command['points']], radius=VIRTUAL_RADIUS_M)
+                cells = footprint(command['points'], robot)
+                action = command.get('action')
+                cells.update(footprint(command['points'][-1:], robot, action == 'pickup'))
+                nodes = command['nodes']
+                directed = set(zip(nodes,nodes[1:]))
+                expected = {k for k,r in rules.items() if set(r.get('stations',())) & set(nodes)
+                            or directed.intersection(map(tuple,r.get('edges',())))}
+                for k,r in rules.items():
+                    if 'interior_m' in r:
+                        x0,y0,x1,y1 = r['interior_m']
+                        if any(x0-.25 <= x*.5 <= x1+.25 and y0-.25 <= y*.5 <= y1+.25 for x,y in cells):
+                            expected.add(k)
+                assert expected == set(command.get('resources', ()))
+                assert all(sum(k in other for n,other in holds.items() if n!=robot)<rules[k].get('capacity',1)
+                           for k in expected), (seq, command)
+                holds[robot] = expected
                 conflicts = sum(len(cells & (active[n][1] if n in active else parked[n]))
                                 for n in parked if n != robot)
                 assert conflicts == 0 and robot not in active and len(cells) == e['cells'], (seq, e)
-                active[robot] = command['grant_id'], cells
+                active[robot] = command['grant_id'], cells, action
                 checks.append(dict(seq=seq, robot=robot, grant=e['grant_id'], cells=len(cells), overlaps=conflicts))
             elif e['event'] == 'grant_cleared':
-                grant_id, cells = active.pop(robot)
+                grant_id, cells, action = active.pop(robot)
+                if action:
+                    loaded[robot] = action == 'pickup'
                 assert e['grant_id'] == grant_id and e['stopped'] is True
-                parked[robot] = occupied_cells([e['pose'][:2]], radius=VIRTUAL_RADIUS_M)
+                parked[robot] = footprint([e['pose']], robot)
+                holds[robot] = {k for k,r in rules.items() if e['station'] in r.get('stations',())}
+                for k,r in rules.items():
+                    if 'interior_m' in r:
+                        x0,y0,x1,y1 = r['interior_m']
+                        if any(x0-.25 <= x*.5 <= x1+.25 and y0-.25 <= y*.5 <= y1+.25 for x,y in parked[robot]):
+                            holds[robot].add(k)
                 assert parked[robot] <= cells
     assert not active and checks
     for key, (status, command) in commands.items():
@@ -97,7 +148,7 @@ def verify_ledger(path):
     return dict(grants=checks, matched_outbox_inbox=len(commands), open_grants=len(active))
 
 
-def exercise(path, profile, *, roster_smoke=False, traffic=False):
+def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False):
     from warehouse_sim.candidate_ros import isolated_domain, publish, qos, unpack
     import rclpy
     from rclpy.node import Node
@@ -162,7 +213,7 @@ def exercise(path, profile, *, roster_smoke=False, traffic=False):
         args = ([str(ROOT/'console/app.py'), '--mode','field','--candidate-fleet',str(profile),
                  '--db',str(path/'console.db'),'--port',str(port)] if name == 'server' else
                 ['-m','warehouse_sim.virtual_peer',str(profile),name,str(path/(name+'.db')),
-                 *([] if traffic else ['--virtual-clear-file',str(path/(name+'.place'))])])
+                 *([] if traffic or forklift else ['--virtual-clear-file',str(path/(name+'.place'))])])
         log = (path/(name+'.log')).open('a')
         try:
             children[name] = subprocess.Popen([sys.executable,'-u',*args], cwd=ROOT, env=env, stdout=log, stderr=log)
@@ -188,6 +239,16 @@ def exercise(path, profile, *, roster_smoke=False, traffic=False):
         expected_nodes.add(('coordinator','/amr_candidate'))
         wait('graph_discovered', lambda _: expected_nodes <= set(observer.get_node_names_and_namespaces()))
         nodes = observer.get_node_names_and_namespaces()
+        if forklift:
+            api(dict(id='pallet', type='transport', robot='v_1', pickup='A', dropoff='B'))
+            api(dict(operation='confirm_stock', id='pallet', station='A'))
+            wait('pallet_on_forks', lambda s: s['cargo']['pallet']=='v_1')
+            final = wait('forklift_delivered', state_is('pallet','DONE'))
+            assert final['cargo']['pallet'] == 'B'
+            api(order('reverse-empty','v_1','A'))
+            wait('accepted_reverse', lambda s:(s['vehicles']['v_1']['grant'] or {}).get('drive_reverse'))
+            wait('reversed_and_cleared', state_is('reverse-empty','DONE'))
+            return dict(passed=True, nodes=nodes, port=port, transitions=transitions)
         if traffic:
             api(order('region-first','v_4','F'))
             wait('region_claimed', lambda s: s['vehicles']['v_4']['grant'])
@@ -298,11 +359,13 @@ if __name__ == '__main__':
     parser.add_argument('--roster-smoke', type=int, choices=range(1, 5),
                         help='verify independent sessions and unpinned orders for the selected roster size')
     parser.add_argument('--traffic', action='store_true', help='four-peer zone, detour and cyclic swap')
+    parser.add_argument('--forklift', action='store_true', help='two independent peers, asymmetric loaded and reverse geometry')
     args = parser.parse_args()
     path = args.new_directory.resolve()
-    profile = prepare_traffic(path) if args.traffic else prepare(path, count=args.roster_smoke or 2)
+    profile = (prepare_forklift(path) if args.forklift else prepare_traffic(path) if args.traffic
+               else prepare(path, count=args.roster_smoke or 2))
     if not args.prepare_only:
-        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None, traffic=args.traffic)
+        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None, traffic=args.traffic, forklift=args.forklift)
         result['ledger'] = verify_ledger(path)
         (path/'result.json').write_text(json.dumps({k:v for k,v in result.items() if k != 'transitions'}, indent=2))
         print('PASS', path, flush=True)

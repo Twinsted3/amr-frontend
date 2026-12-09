@@ -81,6 +81,47 @@ class CandidateTrafficTests(unittest.TestCase):
             self.tick()
         self.assertEqual(self.service.fleet.jobs['v_2'].state, 'DONE')
 
+    def test_renewal_and_closure_retain_the_committed_prefix(self):
+        self.order('v_4','F')
+        self.tick()
+        v = self.service.vehicles['v_4']
+        grant = v['grant']
+        cells = list(grant['cells'])
+        self.service.request(dict(operation='renew', robot='v_4', grant_id=grant['grant_id']))
+        self.tick()
+        peer = self.peers['v_4']
+        self.assertGreater(peer.expires, peer.started + grant['lease_s'])
+        self.assertEqual(peer.state['starts'], 1)
+        self.service.request(dict(operation='set_closures', map_version=1, edges=[['E','F']]))
+        self.tick()
+        self.assertEqual(peer.state['phase'], 'stopped')
+        self.now += 4.
+        self.tick()
+        self.assertEqual(v['grant']['cells'], cells)
+        with self.assertRaises(ValueError):
+            self.service.request(dict(operation='renew', robot='v_4', grant_id=grant['grant_id']))
+
+    def test_tail_and_exit_remain_protected(self):
+        cfg = json.loads(self.profile.read_text())
+        cfg['traffic_resources']['aisle']['clearance'] = ['B']
+        a = TrafficAuthority(self.service.graph, cfg)
+        self.assertIn('aisle', a.spatial_claims(a.parked((5.5,0.,0.), True)))
+        p = a.passage(('A','B'), (0.,0.,0.), False)
+        self.assertEqual(a.blockers(p, {'lost':(a.parked((28.,0.,0.), True), set())}), ['lost'])
+        self.assertEqual(a.travel_directions(('B','A')), {'aisle':'reverse'})
+
+    def test_turn_matrix_keeps_geometric_veto(self):
+        cfg = json.loads(self.profile.read_text())
+        cfg['stops'].remove('A')
+        allowed = [('C','A','D'),('B','A','Y')]
+        cfg['compatible_turns'] = {'A':[allowed]}
+        a = TrafficAuthority(self.service.graph, cfg)
+        self.assertFalse(a.turn_locks[allowed[0]].intersection(a.turn_locks[allowed[1]]))
+        self.assertTrue(a.turn_locks[('B','A','D')].intersection(a.turn_locks[allowed[0]]))
+        p = a.passage(allowed[0], (0,-15,0.), False)
+        other = a.passage(('B','A','Y'), (28,0,0.), False)
+        self.assertEqual(a.blockers(p, {'cross':(other.cells, other.resources)}), ['cross'])
+
     def test_loaded_geometry_and_turn_continuity(self):
         config = json.loads(self.profile.read_text())
         doc = json.loads((self.profile.parent/config['smap']).read_text())

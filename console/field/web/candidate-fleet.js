@@ -54,6 +54,20 @@ async function refresh() {
         v.grant ? '保护 ' + v.grant.nodes.join(' → ') : '', v.waiting_for ? '等待 ' + v.waiting_for : '',
         v.reason].filter(Boolean).join(' · '));
     }
+    if (state.recovery) {
+      line(sessions, '联合恢复 ' + state.recovery.id + ' · 剩余 ' + state.recovery.steps.length + ' 段');
+    }
+    for (const event of state.audit.filter(e => ['grant_wait','traffic_reroute','grant_committed',
+      'traffic_recovery_plan','traffic_recovery_clear'].includes(e.event)).slice(-8)) {
+      const detail = {
+        grant_wait: '等待 ' + (event.blockers || []).join('、'),
+        traffic_reroute: '绕行 ' + (event.route || []).join(' → '),
+        grant_committed: '获准 ' + (event.nodes || []).join(' → '),
+        traffic_recovery_plan: '恢复计划 ' + event.status,
+        traffic_recovery_clear: '恢复段已清场，剩余 ' + event.remaining + ' 段'
+      };
+      line(sessions, [event.robot, detail[event.event], event.incident].filter(Boolean).join(' · '));
+    }
     const orders = document.querySelector('#orders');
     orders.replaceChildren();
     if (!Object.keys(state.jobs).length) line(orders, '尚无业务任务');

@@ -28,6 +28,7 @@ class VirtualPeer:
         self.seq = 0
         self.challenge = None
         self.started = None
+        self.expires = None
 
     def query(self, query):
         if (query.get('robot') != self.name or query.get('map_name') != self.map_name
@@ -47,7 +48,8 @@ class VirtualPeer:
                     source_wall_ns=time.time_ns(), pose=state['pose'], stopped=state['phase'] != 'executing',
                     soc=.9, localized=True, control='auto', safety='ready', fault=False, cargo_known=True,
                     cargo_id=state['cargo_id'], phase=state['phase'], retired=state['retired'],
-                    origin_boot=active.get('boot'), stop_command_id=state.get('stop_id'), starts=state['starts'],
+                    origin_boot=active.get('boot'), stop_command_id=state.get('stop_id'), renew_id=state.get('renew_id'),
+                    starts=state['starts'],
                     **{k: active.get(k) for k in ('job','task_id','command_id','grant_id','generation')})
 
     def accept(self, envelope):
@@ -64,6 +66,17 @@ class VirtualPeer:
                 raise ValueError('changed command payload')
             return False
         state = self.state
+        if command['op'] == 'renew':
+            active = state['active']
+            if (not active or state['phase'] not in ('accepted','executing') or self.expires is None
+                    or self.clock() >= self.expires or command.get('lease_s') != active['lease_s']
+                    or any(command[k] != active[k] for k in ('grant_id','generation','task_id','job','boot'))):
+                raise ValueError('cannot renew expired, stopped or foreign motion')
+            self.store.accept(command)
+            self.expires = self.clock() + active['lease_s']
+            state['renew_id'] = command['command_id']
+            self.store.transition(command['command_id'], 'SUCCEEDED', metadata={'model': state})
+            return True
         if command['op'] == 'stop':
             active = state['active']
             if not active or any(command[k] != active[k] for k in ('grant_id','generation','task_id','job')):
@@ -88,6 +101,7 @@ class VirtualPeer:
                      starts=state['starts']+1)
         self.store.transition(command['command_id'], 'ACTIVE', metadata={'model': state})
         self.started = self.clock()
+        self.expires = self.started + motion.lease_s
         return True
 
     def advance(self, recover=False):
@@ -103,7 +117,7 @@ class VirtualPeer:
             state.update(pose=c['points'][-1], phase='done')
         else:
             elapsed = self.clock() - self.started
-            if elapsed > c['lease_s'] and phase != 'done':
+            if self.clock() >= self.expires and phase != 'done':
                 state['phase'] = 'stopped'
             elif elapsed < .30:
                 return

@@ -9,7 +9,7 @@ import uuid
 from warehouse_sim.cycle_recovery import CycleMove, CycleVehicle, PARKING_RADIUS, plan_cycle
 from warehouse_sim.route_graph import FORKLIFT_MODEL, RouteError, forklift_footprint, occupied_cells
 from warehouse_sim.admission_policy import next_window, parking_for_idle_workstations
-from warehouse_sim.traffic_policy import next_segment, traffic_order, wait_cycles
+from warehouse_sim.traffic_policy import capacity_blockers, next_segment, traffic_order, wait_cycles
 from warehouse_sim.vehicle_contract import (
     AuthorizedMotion, ExecutionRef, HandlingCommand, SegmentArrival, StopRequest, VehicleFeedback, VehicleIdentity,
     VehicleTelemetry,
@@ -68,6 +68,7 @@ class LightweightExecution:
         self.wait_ticks = Counter()
         self.last_routes = {}
         self.wait_since = {}
+        self.traffic_strategy = 'baseline'
         self.dispatch_batches = []
         self.rolling_admission = False
         self.recent_cycles = []
@@ -87,7 +88,7 @@ class LightweightExecution:
 
     def checkpoint(self):
         return {
-            'tick': self.tick, 'positions': self.positions, 'soc': self.soc,
+            'tick': self.tick, 'positions': self.positions, 'soc': self.soc, 'traffic_strategy': self.traffic_strategy,
             'charge_gain_per_tick': self.charge_gain_per_tick,
             'modeled_tick_seconds': self.modeled_tick_seconds,
             'pending_handling': self.pending_handling,
@@ -125,6 +126,7 @@ class LightweightExecution:
         self.modeled_tick_seconds = saved.get('modeled_tick_seconds')
         self.pending_handling = saved.get('pending_handling', {})
         self.tick = saved['tick']
+        self.traffic_strategy = saved.get('traffic_strategy', 'baseline')
         self.pending, self.waiting = saved['pending'], saved['waiting']
         self.wait_since, self.cargo = saved['wait_since'], saved['cargo']
         self.headings = saved.get('headings', {})
@@ -705,6 +707,17 @@ class LightweightExecution:
             zone_delay = min(30., max(2., first_release * 2.) + 2. * max(0, waiting - max(0, free)))
             for edge in entries:
                 delays[edge] = max(zone_delay, delays.get(edge, 0.))
+        if self.traffic_strategy == 'windows':
+            for wait in self.waiting.values():
+                if not wait.get('edge'):
+                    continue
+                edge = tuple(wait['edge'])
+                remaining = [self.active[n].end_tick - self.tick for n in wait['blockers']
+                             if n in self.active and self.active[n].stopped_tick is None
+                             and n not in self.feedback_unavailable]
+                if remaining:
+                    seconds = max(remaining) * (self.modeled_tick_seconds or 1.)
+                    delays[edge] = max(delays.get(edge, 0.), min(30., max(0., seconds)))
         self.fleet.edge_wait_s = delays
         speed = self.fleet.policy['empty_speed_mps']
         return {edge: seconds * speed for edge, seconds in self.fleet.edge_wait_s.items()}
@@ -755,7 +768,7 @@ class LightweightExecution:
     @staticmethod
     def full_zone_entries(robot, zones):
         return {edge for _, entries, users, capacity in zones.values()
-                if robot not in users and len(users) >= capacity for edge in entries}
+                if capacity_blockers(users, capacity, robot) for edge in entries}
 
     def authorize(self, *, zones=None, penalties=None):
         feedback = []
@@ -767,7 +780,8 @@ class LightweightExecution:
             penalties = self.forecast_traffic(zones)
         corridors = {group: self.recovery_corridor(exclude=group) for group in (None, *self.recovery_plans)}
         for robot, command in sorted(self.pending.items(), key=lambda item: traffic_order(
-                item[1].get('priority', 0), self.wait_since.get(item[0]), self.tick, 120)):
+                item[1].get('priority', 0), self.wait_since.get(item[0]), self.tick,
+                120 if self.traffic_strategy == 'baseline' else 16)):
             if robot in self.active or robot in self.feedback_unavailable:
                 continue
             group = self.recovery_group(robot)
