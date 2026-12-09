@@ -1,4 +1,5 @@
 """G2 service tests with separate durable inboxes and an explicitly advanced model clock."""
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import sys
@@ -12,6 +13,7 @@ from warehouse_sim.fleet_execution import FleetExecution, candidate_graph
 from warehouse_sim.route_graph import FORKLIFT_MODEL, RouteError
 from warehouse_sim.traffic_authority import TrafficAuthority
 from warehouse_sim.virtual_peer import VirtualPeer
+from test_cycle_recovery import circular_graph, straight_graph
 
 
 class CandidateTrafficTests(unittest.TestCase):
@@ -121,6 +123,70 @@ class CandidateTrafficTests(unittest.TestCase):
         p = a.passage(allowed[0], (0,-15,0.), False)
         other = a.passage(('B','A','Y'), (28,0,0.), False)
         self.assertEqual(a.blockers(p, {'cross':(other.cells, other.resources)}), ['cross'])
+
+    def test_disjoint_movements_can_run_together(self):
+        self.order('v_1','D')
+        self.order('v_4','F')
+        self.tick()
+        self.assertTrue(all(self.service.vehicles[n]['grant'] for n in ('v_1','v_4')))
+
+    def test_budget_exhaustion_holds_both_peers(self):
+        self.service.search_states = 0
+        self.order('v_1','B')
+        self.order('v_2','A')
+        for _ in range(18):
+            self.tick()
+        self.assertTrue(any(e.get('status')=='search_limit' for e in self.service.fleet.events))
+        self.assertEqual(sum(p.state['starts'] for p in self.peers.values()), 0)
+
+    def test_workcell_exit_guard_and_drive_direction(self):
+        graph = straight_graph(dict(OUT=(0,0), DOCK=(10,0)), [('OUT','DOCK'),('DOCK','OUT')])
+        graph.reverse_edges.add(('OUT','DOCK'))
+        graph.stations['DOCK']['workcell'] = dict(ingress=['OUT','DOCK'], egress=['DOCK','OUT'])
+        config = dict(stops=['OUT','DOCK'])
+        authority = TrafficAuthority(graph, config)
+        claims = authority.claims(('DOCK',))
+        parked = authority.parked((10.,0.,0.), True)
+        guarded = authority.guard(set(parked), claims)
+        self.assertTrue(guarded > parked)
+        self.assertTrue(authority.parked((0.,0.,0.), False) <= guarded)
+        graph.reverse_edges.clear()
+        with self.assertRaises(ValueError):
+            TrafficAuthority(graph, config)
+
+    def test_candidate_ring_receipts(self):
+        for size in (6,12):
+            with self.subTest(size=size), ExitStack() as cleanup:
+                graph, ring = circular_graph(size, charger=True)
+                p = self.root/f'ring-{size}'
+                p.mkdir()
+                vehicles = {f'v_{a}':a for a,_ in ring}
+                doc = dict(header=dict(mapName=f'ring-{size}'), advancedPointList=list(graph.stations.values()),
+                           advancedCurveList=[curve for curve,_ in graph.edges.values()])
+                (p/'map').write_text(json.dumps(doc))
+                profile = p/'profile'
+                profile.write_text(json.dumps(dict(vehicles=vehicles, smap='map', map_version=1,
+                                     virtual_free_space_m=[-65,-65,65,65], stops=list(graph.stations), yield_bays=['Y'])))
+                clock = lambda: self.now
+                service = FleetExecution(profile, p/'ledger', clock)
+                cleanup.callback(service.close)
+                peers = {n:VirtualPeer(n, profile, p/n, clock) for n in vehicles}
+                for peer in peers.values():
+                    cleanup.callback(peer.close)
+                for a,b in ring:
+                    service.request(dict(id=a, robot=f'v_{a}', type='move', goal=b))
+                for _ in range(4*size+20):
+                    self.now += .5
+                    for n,peer in peers.items():
+                        peer.advance()
+                        report = peer.query(service.query(n))
+                        for envelope in service.observe(n, report):
+                            peer.accept(envelope)
+                    if all(j.state=='DONE' for j in service.fleet.jobs.values()):
+                        break
+                self.assertTrue(all(j.state=='DONE' for j in service.fleet.jobs.values()))
+                self.assertEqual(sum(peer.state['starts'] for peer in peers.values()), size+1)
+                self.assertEqual(sum(e['event']=='traffic_recovery_clear' for e in service.fleet.events),size+1)
 
     def test_loaded_geometry_and_turn_continuity(self):
         config = json.loads(self.profile.read_text())
