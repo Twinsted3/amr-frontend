@@ -9,7 +9,7 @@ import uuid
 from warehouse_sim.cycle_recovery import CycleMove, CycleVehicle, PARKING_RADIUS, plan_cycle
 from warehouse_sim.route_graph import FORKLIFT_MODEL, RouteError, forklift_footprint, occupied_cells
 from warehouse_sim.admission_policy import next_window, parking_for_idle_workstations
-from warehouse_sim.traffic_policy import capacity_blockers, next_segment, traffic_order, wait_cycles
+from warehouse_sim.traffic_policy import capacity_blockers, next_segment, passage_blockers, traffic_order, wait_cycles
 from warehouse_sim.vehicle_contract import (
     AuthorizedMotion, ExecutionRef, HandlingCommand, SegmentArrival, StopRequest, VehicleFeedback, VehicleIdentity,
     VehicleTelemetry,
@@ -831,8 +831,10 @@ class LightweightExecution:
                 if path[0] != start or any(edge in blocked for edge in zip(path, path[1:])):
                     raise RouteError('route no longer available')
                 _, cells, _, path_blocks = self.robot_segment(robot, path)
-                if not cells.isdisjoint(occupied - own_cells):
-                    raise RouteError('swept area is occupied')
+                limits = ((users, capacity) for stations, _, users, capacity in zones.values()
+                          if stations.intersection(path))
+                if passage_blockers(robot, cells, ((None, occupied - own_cells),), limits):
+                    raise RouteError('swept area or traffic zone is occupied')
                 if guard_active and not cells.isdisjoint(protected):
                     raise RouteError('recovery corridor awaits release')
             except RouteError:

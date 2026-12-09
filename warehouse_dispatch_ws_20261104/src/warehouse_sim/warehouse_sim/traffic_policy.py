@@ -83,6 +83,14 @@ def capacity_blockers(users, capacity, applicant):
     return users if applicant not in users and len(users) >= capacity else ()
 
 
+def passage_blockers(applicant, swept, occupancy, limits=()):
+    """Evaluate one candidate prefix against the entire current geometry and capacity snapshot."""
+    blockers = {owner for owner, cells in occupancy if owner != applicant and not swept.isdisjoint(cells)}
+    for users, capacity in limits:
+        blockers.update(capacity_blockers(users, capacity, applicant))
+    return blockers
+
+
 def traffic_order(priority, waiting_since, now, overdue_after):
     """Let a prolonged waiter precede later traffic at the next safe grant."""
     since = now if waiting_since is None else waiting_since

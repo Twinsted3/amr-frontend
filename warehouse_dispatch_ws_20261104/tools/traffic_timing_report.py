@@ -35,6 +35,10 @@ def summarize(paths):
     for r in events:
         if r['stage']=='peer_motion':
             motion[r['command']].setdefault(r['phase'],r)
+    clearances = defaultdict(list)
+    for row in commits:
+        if row.get('retired'):
+            clearances[row['process'],row['robot']].append(row)
     measurements = defaultdict(list)
     slow = []
     issued = []
@@ -50,6 +54,10 @@ def summarize(paths):
                      validation_scheduling_and_decision=(decision-acquired)/1e6,
                      receive_to_decision=(decision-recv)/1e6, decision_to_commit_return=(committed-decision)/1e6,
                      receive_to_commit=(committed-recv)/1e6, query_to_locked_receive=row['query_age_ms'])
+        if 'schedule_ns' in row:
+            parts['fleet_schedule'] = row['schedule_ns']/1e6
+        if row.get('search_ns'):
+            parts['joint_plan'] = row['search_ns']/1e6
         entry = sql.get((proc,row['revision']))
         if entry:
             parts['sql_transaction'] = (entry['mono_ns']-entry['start_ns'])/1e6
@@ -61,6 +69,17 @@ def summarize(paths):
             tx = sent[key]['mono_ns']
             parts['receive_to_send'] = (tx-recv)/1e6
             parts['commit_to_send'] = (tx-committed)/1e6
+            # Require a denial preceding the owner's clearance in this server session.
+            relevant = []
+            for owner in row.get('waiting_before', ()):
+                denied = max((r['mono_ns'] for r in commits if r['process']==proc and r['robot']==row['robot']
+                              and r['mono_ns']<committed and owner in r['waiting']), default=None)
+                if denied:
+                    relevant.extend(r for r in clearances[proc,owner] if denied < r['mono_ns'] < committed)
+            if relevant:
+                last = max(relevant, key=lambda r:r['mono_ns'])
+                parts['blocking_owner_clear_callback_to_new_send'] = (tx-last['received_ns'])/1e6
+                parts['blocking_owner_clear_sample_to_new_send_localhost'] = (sent[key]['wall_ns']-last['source_wall_ns'])/1e6
             if source:
                 parts['peer_sample_to_send_localhost'] = (received_wall-source+tx-recv)/1e6
             reports = sorted((r for r in feedback[key] if r['process']==proc and r['received_ns']>=tx),

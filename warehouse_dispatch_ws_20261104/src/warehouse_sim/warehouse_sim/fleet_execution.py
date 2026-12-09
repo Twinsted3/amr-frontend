@@ -217,6 +217,9 @@ class FleetExecution:
         queued_ns = time.perf_counter_ns()
         with self.lock:
             acquired_ns = time.perf_counter_ns()
+            previous_grant = self.vehicles[name]['grant']
+            waiting_before = self.vehicles[name].get('blockers', ())
+            self.schedule_ns = self.search_ns = 0
             now = self.clock()
             challenge = self.challenges.get(name)
             if msg.get('robot') != name:
@@ -267,7 +270,9 @@ class FleetExecution:
                         self.fleet.dispatch_paused = self.core.resume_hold
                         self.event('server_reconciled', name)
                     if not self.core.fenced:
+                        began = time.perf_counter_ns()
                         self.schedule(now)
+                        self.schedule_ns = time.perf_counter_ns() - began
                 commands = []
                 if self.fresh(name) and not self.core.fenced:
                     command = self.next_command(name)
@@ -283,7 +288,11 @@ class FleetExecution:
             _, commands = self.core.apply(timed_transaction)
             if trace.stream:
                 trace.record('traffic_commit', robot=name, boot=msg.get('boot'), seq=msg.get('seq'),
-                             arbitration=self.decision_serial != prior_serial, query_age_ms=(now-challenge[1])*1000,
+                             arbitration=self.decision_serial != prior_serial, schedule_ns=self.schedule_ns,
+                             search_ns=self.search_ns, waiting_before=waiting_before,
+                             retired=previous_grant['grant_id'] if previous_grant and
+                             self.vehicles[name]['settled']==previous_grant['grant_id'] else None,
+                             query_age_ms=(now-challenge[1])*1000,
                              phase=msg.get('phase'), source_wall_ns=msg.get('source_wall_ns'),
                              received_ns=received_ns or queued_ns, queued_ns=queued_ns, acquired_ns=acquired_ns,
                              decision_ns=decision_ns[0], revision=self.core.revision,
@@ -444,7 +453,7 @@ class FleetExecution:
                 other = self.vehicles[owner]
                 # A late or parked owner has an unknown release. Polls never retire that claim.
                 predicted = max(predicted, other.get('expected_clear', now) if other['grant'] else now + 30.)
-            # Pending exclusive-resource windows yield to an earlier eligible waiter.
+            # A forecast only orders contenders that could physically enter at this decision.
             for owner, other in self.vehicles.items():
                 window = other.get('forecast')
                 if (owner == name or fixed or not window or not self.fresh(owner) or other['grant']
@@ -454,8 +463,19 @@ class FleetExecution:
                 if (name not in other.get('physical_blockers', []) and any(
                         self.queue_rank(r, window.get('directions', {}).get(r), owner, now) <
                         self.queue_rank(r, directions.get(r), name, now) for r in shared)):
-                    blockers.append(owner)
-                    predicted = max(predicted, window['until'])
+                    previous_nodes = window.get('nodes')
+                    if not previous_nodes or previous_nodes[0] != other['station']:
+                        continue
+                    try:
+                        pending = authority.passage(previous_nodes, other['pose'], bool(other.get('loaded')),
+                                                    other['intent'].get('action') == 'pickup')
+                    except RouteError:
+                        continue
+                    rivals = {n:claim for n,claim in others.items() if n != owner}
+                    rivals[name] = self.occupied(name)
+                    if closed.isdisjoint(zip(previous_nodes, previous_nodes[1:])) and not authority.blockers(pending, rivals):
+                        blockers.append(owner)
+                        predicted = max(predicted, window['until'])
             duration = authority.length(route) / .5
             switched = v.get('preferred') and v['preferred'] != list(route)
             penalty = 2. if switched else 0.
@@ -470,7 +490,7 @@ class FleetExecution:
                            resources=sorted(passage.resources), nodes=passage.nodes)
             v.setdefault('wait_since', now)
             v.update(blockers=blockers, physical_blockers=list(physical), waiting_for=blockers[0], preferred=route,
-                     forecast=dict(start=predicted, until=predicted + passage.distance/.5 + .2,
+                     forecast=dict(nodes=passage.nodes, start=predicted, until=predicted + passage.distance/.5 + .2,
                                    directions=directions, exclusive=sorted(r for r in passage.resources if authority.resources[r][0] == 1)))
             return
         if rank[-1]:
@@ -563,11 +583,13 @@ class FleetExecution:
                         return False
                 return True
             started = time.perf_counter_ns()
+            self.decision_serial += 1
             moves, status = plan_cycle(self.graph, vehicles, self.authority.stops,
                         {self.vehicles[n]['station'] for n in outside}, set(), occupied, waits=waits,
                         closed_edges=self.authority.closed | set(map(tuple, ledger.get('closures', []))),
                         trajectory=trajectory, geometry=lambda *_: {'split_reverse': True},
                         capacity_ok=capacity_ok, max_states=self.search_states, budget_s=.045)
+            self.search_ns = time.perf_counter_ns() - started
             if incident['status'] != status:
                 self.event('traffic_recovery_plan', name, incident=incident['id'], status=status,
                            plan_ns=time.perf_counter_ns()-started, moves=len(moves))
@@ -669,13 +691,15 @@ class FleetExecution:
 
     def snapshot(self):
         with self.lock:
+            groups = [{**g, 'steps':[{k:v for k,v in step.items() if k != 'cells'} for step in g['steps']]}
+                      for g in self.core.traffic.get('recoveries', {}).values()]
             return copy.deepcopy(dict(server=self.session, revision=self.core.revision, map_name=self.map_name, map_version=self.version,
                         fenced=self.core.fenced, storage_fault=self.core.failed, stops=sorted(self.stops), rejected=self.rejections,
                         vehicles={n: {**v, 'online': self.clock()-self.heard.get(n, -math.inf) <= self.freshness,
                                       'feedback_ready': self.fresh(n)} for n, v in self.vehicles.items()},
                         jobs={k: dict(state=j.state, goals=j.goals, robot=j.robot, next_robot=j.next_robot, loaded=j.loaded,
                                       execution_id=j.execution_id) for k, j in self.fleet.jobs.items()},
-                        recovery=next(iter(self.core.traffic.get('recoveries', {}).values()), None), closures=self.core.traffic.get('closures', []),
+                        recoveries=groups, recovery=next(iter(groups), None), closures=self.core.traffic.get('closures', []),
                         cargo=dict(self.core.traffic['cargo']), workstations=dict(self.fleet.workstations),
                         chargers=dict(self.fleet.chargers), audit=self.fleet.events[-60:]))
 

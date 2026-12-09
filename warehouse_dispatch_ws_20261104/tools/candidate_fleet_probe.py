@@ -12,6 +12,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from urllib.request import Request, urlopen
 from urllib.error import URLError
@@ -76,6 +77,10 @@ def prepare_forklift(path):
             p['dir'] = 0.
         if p['instanceName'] in ('E','F'):
             p['dir'] = 1.5707963267948966
+    doc['advancedCurveList'] = [c for c in doc['advancedCurveList'] if 'A' not in
+                                (c['startPos']['instanceName'], c['endPos']['instanceName']) or 'B' in
+                                (c['startPos']['instanceName'], c['endPos']['instanceName'])]
+    next(p for p in doc['advancedPointList'] if p['instanceName']=='A')['workcell'] = dict(ingress=['B','A'], egress=['A','B'])
     for c in doc['advancedCurveList']:
         if (c['startPos']['instanceName'],c['endPos']['instanceName']) == ('B','A'):
             c['drive_reverse'] = True
@@ -95,7 +100,19 @@ def verify_ledger(path):
                 occupied_cells([p[:2] for p in points], radius=VIRTUAL_RADIUS_M))
     parked = {n: footprint([pose_at(graph, station)], n) for n,station in profile['vehicles'].items()}
     holds = {n:set() for n in parked}
-    rules = profile.get('traffic_resources', {})
+    rules = dict(profile.get('traffic_resources', {}))
+    for dock,point in graph.stations.items():
+        if 'workcell' in point:
+            inc, out = (point['workcell'][k] for k in ('ingress','egress'))
+            rules['workcell/'+dock] = dict(stations=set(inc[1:]+out[:-1]),edges=[*zip(inc,inc[1:]),*zip(out,out[1:])],
+                                           clearance=[out[-1]])
+    def reserve_exit(cells, resources):
+        for k in resources:
+            for station in rules[k].get('clearance', ()):
+                cells.update(occupied_cells([pose_at(graph,station)[:2]], radius=VIRTUAL_RADIUS_M))
+    for n,station in profile['vehicles'].items():
+        holds[n] = {k for k,r in rules.items() if station in r.get('stations',())}
+        reserve_exit(parked[n], holds[n])
     active, checks = {}, []
     with sqlite3.connect(f'file:{path}/console.db.ledger?mode=ro', uri=True) as db:
         commands = {key: (status, json.loads(raw)) for key, status, raw in db.execute('SELECT id,status,body FROM commands')}
@@ -120,6 +137,7 @@ def verify_ledger(path):
                 assert all(sum(k in other for n,other in holds.items() if n!=robot)<rules[k].get('capacity',1)
                            for k in expected), (seq, command)
                 holds[robot] = expected
+                reserve_exit(cells, expected)
                 conflicts = sum(len(cells & (active[n][1] if n in active else parked[n]))
                                 for n in parked if n != robot)
                 assert conflicts == 0 and robot not in active and len(cells) == e['cells'], (seq, e)
@@ -137,6 +155,7 @@ def verify_ledger(path):
                         x0,y0,x1,y1 = r['interior_m']
                         if any(x0-.25 <= x*.5 <= x1+.25 and y0-.25 <= y*.5 <= y1+.25 for x,y in parked[robot]):
                             holds[robot].add(k)
+                reserve_exit(parked[robot], holds[robot])
                 assert parked[robot] <= cells
     assert not active and checks
     for key, (status, command) in commands.items():
@@ -148,7 +167,7 @@ def verify_ledger(path):
     return dict(grants=checks, matched_outbox_inbox=len(commands), open_grants=len(active))
 
 
-def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False):
+def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False, read_load=False):
     from warehouse_sim.candidate_ros import isolated_domain, publish, qos, unpack
     import rclpy
     from rclpy.node import Node
@@ -196,6 +215,20 @@ def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False
         with urlopen(req, timeout=2) as response:
             return json.load(response)
 
+    halt = threading.Event()
+    reads = []
+    reader = None
+
+    def query_load():
+        while not halt.is_set():
+            start = time.perf_counter()
+            try:
+                api()
+                reads.append((time.perf_counter()-start)*1000)
+            except OSError:
+                reads.append(None)
+            halt.wait(.025)
+
     def wait(label, condition, timeout=18):
         until = time.monotonic() + timeout
         while time.monotonic() < until:
@@ -239,6 +272,9 @@ def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False
         expected_nodes.add(('coordinator','/amr_candidate'))
         wait('graph_discovered', lambda _: expected_nodes <= set(observer.get_node_names_and_namespaces()))
         nodes = observer.get_node_names_and_namespaces()
+        if read_load:
+            reader = threading.Thread(target=query_load)
+            reader.start()
         if forklift:
             api(dict(id='pallet', type='transport', robot='v_1', pickup='A', dropoff='B'))
             api(dict(operation='confirm_stock', id='pallet', station='A'))
@@ -336,6 +372,10 @@ def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False
         assert sum(c['command_id'] == grant['command_id'] for c in entries) == 1
         return dict(passed=True, nodes=nodes, port=port, transitions=transitions)
     finally:
+        halt.set()
+        if reader:
+            reader.join(timeout=3)
+            (path/'web-read-ms.json').write_text(json.dumps(reads))
         (path/'transitions.json').write_text(json.dumps(transitions, indent=2, ensure_ascii=False))
         wire.close()
         for p in children.values():
@@ -359,13 +399,14 @@ if __name__ == '__main__':
     parser.add_argument('--roster-smoke', type=int, choices=range(1, 5),
                         help='verify independent sessions and unpinned orders for the selected roster size')
     parser.add_argument('--traffic', action='store_true', help='four-peer zone, detour and cyclic swap')
+    parser.add_argument('--read-load', action='store_true', help='concurrent HTTP snapshot reader, 25 ms between replies')
     parser.add_argument('--forklift', action='store_true', help='two independent peers, asymmetric loaded and reverse geometry')
     args = parser.parse_args()
     path = args.new_directory.resolve()
     profile = (prepare_forklift(path) if args.forklift else prepare_traffic(path) if args.traffic
                else prepare(path, count=args.roster_smoke or 2))
     if not args.prepare_only:
-        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None, traffic=args.traffic, forklift=args.forklift)
+        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None, traffic=args.traffic, forklift=args.forklift, read_load=args.read_load)
         result['ledger'] = verify_ledger(path)
         (path/'result.json').write_text(json.dumps({k:v for k,v in result.items() if k != 'transitions'}, indent=2))
         print('PASS', path, flush=True)

@@ -6,7 +6,7 @@ import math
 
 from warehouse_sim.route_graph import (FORKLIFT_MODEL, RouteError, forklift_footprint, heading_change,
                                        occupied_cells)
-from warehouse_sim.traffic_policy import TrafficStops, capacity_blockers
+from warehouse_sim.traffic_policy import TrafficStops, passage_blockers
 
 VIRTUAL_RADIUS_M = 2.3
 
@@ -22,7 +22,7 @@ class Passage:
     reverse: bool
 
 
-def certified_curve(curve, radius, depth=0):
+def certified_curve(curve, radius):
     """Bound curvature on each cubic interval using convex hulls of both derivatives."""
     def midpoint(a, b):
         return tuple((x + y) / 2 for x, y in zip(a, b))
@@ -44,7 +44,7 @@ def certified_curve(curve, radius, depth=0):
         m = midpoint(d,e)
         return safe((points[0],a,d,m), depth+1) and safe((m,e,c,points[-1]), depth+1)
     control = (curve['startPos']['pos'], curve['controlPos1'], curve['controlPos2'], curve['endPos']['pos'])
-    return safe([(p['x'],p['y']) for p in control], depth)
+    return safe([(p['x'],p['y']) for p in control], 0)
 
 
 class TrafficAuthority:
@@ -112,10 +112,13 @@ class TrafficAuthority:
                     self.resources[key] = (1, frozenset(), frozenset(), frozenset())
                     for turn in (first, second):
                         self.turn_locks.setdefault(turn, set()).add(key)
+        workcell_paths = []
         for dock, point in graph.stations.items():
             profile = point.get('workcell')
             if profile is None:
                 continue
+            if self.model == 'virtual_disc':
+                raise ValueError('declared forklift workcell requires oriented geometry')
             ingress, egress = tuple(profile['ingress']), tuple(profile['egress'])
             if (min(len(ingress), len(egress)) < 2 or ingress[-1] != dock or egress[0] != dock
                     or not {dock, ingress[0], egress[-1]} <= self.stations):
@@ -124,11 +127,17 @@ class TrafficAuthority:
             if inside & {ingress[0], egress[-1]}:
                 raise ValueError('workcell clearance point lies inside the operation')
             lanes = set()
+            for path in (ingress, egress):
+                if len(set(path)) != len(path) or any(n not in graph.stations for n in path):
+                    raise ValueError('invalid workcell station sequence')
+                if any('dir' not in graph.stations[n] for n in (path[0],path[-1])):
+                    raise ValueError('workcell approach and clearance need explicit headings')
             for path, reverse in ((ingress, True), (egress, False)):
                 for edge in zip(path, path[1:]):
                     if edge not in graph.edges or (edge in graph.reverse_edges) != reverse:
                         raise ValueError('workcell edge direction differs from profile')
                     lanes.add(edge)
+                workcell_paths.append(path)
             if any(e not in lanes for e in graph.edges if inside.intersection(e)):
                 raise ValueError('unprofiled workcell entrance or exit')
             key = f'workcell/{dock}'
@@ -141,6 +150,9 @@ class TrafficAuthority:
                 if not occupied_cells([(q['x'], q['y'])], radius=VIRTUAL_RADIUS_M).isdisjoint(guard):
                     raise ValueError('workcell exit does not clear the operating footprint')
             self.resources[key] = (1, inside, lanes, guard)
+        for path in workcell_paths:
+            pos = graph.stations[path[0]]
+            self.passage(path, (pos['pos']['x'],pos['pos']['y'],pos['dir']), True)
 
     def edges(self, values):
         if not isinstance(values, list) or any(not isinstance(edge, list) or len(edge) != 2 or
@@ -199,11 +211,19 @@ class TrafficAuthority:
             for previous, _ in graph.incoming(node):
                 for following, _ in graph.adj[node]:
                     a, b = (previous, node), (node, following)
-                    if heading_change(graph.vehicle_edge_points(a)[-1][2], graph.vehicle_edge_points(b)[0][2]) > .01:
+                    if (heading_change(graph.vehicle_edge_points(a)[-1][2], graph.vehicle_edge_points(b)[0][2]) > .01
+                            or node not in self.stations and (a in graph.reverse_edges) != (b in graph.reverse_edges)):
                         turns.add((previous, node, following))
         inaccessible = set(edges) | (graph.edges.keys() - graph.lane_widths.keys())
         for edge, (curve, _) in graph.edges.items():
-            if not certified_curve(curve, shape.minimum_radius_m):
+            points = graph.vehicle_edge_points(edge)
+            curved = any(heading_change(points[0][2], p[2]) > 1e-6 for p in points)
+            required_width = 2 * (math.hypot(max(shape.front_m, shape.rear_m), shape.half_width_m)
+                                  + shape.clearance_m)
+            end_yaw = graph.stations[edge[1]].get('dir') if edge[1] in self.stations else None
+            if (not certified_curve(curve, shape.minimum_radius_m)
+                    or curved and graph.lane_widths.get(edge, 0) < required_width
+                    or end_yaw is not None and heading_change(end_yaw, points[-1][2]) > .01):
                 inaccessible.add(edge)
         return frozenset(inaccessible), frozenset(turns)
 
@@ -243,6 +263,9 @@ class TrafficAuthority:
             raise RouteError('direction change or endpoint requires an authorized stop')
         points = [tuple(pose)]
         if edges and shape:
+            start = graph.stations[nodes[0]]['pos']
+            if math.dist(pose[:2], (start['x'], start['y'])) > .0001:
+                raise RouteError('off-centre forklift needs a verified connecting trajectory')
             forbidden, turns = self.restrictions(loaded)
             if (not forbidden.isdisjoint(edges) or not turns.isdisjoint(zip(nodes, nodes[1:], nodes[2:]))
                     or heading_change(pose[2], graph.vehicle_edge_points(edges[0])[0][2]) > .01):
@@ -264,8 +287,7 @@ class TrafficAuthority:
                        cells, self.length(nodes), True in gears)
 
     def blockers(self, passage, occupied):
-        owners = {name for name, (cells, _) in occupied.items() if not passage.cells.isdisjoint(cells)}
-        for key in passage.resources:
-            users = {n for n, (_, resources) in occupied.items() if key in resources}
-            owners.update(capacity_blockers(users, self.resources[key][0], None))
-        return sorted(owners)
+        occupancy = ((name, cells) for name, (cells, _) in occupied.items())
+        limits = (({n for n, (_, keys) in occupied.items() if key in keys}, self.resources[key][0])
+                  for key in passage.resources)
+        return sorted(passage_blockers(None, passage.cells, occupancy, limits))

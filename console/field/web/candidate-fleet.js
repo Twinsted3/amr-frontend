@@ -54,8 +54,8 @@ async function refresh() {
         v.grant ? '保护 ' + v.grant.nodes.join(' → ') : '', v.waiting_for ? '等待 ' + v.waiting_for : '',
         v.reason].filter(Boolean).join(' · '));
     }
-    if (state.recovery) {
-      line(sessions, '联合恢复 ' + state.recovery.id + ' · 剩余 ' + state.recovery.steps.length + ' 段');
+    for (const group of state.recoveries || []) {
+      line(sessions, '联合恢复 ' + group.id + ' · 剩余 ' + group.steps.length + ' 段');
     }
     for (const event of state.audit.filter(e => ['grant_wait','traffic_reroute','grant_committed',
       'traffic_recovery_plan','traffic_recovery_clear'].includes(e.event)).slice(-8)) {

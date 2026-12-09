@@ -143,16 +143,59 @@ class CandidateTrafficTests(unittest.TestCase):
         graph = straight_graph(dict(OUT=(0,0), DOCK=(10,0)), [('OUT','DOCK'),('DOCK','OUT')])
         graph.reverse_edges.add(('OUT','DOCK'))
         graph.stations['DOCK']['workcell'] = dict(ingress=['OUT','DOCK'], egress=['DOCK','OUT'])
-        config = dict(stops=['OUT','DOCK'])
+        for station in graph.stations.values():
+            station['dir'] = 3.141592653589793
+        graph.lane_widths.update({edge:4. for edge in graph.edges})
+        config = dict(stops=['OUT','DOCK'], geometry=FORKLIFT_MODEL)
         authority = TrafficAuthority(graph, config)
         claims = authority.claims(('DOCK',))
         parked = authority.parked((10.,0.,0.), True)
         guarded = authority.guard(set(parked), claims)
         self.assertTrue(guarded > parked)
-        self.assertTrue(authority.parked((0.,0.,0.), False) <= guarded)
+        self.assertTrue(authority.parked((0.,0.,3.141592653589793), False) <= guarded)
         graph.reverse_edges.clear()
         with self.assertRaises(ValueError):
             TrafficAuthority(graph, config)
+
+    def test_independent_groups_survive_a_missing_member(self):
+        doc = dict(header=dict(mapName='two-cycles'), advancedPointList=[], advancedCurveList=[])
+        for prefix, offset in (('L',0),('R',100)):
+            graph = straight_graph({prefix+n:(x+offset,y) for n,(x,y) in
+                    {'A':(0,0),'B':(28,0),'Y':(14,12),'C':(28,30)}.items()},
+                    [(prefix+a,prefix+b) for a,b in [('A','B'),('B','A'),('A','Y'),('Y','B'),('B','C')]])
+            doc['advancedPointList'].extend(graph.stations.values())
+            doc['advancedCurveList'].extend(c for c,_ in graph.edges.values())
+        # Make each local C a charging station so both groups have feasible bids.
+        doc = json.loads(json.dumps(doc).replace('"LC"','"CP_L"').replace('"RC"','"CP_R"'))
+        p = self.root/'groups'
+        p.mkdir()
+        (p/'map').write_text(json.dumps(doc))
+        homes = dict(v_1='LA',v_2='LB',v_3='RA',v_4='RB')
+        profile = p/'profile'
+        profile.write_text(json.dumps(dict(vehicles=homes, smap='map', map_version=1,
+                virtual_free_space_m=[-5,-5,135,37], stops=[i['instanceName'] for i in doc['advancedPointList']],
+                yield_bays=['LY','RY'])))
+        with ExitStack() as cleanup:
+            service = FleetExecution(profile, p/'ledger', lambda:self.now)
+            cleanup.callback(service.close)
+            peers = {n:VirtualPeer(n,profile,p/n,lambda:self.now) for n in homes}
+            for n,peer in peers.items():
+                cleanup.callback(peer.close)
+                service.request(dict(id=n,robot=n,type='move',goal=homes[n][0]+('A' if homes[n][1]=='B' else 'B')))
+            both_planned = False
+            for _ in range(55):
+                self.now += .2
+                for n,peer in peers.items():
+                    if both_planned and n=='v_1':
+                        continue
+                    peer.advance()
+                    for envelope in service.observe(n, peer.query(service.query(n))):
+                        peer.accept(envelope)
+                both_planned |= len(service.core.traffic.get('recoveries', {})) == 2
+            self.assertTrue(both_planned)
+            self.assertTrue(all(service.fleet.jobs[n].state=='DONE' for n in ('v_3','v_4')))
+            self.assertTrue(service.group_for('v_1'))
+            self.assertNotEqual(service.fleet.jobs['v_1'].state, 'DONE')
 
     def test_candidate_ring_receipts(self):
         for size in (6,12):

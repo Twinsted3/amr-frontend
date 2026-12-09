@@ -26,7 +26,8 @@ from warehouse_sim.route_graph import RouteError, RouteGraph, occupied_cells
 from warehouse_sim.execution_store import ExecutionStore
 from warehouse_sim.cycle_recovery import CycleVehicle, move_envelope, plan_cycle
 from rclpy.clock import Clock, ClockType
-from warehouse_sim.traffic_policy import STOP_FOOTPRINT_RADIUS, STOP_TOLERANCE, TrafficStops, next_segment, wait_cycles, traffic_order
+from warehouse_sim.traffic_policy import (STOP_FOOTPRINT_RADIUS, STOP_TOLERANCE, TrafficStops, next_segment,
+                                          passage_blockers, wait_cycles, traffic_order)
 from warehouse_sim.domain_owner import DomainOwner
 from warehouse_sim.navigation_recovery import remaining_route,restore_reservation,latest_executions
 from warehouse_sim.gazebo_map_switch import GazeboMapSwitch, MapSwitchPeer
@@ -741,7 +742,7 @@ class RouteDispatcher(Node):
                     target = self.graph.stations[active['segment_goal']]['pos']
                     active.update(start_footprint=self.poses[robot][:2], end_footprint=(target['x'], target['y']))
                 active['cells'] = self.reservation_cells(active)
-                if not active['cells'].isdisjoint(reserved_cells):
+                if passage_blockers(robot, active['cells'], ((None, reserved_cells),)):
                     self.wait(robot,'recovery_path_conflict');continue
                 self.pending.remove(task);self.failed.pop(robot,None);self.waits.pop(robot,None)
                 self.active[robot]=active
@@ -790,7 +791,7 @@ class RouteDispatcher(Node):
                 active.update(segment_goal=nodes[-1], start_footprint=self.poses[robot][:2],
                               end_footprint=(station['x'],station['y']))
             active['cells'] = self.reservation_cells(active)
-            if not active['cells'].isdisjoint(reserved_cells):
+            if passage_blockers(robot, active['cells'], ((None, reserved_cells),)):
                 if step:
                     self.discard_cycle_plan('reservation_changed')
                     continue
