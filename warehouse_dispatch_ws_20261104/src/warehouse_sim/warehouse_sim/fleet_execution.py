@@ -116,6 +116,8 @@ class FleetExecution:
 
     def event(self, event, name, **details):
         self.fleet.emit(event, robot=name, wall_ns=time.time_ns(), mono_ns=time.perf_counter_ns(), **details)
+        if trace.stream and event in ('physical_wait_changed', 'traffic_cycle', 'traffic_recovery_plan', 'grant_committed'):
+            trace.record(event, robot=name, **details)
 
     def query(self, name):
         with self.lock:
@@ -524,7 +526,7 @@ class FleetExecution:
                 del groups[key]
                 self.event('traffic_recovery_replan', name, incident=key, reason=reason)
 
-    def recovery_step(self, name):
+    def recovery_step(self, name, *, edges_changed=False):
         ledger = self.core.traffic
         recovery = self.group_for(name)
         if recovery:
@@ -539,10 +541,20 @@ class FleetExecution:
             return step['nodes']
         waits = {n: dict(blockers=v.get('physical_blockers', v['blockers'])) for n, v in self.vehicles.items()
                  if v.get('blockers') and v['intent'] and not v['grant'] and not v.get('cancel')}
-        groups = [m for m in wait_cycles(waits) if all(not self.group_for(n) for n in m)]
+        # An SCC containing the changed waiter is reachable along its physical edges.
+        # Periodic rechecks also recover from an expired search budget or a lost notification.
+        reachable = {}
+        pending = [name]
+        while pending:
+            member = pending.pop()
+            if member in reachable or member not in waits:
+                continue
+            reachable[member] = waits[member]
+            pending.extend(waits[member]['blockers'])
+        groups = [m for m in wait_cycles(reachable) if name in m and all(not self.group_for(n) for n in m)]
         incidents = ledger.setdefault('wait_events', {})
         for key in list(incidents):
-            if key.split('|') not in groups and not self.group_for(key.split('|')[0]):
+            if name in key.split('|') and key.split('|') not in groups and not self.group_for(name):
                 incidents.pop(key)
         for members in groups:
             if name not in members or not all(self.fresh(n) and self.vehicles[n]['phase'] == 'idle' for n in members):
@@ -551,7 +563,8 @@ class FleetExecution:
             incident = incidents.get(key)
             if not incident:
                 incident = incidents[key] = dict(id=uid(), status='detected')
-                self.event('traffic_cycle', name, members=members, incident=incident['id'])
+                self.event('traffic_cycle', name, members=members, incident=incident['id'], edge_triggered=edges_changed,
+                           appeared_ns=max(self.vehicles[n].get('edge_changed_ns', 0) for n in members))
             if self.clock() < incident.get('retry', 0):
                 continue
             outside = [n for n in self.vehicles if n not in members]
@@ -645,7 +658,8 @@ class FleetExecution:
             return
         if any(not other['safe'] for other in self.vehicles.values()):
             return
-        step = self.recovery_step(name)
+        previous_edges = tuple(v.get('physical_blockers', ()))
+        step = self.recovery_step(name) if previous_edges or self.group_for(name) else None
         if step is False:
             return
         try:
@@ -653,8 +667,17 @@ class FleetExecution:
         except RouteError as error:
             if step:
                 self.discard_recovery(str(error), name)
-            v.update(reason=str(error), blockers=[], waiting_for=None, forecast=None)
+            v.update(reason=str(error), blockers=[], physical_blockers=[], waiting_for=None, forecast=None)
             return
+        current_edges = tuple(v.get('physical_blockers', ()))
+        if current_edges != previous_edges:
+            v['edge_changed_ns'] = time.perf_counter_ns()
+            self.event('physical_wait_changed', name, previous=previous_edges, blockers=current_edges)
+            if current_edges and not step:
+                new_step = self.recovery_step(name, edges_changed=True)
+                if new_step:
+                    step = new_step
+                    passage = self.choose_passage(name, intent, job, fixed=step)
         if not passage:
             if step:
                 self.discard_recovery('next step blocked', name)

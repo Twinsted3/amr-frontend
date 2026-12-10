@@ -79,7 +79,13 @@ class CandidateBridge:
                 if body.get('robot') == name and body.get('server') == self.service.session:
                     self.prompt(name)
                 return
-            for envelope in self.service.observe(name, body, received_ns):
+            with self.service.lock:
+                previously_ready = self.recovery_heads()
+            envelopes = self.service.observe(name, body, received_ns)
+            with self.service.lock:
+                wake = self.recovery_heads() - previously_ready
+                waiters = [n for n, v in self.service.vehicles.items() if name in v.get('blockers', ())]
+            for envelope in envelopes:
                 command = envelope['command']
                 publish(self.transmit[name], envelope)
                 if trace.stream:
@@ -87,13 +93,18 @@ class CandidateBridge:
                 with self.service.lock:
                     self.service.core.published(command)
                 self.node.get_logger().info(f"sent {name} {command['op']} {command['command_id']}")
+            targets = {robot for _, robot, _ in wake}
             if body.get('phase') == 'cleared' and body.get('retired') is True:
-                for other, state in self.service.vehicles.items():
-                    if name in state.get('blockers', ()):
-                        self.prompt(other)
+                targets.update(waiters)
+            for robot in sorted(targets):
+                self.prompt(robot)
         except (ValueError, TypeError, KeyError, OverflowError, RuntimeError) as error:
             self.service.rejected(name, error)
             self.node.get_logger().warning(f'{name}: {error}', throttle_duration_sec=1)
+
+    def recovery_heads(self):
+        return {(r['id'], r['steps'][0]['robot'], len(r['steps']))
+                for r in self.service.core.traffic.get('recoveries', {}).values() if r['steps']}
 
     def close(self):
         self.executor.shutdown()
