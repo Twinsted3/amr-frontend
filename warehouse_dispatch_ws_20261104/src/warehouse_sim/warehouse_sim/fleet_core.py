@@ -134,6 +134,13 @@ class Fleet:
         robot = self.robots.get(job.requested_robot)
         tier, reason = priority(job, now, self.policy, robot.soc if robot else None)
         deadline = job.requirements.get('deadline_s')
+        if self.rolling_policy and self.rolling_policy.adaptive_priority and tier > 2:
+            if deadline is not None and job.plan.get('finish', now) > job.created + deadline:
+                return 2, '预计完成时刻超过任务时限'
+            # Only promote long-waiting work that actually lost a contested window.
+            reasons = job.admission.get('reasons', {})
+            if now-job.created >= .75*self.policy['normal_wait_s'] and reasons.get('window_contention'):
+                return 2, '持续竞争同一车辆且等待已老化'
         if tier > 2 and deadline is not None and deadline - (now - job.created) <= self.policy['normal_wait_s']:
             return 2, '任务接近业务时限'
         return tier, reason
@@ -185,7 +192,11 @@ class Fleet:
 
     def emit(self, event, **fields):
         if trace.stream and event in {'created', 'assigned', 'next_vehicle_reserved', 'completed', 'sim_command_received'}:
-            trace.record(event, job=fields.get('task_id'), robot=fields.get('robot'))
+            key = fields.get('task_id')
+            j = self.jobs.get(key)
+            chosen = j.allocation.get('chosen', {}) if j else {}
+            trace.record(event, job=key, robot=fields.get('robot'), model=getattr(self,'model_now',None),
+                         eta_s=chosen.get('estimated_trip_s') if event=='assigned' else None)
         self.events.append(dict(event=event, **fields))
 
     def update(self, name, station, soc, now):
@@ -585,6 +596,9 @@ class Fleet:
         return {edge for edge, cells in self.graph.edge_cells.items()
                 if not cells.isdisjoint(self.reserved_cells)}
 
+    def binding_required(self, job):
+        return job.next_robot and (self.strict_plan or job.promise or job.admission.get('mode') not in ('rolling','batch'))
+
     @trace.offers
     def bids(self, job, now, *, occupied_edges=None, feedback_unavailable=(), charging_candidates=None,
              unbound=False):
@@ -602,7 +616,7 @@ class Fleet:
                 charging.add(queued.requested_robot)
                 if queued.goals:
                     charge_reservations.setdefault(queued.goals[0], queued.id)
-        bound = job.next_robot and job.admission.get('mode') != 'batch' and not unbound
+        bound = self.binding_required(job) and not unbound
         candidates = [(job.next_robot, self.robots[job.next_robot])] if bound else self.robots.items()
         for name, r in candidates:
             reasons=[]
@@ -734,7 +748,7 @@ class Fleet:
         for job in queue:
             if self.scheduling_priority(job, now)[0] != tier:
                 break
-            bound = job.next_robot and job.admission.get('mode') != 'batch'
+            bound = self.binding_required(job)
             if not (job.requested_robot or bound or job.requirements.keys() & {'models', 'payload_kg'}):
                 continue
             bids = self.bids(job, now, occupied_edges=occupied_edges, feedback_unavailable=feedback_unavailable)
@@ -785,6 +799,7 @@ class Fleet:
         self.emit('loaded_handoff_cleared', task_id=job.id, robot=robot, bay=bay)
 
     def tick(self, now, *, supplied=None, eligible=None, feedback_unavailable=()):
+        self.model_now = now
         self.refresh_policy(now)
         commands = []
         self.charge_waiting = {}
@@ -865,7 +880,7 @@ class Fleet:
                 cursor+=1
                 j.bids=self.bids(j, now, occupied_edges=occupied_edges, feedback_unavailable=feedback_unavailable)
                 overdue = j.requirements.get('deadline_s', self.policy['normal_wait_s'])
-                if (j.next_robot and not self.strict_plan and not j.promise and j.admission.get('mode') != 'batch' and not j.bids
+                if (self.binding_required(j) and not self.strict_plan and not j.promise and not j.bids
                         and (not self.robots[j.next_robot].job or now - j.created >= overdue)):
                     alternatives = self.bids(j, now, occupied_edges=occupied_edges,
                                              feedback_unavailable=feedback_unavailable, unbound=True)
@@ -885,7 +900,7 @@ class Fleet:
                 if j.kind == 'transport' and self.feedback_handling:
                     resources.extend(j.goals[j.index:])
                 bids = j.bids
-                if j.next_robot and j.admission.get('mode') == 'batch':
+                if j.next_robot and not self.binding_required(j):
                     bids = [{**bid, 'cost': max(0., bid['cost'] - .001)}
                             if bid['robot'] == j.next_robot else bid for bid in bids]
                 if critical and any(bid['robot'] not in critical for bid in bids):
@@ -963,6 +978,7 @@ class Fleet:
         return commands
 
     def on_route(self, event, now):
+        self.model_now = now
         name = event.get('robot')
         if name not in self.robots or not self.robots[name].job:
             return

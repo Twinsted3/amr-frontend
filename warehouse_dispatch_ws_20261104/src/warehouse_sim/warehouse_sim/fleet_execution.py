@@ -106,6 +106,10 @@ class FleetExecution:
         self.fleet.rolling_policy = RollingPolicy(**config.get('rolling_plan', {}))
         self.fleet.set_dispatch_closures(self.authority.closed)
         self.last_plan = -math.inf
+        self.plan_worker = None
+        if len(self.homes) >= 10:
+            from warehouse_sim.plan_worker import PlanWorker
+            self.plan_worker = PlanWorker(self.graph)
         vehicles = {name: dict(home=home, station=home, pose=None, boot=0, seq=-1, box=None,
                                grant=None, settled=None, intent=None, generation=0, safe=False,
                                reason='awaiting registration') for name, home in self.homes.items()}
@@ -269,7 +273,10 @@ class FleetExecution:
 
     def plan(self, jobs, now):
         absent = {n for n in self.homes if not self.fresh(n)}
-        self.fleet.reserve_batch_next(jobs, now, absent, budget_s=.1)
+        if self.plan_worker:
+            self.plan_worker.start(self.fleet, jobs, now, absent)
+        else:
+            self.fleet.reserve_batch_next(jobs, now, absent, budget_s=.1)
 
     def observe(self, name, msg, received_ns=None):
         queued_ns = time.perf_counter_ns()
@@ -460,21 +467,45 @@ class FleetExecution:
         self.fleet.update_charger_occupancy(positions)
         supplied = {key for key, loc in self.core.traffic['cargo'].items() if loc == self.fleet.jobs[key].goals[0]}
         self.fleet.set_dispatch_closures(self.authority.closed | set(map(tuple, self.core.traffic.get('closures', ()))))
-        if now - self.last_plan >= 1.:
+        if self.plan_worker:
+            self.plan_worker.collect(self.fleet, absent, supplied)
+        if now - self.last_plan >= (.1 if self.plan_worker else 1.):
             self.last_plan = now
+            self.revisit_plans(now, absent)
             self.plan([j for j in self.fleet.jobs.values() if j.kind!='transport' or j.id in supplied], now)
         eligible = {j.id for j in self.fleet.jobs.values() if j.kind not in ('move','standby','transport')}
         for name, chain in queues(self.fleet).items():
             head = chain[0]
             if not self.fleet.robots[name].job and (not head.promise or head.promise['state']=='accepted'):
                 eligible.add(head.id)
+        if self.plan_worker and len(eligible)>4:
+            ranked = sorted((self.fleet.jobs[k] for k in eligible),
+                            key=lambda j:(self.fleet.scheduling_priority(j, now)[0],j.created,j.id))
+            # Rotate equal-priority blocked heads so independent vehicles keep receiving work.
+            cursor = getattr(self,'slice_cursor',0) % len(ranked)
+            eligible = {j.id for j in (ranked+ranked)[cursor:cursor+4]}
+            self.slice_cursor = cursor+4
         for intent in self.fleet.tick(now, feedback_unavailable=absent, supplied=supplied, eligible=eligible):
             self.vehicles[intent['robot']]['intent'] = intent
+
+    def revisit_plans(self, now, absent):
+        window = PlanWindow(self.fleet, now, absent, self.fleet.rolling_policy)
+        for name, chain in window.queues.items():
+            for index, job in enumerate(chain):
+                if job.promise:
+                    continue
+                try:
+                    window.project(name,chain[:index+1])
+                except ValueError as exc:
+                    self.fleet.release_next(job,str(exc))
+                    job.admission['reasons'] = {str(exc):1}
 
     def order_feedback(self, name, msg, acks):
         orders = msg.get('orders', {})
         receipt = msg.get('order_receipt')
-        if not isinstance(orders, dict):
+        known = {j.promise['ticket']:j.id for j in self.fleet.jobs.values() if j.promise and
+                 (j.next_robot==name or j.robot==name) and j.state not in ('DONE','FAILED','CANCELLED')}
+        if not isinstance(orders, dict) or any(known.get(k)!=v for k,v in orders.items()):
             self.hold(name, 'invalid business order inventory')
             return
         for job in self.fleet.jobs.values():
@@ -873,4 +904,6 @@ class FleetExecution:
                         chargers=dict(self.fleet.chargers), audit=self.fleet.events[-60:]))
 
     def close(self):
+        if self.plan_worker:
+            self.plan_worker.close()
         self.core.close()

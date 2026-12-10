@@ -28,9 +28,9 @@ from warehouse_sim.fleet_execution import VIRTUAL_RADIUS_M, candidate_graph, pos
 
 def prepare(path, count=2):
     path.mkdir(parents=True, exist_ok=False)
-    doc, _, _, _ = shared_warehouse(10)
+    doc, _, _, _ = shared_warehouse(max(10, ((count+9)//5)*5) if count>4 else 10)
     names = {f'v_{i+1}': f'HOME_{i}' for i in range(count)}
-    profile = dict(vehicles=names, smap='candidate.smap', map_version=1, virtual_free_space_m=[-10, -10, 160, 100],
+    profile = dict(vehicles=names, smap='candidate.smap', map_version=1, virtual_free_space_m=[-10, -10, max(160, max(p['pos']['x'] for p in doc['advancedPointList'])+8), 100],
                    stops=sorted(p['instanceName'] for p in doc['advancedPointList']
                                 if p['instanceName'].startswith(('HOME_', 'DROP_', 'CP_'))))
     (path / profile['smap']).write_text(json.dumps(doc), encoding='utf-8')
@@ -167,7 +167,7 @@ def verify_ledger(path):
     return dict(grants=checks, matched_outbox_inbox=len(commands), open_grants=len(active))
 
 
-def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False, read_load=False):
+def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False, read_load=False, rolling=False):
     from warehouse_sim.candidate_ros import isolated_domain, publish, qos, unpack
     import rclpy
     from rclpy.node import Node
@@ -275,6 +275,19 @@ def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False
         if read_load:
             reader = threading.Thread(target=query_load)
             reader.start()
+        if rolling:
+            active = [order('active-'+n,n,f'DROP_{i}') for i,n in enumerate(roster)]
+            api(dict(operation='submit_batch',tasks=active))
+            wait('all_busy', lambda s: all(v['grant'] for v in s['vehicles'].values()))
+            later = [order('later-'+n,n,f'HOME_{i}') for i,n in enumerate(roster)]
+            later.append({**order('withdraw','v_1','DROP_0'),'priority':100})
+            api(dict(operation='submit_batch',tasks=later))
+            api(dict(operation='submit_batch',tasks=later))
+            wait('withdraw_in_inbox', lambda s:s['jobs']['withdraw']['commitment']=='accepted')
+            api(dict(operation='cancel',id='withdraw'))
+            wait('withdraw_confirmed',state_is('withdraw','CANCELLED'))
+            final=wait('all_other_orders_done',lambda s:all(j['state']=='DONE' for k,j in s['jobs'].items() if k!='withdraw'),timeout=50)
+            return dict(passed=True,nodes=nodes,port=port,transitions=transitions)
         if forklift:
             api(dict(id='pallet', type='transport', robot='v_1', pickup='A', dropoff='B'))
             api(dict(operation='confirm_stock', id='pallet', station='A'))
@@ -396,17 +409,18 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('new_directory', type=Path)
     parser.add_argument('--prepare-only', action='store_true')
-    parser.add_argument('--roster-smoke', type=int, choices=range(1, 5),
+    parser.add_argument('--roster-smoke', type=int, choices=(1,2,3,4,10,20),
                         help='verify independent sessions and unpinned orders for the selected roster size')
     parser.add_argument('--traffic', action='store_true', help='four-peer zone, detour and cyclic swap')
     parser.add_argument('--read-load', action='store_true', help='concurrent HTTP snapshot reader, 25 ms between replies')
     parser.add_argument('--forklift', action='store_true', help='two independent peers, asymmetric loaded and reverse geometry')
+    parser.add_argument('--rolling', action='store_true', help='four busy vehicles, future orders, withdrawal and serial delivery')
     args = parser.parse_args()
     path = args.new_directory.resolve()
     profile = (prepare_forklift(path) if args.forklift else prepare_traffic(path) if args.traffic
-               else prepare(path, count=args.roster_smoke or 2))
+               else prepare(path, count=args.roster_smoke or (4 if args.rolling else 2)))
     if not args.prepare_only:
-        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None, traffic=args.traffic, forklift=args.forklift, read_load=args.read_load)
+        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None, traffic=args.traffic, forklift=args.forklift, read_load=args.read_load, rolling=args.rolling)
         result['ledger'] = verify_ledger(path)
         (path/'result.json').write_text(json.dumps({k:v for k,v in result.items() if k != 'transitions'}, indent=2))
         print('PASS', path, flush=True)

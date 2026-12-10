@@ -34,7 +34,7 @@ def next_window(fleet, pending, positions, zones, now, *, limit=96, window_slack
         contested = [station for station in stops if (
             station in fleet.destinations or (station in fleet.workstations
             and fleet.workstations[station]['phase'] != 'departing'))]
-        if contested and (not job.next_robot or job.admission.get('mode') == 'batch'):
+        if contested and (not job.next_robot or job.admission.get('mode') in ('batch','rolling')):
             job.reason = '等待取放货位释放'
             continue
         areas = set().union(*(station_zones.get(station, ()) for station in stops))

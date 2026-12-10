@@ -15,6 +15,7 @@ class RollingPolicy:
     top_k: int = 10
     append_only: bool = False
     incremental_cost: bool = True
+    adaptive_priority: bool = True
 
     def __post_init__(self):
         if type(self.depth) is not int or not 1 <= self.depth <= 5:
@@ -43,6 +44,8 @@ class PlanWindow:
         self.charging = fleet.reservation_vehicle_sets()[1]
         self.origins, self.legs, self.escapes = {}, {}, {}
         self.baselines = {}
+        self.demand = Counter(fleet.remaining_stops(j)[0] for j in fleet.jobs.values()
+                              if j.state=='QUEUED' and j.kind in ('transport','move','standby'))
 
     def origin(self, name):
         fleet, robot = self.fleet, self.fleet.robots[name]
@@ -142,11 +145,12 @@ class PlanWindow:
                 dt, dw, de, dl, distance = (b-a for a,b in zip(base, totals))
                 weights = fleet.policy_state['weights']
                 # Seconds at configured speed and marginal SOC replacement penalty.
+                demand = max(0, self.demand[self.origin(name)[0]] - self.demand[proposed[-1].goals[-1]])
                 parts = dict(travel=dt, wait=dw, energy=de*fleet.policy['battery_penalty_s'], late=dl,
                              balance=2*len(chain)+1, switch=len(chain)-index,
-                             empty=distance/fleet.vehicle_costs(fleet.robots[name])[0])
+                             region=distance/fleet.vehicle_costs(fleet.robots[name])[0] + min(30.,float(demand)))
                 cost = (weights['travel']*dt + weights['congestion']*dw + weights['energy']*parts['energy']
-                        + dl + parts['balance'] + parts['switch'] + .05*parts['empty'])
+                        + dl + parts['balance'] + parts['switch'] + .05*parts['region'])
                 if not self.policy.incremental_cost:
                     cost = eta[index][1] - self.now
                 # Prefer a smaller urgent completion time among viable insertion points.

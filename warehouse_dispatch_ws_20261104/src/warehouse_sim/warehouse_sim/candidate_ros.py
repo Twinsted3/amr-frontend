@@ -89,7 +89,8 @@ class CandidateBridge:
                 command = envelope['command']
                 publish(self.transmit[name], envelope)
                 if trace.stream:
-                    trace.record('ros_send', job=command['job'], command=command['command_id'])
+                    trace.record('ros_send', job=command['job'], robot=name, op=command['op'],
+                                 command=command['command_id'], incident=command.get('recovery'))
                 with self.service.lock:
                     self.service.core.published(command)
                 self.node.get_logger().info(f"sent {name} {command['op']} {command['command_id']}")
