@@ -11,6 +11,8 @@ import uuid
 
 from warehouse_sim.durable_dispatch import DurableDispatch
 from warehouse_sim.fleet_core import Fleet
+from warehouse_sim.rolling_plan import PlanWindow, RollingPolicy, queues
+from warehouse_sim.web_requests import MAX_BATCH_TASKS
 from warehouse_sim.route_graph import RouteGraph, RouteError
 from warehouse_sim.traffic_authority import TrafficAuthority, VIRTUAL_RADIUS_M
 from warehouse_sim.traffic_policy import wait_cycles
@@ -100,6 +102,10 @@ class FleetExecution:
         self.challenges = {}
         self.last_seen = {}
         self.fleet = Fleet(self.graph, self.homes, feedback_handling=True)
+        self.fleet.strict_plan = True
+        self.fleet.rolling_policy = RollingPolicy(**config.get('rolling_plan', {}))
+        self.fleet.set_dispatch_closures(self.authority.closed)
+        self.last_plan = -math.inf
         vehicles = {name: dict(home=home, station=home, pose=None, boot=0, seq=-1, box=None,
                                grant=None, settled=None, intent=None, generation=0, safe=False,
                                reason='awaiting registration') for name, home in self.homes.items()}
@@ -152,6 +158,7 @@ class FleetExecution:
                 def restrict():
                     self.discard_recovery('road restrictions changed')
                     self.core.traffic['closures'] = sorted(closed)
+                    self.fleet.set_dispatch_closures(self.authority.closed | closed)
                     for vehicle in self.vehicles.values():
                         grant = vehicle['grant']
                         if grant and not closed.isdisjoint(zip(grant['nodes'], grant['nodes'][1:])):
@@ -180,6 +187,9 @@ class FleetExecution:
                 def cancel():
                     if job.state in ('DONE', 'CANCELLED', 'FAILED', 'CANCELING'):
                         return None, [], []
+                    if job.promise and job.state == 'QUEUED':
+                        job.promise['state'] = 'withdrawing'
+                        return None, [], []
                     if job.state == 'RECONCILING':
                         raise ValueError('reconcile vehicle before changing execution')
                     if self.group_for(job.robot):
@@ -191,29 +201,75 @@ class FleetExecution:
                         self.event('stop_required', job.robot, task_id=job.id)
                     return None, [], []
                 self.core.apply(cancel)
-            else:
-                if 'operation' in data or data.get('type') not in ('move', 'standby', 'transport'):
-                    raise ValueError('candidate accepts move, standby and transport')
-                if not {data.get(k) for k in ('pickup', 'dropoff', 'goal') if k in data} <= self.stops:
-                    raise ValueError('task endpoint must be a configured holding point')
-                if set(data.get('requirements', {}).get('via', [])) - self.stops:
-                    raise ValueError('via must be a holding point')
-                self.authority.stops.validate_destinations([data[k] for k in ('goal', 'dropoff', 'pickup') if k in data])
-                self.fleet.validate_submission(data)
-                if trace.stream:
-                    trace.record('request_validated', jobs=[data['id']], received_ns=received_ns or time.perf_counter_ns())
-                def submit():
-                    new = data['id'] not in self.fleet.jobs
-                    job = self.fleet.submit(data, now)
-                    if new:
+            elif data.get('operation') in ('priority', 'pause', 'resume', 'update'):
+                job = self.fleet.jobs.get(data.get('id'))
+                if not job or job.state not in ('PAUSED','QUEUED') or job.promise:
+                    raise ValueError('operation requires a mutable task without an execution commitment')
+                if data['operation'] == 'update':
+                    self.validate_order(data.get('task', {}))
+                    if job.kind == 'transport' and self.core.traffic['cargo'].get(job.id) is not None:
+                        raise ValueError('confirmed cargo must be reconciled before replacement')
+                def change():
+                    self.fleet.operation(data, now)
+                    if data['operation'] == 'update':
                         if job.kind == 'transport':
                             self.core.traffic['cargo'][job.id] = None
                         else:
-                            self.fleet.reserve_next(job, now, {n for n in self.homes if not self.fresh(n)})
+                            self.core.traffic['cargo'].pop(job.id, None)
+                    self.last_plan = -math.inf
+                    return None, [], []
+                self.core.apply(change)
+            elif data.get('operation') == 'submit_batch' or 'operation' not in data:
+                batch = 'operation' in data
+                items = data.get('tasks') if batch else [data]
+                if not isinstance(items,list) or not 1 <= len(items) <= MAX_BATCH_TASKS:
+                    raise ValueError('invalid batch size')
+                for item in items:
+                    self.validate_order(item)
+                keys = [item['id'] for item in items]
+                if len(keys) != len(set(keys)):
+                    raise ValueError('duplicate task in batch')
+                if trace.stream:
+                    trace.record('request_validated', jobs=keys, received_ns=received_ns or time.perf_counter_ns())
+                def submit():
+                    new = []
+                    for item in items:
+                        exists = item['id'] in self.fleet.jobs
+                        j = self.fleet.submit(item, now)
+                        if not exists:
+                            if j.kind == 'transport':
+                                self.core.traffic['cargo'][j.id] = None
+                            else:
+                                new.append(j)
+                    if new:
+                        self.plan(new, now)
                     return None, [], []
                 self.core.apply(submit)
-                job = self.fleet.jobs[data['id']]
-            return dict(id=job.id, state=job.state, reserved=job.next_robot, robot=job.robot)
+                if batch:
+                    return dict(state='accepted', tasks=[self.order_status(k) for k in keys])
+                job = self.fleet.jobs[keys[0]]
+            else:
+                raise ValueError('unknown candidate operation')
+            return self.order_status(job.id)
+
+    def order_status(self, key):
+        j = self.fleet.jobs[key]
+        return dict(id=key, state=j.state, reserved=j.next_robot, robot=j.robot,
+                    plan=j.plan.copy(), commitment=j.promise.get('state'), admission=j.admission.copy())
+
+    def validate_order(self, data):
+        if not isinstance(data, dict) or 'operation' in data or data.get('type') not in ('move', 'standby', 'transport'):
+            raise ValueError('candidate accepts move, standby and transport')
+        if not {data.get(k) for k in ('pickup', 'dropoff', 'goal') if k in data} <= self.stops:
+            raise ValueError('task endpoint must be a configured holding point')
+        if set(data.get('requirements', {}).get('via', [])) - self.stops:
+            raise ValueError('via must be a holding point')
+        self.authority.stops.validate_destinations([data[k] for k in ('goal', 'dropoff', 'pickup') if k in data])
+        self.fleet.validate_submission(data)
+
+    def plan(self, jobs, now):
+        absent = {n for n in self.homes if not self.fresh(n)}
+        self.fleet.reserve_batch_next(jobs, now, absent, budget_s=.1)
 
     def observe(self, name, msg, received_ns=None):
         queued_ns = time.perf_counter_ns()
@@ -265,6 +321,7 @@ class FleetExecution:
                 acks = []
                 self.consume(name, msg, sample, acks)
                 if v['safe']:
+                    self.order_feedback(name, msg, acks)
                     self.last_seen[name] = now
                 if all(item['pose'] is not None for item in self.vehicles.values()):
                     if self.core.fenced and all(self.fresh(n) for n in self.homes):
@@ -280,6 +337,9 @@ class FleetExecution:
                     command = self.next_command(name)
                     if command:
                         commands.append(command)
+                    order = self.future_order(name, now)
+                    if order:
+                        commands.append(order)
                 return None, commands, acks
             prior_serial = self.decision_serial
             decision_ns = []
@@ -399,8 +459,92 @@ class FleetExecution:
         self.fleet.clear_departed_workstations(positions)
         self.fleet.update_charger_occupancy(positions)
         supplied = {key for key, loc in self.core.traffic['cargo'].items() if loc == self.fleet.jobs[key].goals[0]}
-        for intent in self.fleet.tick(now, feedback_unavailable=absent, supplied=supplied):
+        self.fleet.set_dispatch_closures(self.authority.closed | set(map(tuple, self.core.traffic.get('closures', ()))))
+        if now - self.last_plan >= 1.:
+            self.last_plan = now
+            self.plan([j for j in self.fleet.jobs.values() if j.kind!='transport' or j.id in supplied], now)
+        eligible = {j.id for j in self.fleet.jobs.values() if j.kind not in ('move','standby','transport')}
+        for name, chain in queues(self.fleet).items():
+            head = chain[0]
+            if not self.fleet.robots[name].job and (not head.promise or head.promise['state']=='accepted'):
+                eligible.add(head.id)
+        for intent in self.fleet.tick(now, feedback_unavailable=absent, supplied=supplied, eligible=eligible):
             self.vehicles[intent['robot']]['intent'] = intent
+
+    def order_feedback(self, name, msg, acks):
+        orders = msg.get('orders', {})
+        receipt = msg.get('order_receipt')
+        if not isinstance(orders, dict):
+            self.hold(name, 'invalid business order inventory')
+            return
+        for job in self.fleet.jobs.values():
+            p = job.promise
+            if not p or job.next_robot != name or job.state != 'QUEUED':
+                continue
+            command = p.get('command', {})
+            matches = receipt == command.get('command_id') and receipt is not None
+            if matches:
+                acks.append((command['task_id'], 'goal', receipt))
+            if p['state'] == 'withdrawing':
+                if matches and command['op']=='withdraw_order' and p['ticket'] not in orders:
+                    job.promise = {}
+                    self.fleet.cancel(job.id, now=self.clock())
+            elif orders.get(p['ticket']) == job.id:
+                if p['state'] != 'accepted':
+                    self.event('order_received', name, task_id=job.id, ticket=p['ticket'])
+                p['state'] = 'accepted'
+            elif p['state']=='accepted':
+                self.hold(name, 'committed order missing from execution inbox')
+                return
+
+    def future_order(self, name, now):
+        chain = queues(self.fleet).get(name, ())
+        for index, job in enumerate(chain):
+            p = job.promise
+            if p.get('state') == 'accepted':
+                continue
+            if not p:
+                if not self.fleet.robots[name].job or index >= 2 or self.vehicles[name].get('cancel'):
+                    return
+                # Recheck the complete chain under the authority lock on fresh data.
+                try:
+                    PlanWindow(self.fleet, now, (), self.fleet.rolling_policy).project(name, chain[:index+1])
+                    self.verify_order_route(name, chain[:index+1])
+                except ValueError as exc:
+                    job.reason = str(exc)
+                    return
+                if any(j.kind=='transport' and self.core.traffic['cargo'].get(j.id)!=j.goals[0] for j in chain[:index+1]):
+                    return
+                p.update(ticket=uid(), state='committed')
+                self.event('order_committed', name, task_id=job.id, ticket=p['ticket'])
+            op = 'withdraw_order' if p['state']=='withdrawing' else 'book_order'
+            old = p.get('command', {})
+            if old.get('boot') != self.vehicles[name]['boot'] or old.get('op') != op:
+                identity = uid()
+                p['command'] = dict(op=op, command_id=identity, task_id=identity, job=job.id,
+                                    robot=name, boot=self.vehicles[name]['boot'], map_version=self.version,
+                                    ticket=p['ticket'], kind=job.kind, stops=list(self.fleet.remaining_stops(job)))
+            return p['command']
+        return None
+
+    def verify_order_route(self, name, chain):
+        v = self.vehicles[name]
+        station, yaw = v['station'], v['pose'][2]
+        active = self.fleet.jobs.get(self.fleet.robots[name].job)
+        closed = self.fleet.dispatch_closed_edges
+        for job in ([active] if active else []) + list(chain):
+            for i, goal in enumerate(self.fleet.remaining_stops(job)):
+                loaded = job.loaded or job.kind=='transport' and i>0
+                route = self.authority.routes(station, goal, yaw, loaded, closed)[0]
+                segment = [station]
+                for node in route[1:]:
+                    segment.append(node)
+                    if node in self.stops:
+                        pose = pose_at(self.graph, station)
+                        pose[2] = yaw
+                        passage = self.authority.passage(segment, pose, loaded)
+                        station, yaw = node, passage.points[-1][2]
+                        segment = [station]
 
     def occupied(self, name):
         v = self.vehicles[name]
@@ -699,6 +843,8 @@ class FleetExecution:
                      control_seq=v['generation'], action=action, cargo_id=intent.get('cargo_id'),
                      resources=sorted(passage.resources), directions=self.authority.travel_directions(nodes),
                      recovery=self.group_for(name)['id'] if step else None)
+        if job.promise:
+            grant['ticket'] = job.promise['ticket']
         self.renew_until[grant['grant_id']] = self.clock() + self.lease
         v['grant'] = {**grant, 'cells': sorted(cells)}
         if cells != passage.motion_cells:
@@ -720,7 +866,7 @@ class FleetExecution:
                         fenced=self.core.fenced, storage_fault=self.core.failed, stops=sorted(self.stops), rejected=self.rejections,
                         vehicles={n: {**v, 'online': self.clock()-self.heard.get(n, -math.inf) <= self.freshness,
                                       'feedback_ready': self.fresh(n)} for n, v in self.vehicles.items()},
-                        jobs={k: dict(state=j.state, goals=j.goals, robot=j.robot, next_robot=j.next_robot, loaded=j.loaded,
+                        jobs={k: dict(**self.order_status(k), goals=j.goals, next_robot=j.next_robot, priority=j.priority, loaded=j.loaded,
                                       execution_id=j.execution_id) for k, j in self.fleet.jobs.items()},
                         recoveries=groups, recovery=next(iter(groups), None), closures=self.core.traffic.get('closures', []),
                         cargo=dict(self.core.traffic['cargo']), workstations=dict(self.fleet.workstations),

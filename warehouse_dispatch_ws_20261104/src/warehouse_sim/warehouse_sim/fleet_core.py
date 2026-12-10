@@ -77,6 +77,8 @@ class Job:
     requirements: dict = field(default_factory=dict)
     via_index: int = 0
     admission: dict = field(default_factory=dict)
+    plan: dict = field(default_factory=dict)
+    promise: dict = field(default_factory=dict)
 
 
 class Fleet:
@@ -89,6 +91,8 @@ class Fleet:
     def __init__(self, graph, robots, *, low_soc=.20, release_soc=.80,
                  freshness=4., handling_seconds=2., feedback_handling=False, diagnostic_bids=None):
         self.graph = graph
+        self.rolling_policy = None
+        self.strict_plan = False
         self.robots = {name: Robot() for name in robots}
         self.jobs, self.chargers, self.events = {}, {}, []
         self.destinations={}
@@ -401,6 +405,9 @@ class Fleet:
 
     def reserve_next(self, job, now, feedback_unavailable):
         """Choose a concrete next vehicle without granting motion or station rights."""
+        if self.rolling_policy:
+            from warehouse_sim.rolling_plan import plan_jobs
+            return plan_jobs(self, [job], now, feedback_unavailable, self.rolling_policy)
         if job.state != 'QUEUED' or job.next_robot or job.kind == 'charge':
             return
         if self.dispatch_paused:
@@ -414,6 +421,9 @@ class Fleet:
 
     def reserve_batch_next(self, jobs, now, feedback_unavailable, *, budget_s=.45):
         """Commit independent next-job slots in bounded priority windows."""
+        if self.rolling_policy:
+            from warehouse_sim.rolling_plan import plan_jobs
+            return plan_jobs(self, jobs, now, feedback_unavailable, self.rolling_policy, budget_s)
         jobs = [job for job in jobs if job.state == 'QUEUED' and not job.next_robot
                 and job.kind in ('transport', 'move', 'standby')]
         if self.dispatch_paused:
@@ -561,6 +571,9 @@ class Fleet:
         return sorted(candidates, key=lambda bid: (bid['cost'], bid['robot'])), rejected
 
     def release_next(self, job, reason):
+        if job.promise:
+            raise ValueError('withdraw the accepted business order before releasing its vehicle')
+        job.plan = {}
         if job.next_robot:
             self.emit('next_vehicle_released', task_id=job.id, robot=job.next_robot, reason=reason)
             job.next_robot, job.next_assigned_at = None, ''
@@ -825,6 +838,10 @@ class Fleet:
             if queued.state != 'QUEUED' or not queued.next_robot:
                 continue
             name = queued.next_robot
+            if queued.plan:
+                # Managed queue members are revisited by the planner. Their booking
+                # never licenses an action or replaces a motion-time hard check.
+                continue
             robot = self.robots[name]
             if (name in feedback_unavailable or name in self.unavailable or robot.blocked
                     or robot.dispatch_state != 'enabled' or robot.soc is None
@@ -848,7 +865,7 @@ class Fleet:
                 cursor+=1
                 j.bids=self.bids(j, now, occupied_edges=occupied_edges, feedback_unavailable=feedback_unavailable)
                 overdue = j.requirements.get('deadline_s', self.policy['normal_wait_s'])
-                if (j.next_robot and j.admission.get('mode') != 'batch' and not j.bids
+                if (j.next_robot and not self.strict_plan and not j.promise and j.admission.get('mode') != 'batch' and not j.bids
                         and (not self.robots[j.next_robot].job or now - j.created >= overdue)):
                     alternatives = self.bids(j, now, occupied_edges=occupied_edges,
                                              feedback_unavailable=feedback_unavailable, unbound=True)
@@ -1729,9 +1746,13 @@ class Fleet:
             self.emit('weights_updated',weights=self.weights,policy_revision=self.policy_revision)
         elif op in ('priority', 'pause', 'resume'):
             j = self.jobs[request['id']]
+            if j.promise:
+                raise ValueError('withdraw the committed business order before editing it')
             if op == 'priority':
                 if j.state not in ('QUEUED', 'PAUSED') or not valid_business_priority(request.get('priority')):
                     raise ValueError('priority update requires queued/paused job and -100/0/100')
+                if j.plan:
+                    self.release_next(j, 'priority changed')
                 j.priority = request['priority']
             elif op == 'pause':
                 if j.state=='EXECUTING':

@@ -107,7 +107,11 @@ class LightweightFleet:
         self.validate_spawn(graph)
         service_type = CheckpointDispatch if resume_db is not None else DurableDispatch
         try:
-            service = service_type(Fleet(graph, positions, feedback_handling=True, diagnostic_bids=8),
+            from warehouse_sim.rolling_plan import RollingPolicy
+            fleet = Fleet(graph, positions, feedback_handling=True, diagnostic_bids=8)
+            if size:
+                fleet.rolling_policy = RollingPolicy()
+            service = service_type(fleet,
                                    resume_db or session_dir / (self.session + '.sqlite3'),
                                    self.version(self.map_id), threaded=True)
         except DurabilityError as error:

@@ -49,7 +49,7 @@ class VirtualPeer:
                     soc=.9, localized=True, control='auto', safety='ready', fault=False, cargo_known=True,
                     cargo_id=state['cargo_id'], phase=state['phase'], retired=state['retired'],
                     origin_boot=active.get('boot'), stop_command_id=state.get('stop_id'), renew_id=state.get('renew_id'),
-                    starts=state['starts'],
+                    starts=state['starts'], orders=state.get('orders', {}), order_receipt=state.get('order_receipt'),
                     **{k: active.get(k) for k in ('job','task_id','command_id','grant_id','generation')})
 
     def accept(self, envelope):
@@ -64,8 +64,11 @@ class VirtualPeer:
         if old:
             if command != old['body']:
                 raise ValueError('changed command payload')
-            return False
+            if old['state'] != 'ACCEPTED' or command['op'] not in ('book_order','withdraw_order'):
+                return False
         state = self.state
+        if command['op'] in ('book_order','withdraw_order'):
+            return self.accept_order(command)
         if command['op'] == 'renew':
             active = state['active']
             if (not active or state['phase'] not in ('accepted','executing') or self.expires is None
@@ -90,6 +93,12 @@ class VirtualPeer:
         if (command['op'] not in ('segment','handling') or state['active']
                 or command['generation'] <= state['generation']):
             raise ValueError('conflicting execution or old authority')
+        orders = state.get('orders', {})
+        ticket = command.get('ticket')
+        if ticket and orders.get(ticket) != command['job'] and [ticket, command['job']] != state.get('current_order'):
+            raise ValueError('motion does not reference an accepted business order')
+        if not ticket and command['job'] in orders.values():
+            raise ValueError('booked job requires its ticket')
         identity = VehicleIdentity(self.name, self.map_name, str(self.boot))
         ref = ExecutionRef(identity, command['task_id'], command['command_id'])
         motion = AuthorizedMotion(ref, command['grant_id'], command['generation'], tuple(command['points']),
@@ -97,11 +106,38 @@ class VirtualPeer:
         if tuple(state['pose']) != motion.points[0]:
             raise ValueError('authorized start differs from current pose')
         self.store.accept(command)
+        if ticket:
+            orders.pop(ticket, None)
+        state['current_order'] = [ticket, command['job']]
         state.update(active=command, phase='accepted', retired=False, stop_id=None, generation=command['generation'],
                      starts=state['starts']+1)
         self.store.transition(command['command_id'], 'ACTIVE', metadata={'model': state})
         self.started = self.clock()
         self.expires = self.started + motion.lease_s
+        return True
+
+    def accept_order(self, command):
+        state = self.state
+        ticket, job = command['ticket'], command['job']
+        if not all(isinstance(value, str) and value for value in (ticket, job)):
+            raise ValueError('invalid business order identity')
+        orders = dict(state.get('orders', {}))
+        retired = set(state.get('withdrawn_orders', ()))
+        if command['op'] == 'book_order':
+            if (ticket in retired or orders.get(ticket, job) != job or
+                    any(t != ticket and other == job for t, other in orders.items()) or
+                    len(orders) >= 5 and ticket not in orders or
+                    not command.get('stops') or command['kind'] not in ('move','standby','transport')):
+                raise ValueError('conflicting, obsolete or invalid future business order')
+            orders[ticket] = job
+        else:
+            if state.get('current_order') == [ticket, job] or orders.get(ticket, job) != job:
+                raise ValueError('cannot withdraw an activated or foreign order')
+            orders.pop(ticket, None)
+            retired.add(ticket)
+        self.store.accept(command)
+        state.update(orders=orders, withdrawn_orders=sorted(retired), order_receipt=command['command_id'])
+        self.store.transition(command['command_id'], 'SUCCEEDED', metadata={'model': state})
         return True
 
     def advance(self, recover=False):

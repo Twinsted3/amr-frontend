@@ -166,6 +166,9 @@ class DurableDispatch:
         for j in f.jobs.values():
             age = max(0., saved['monotonic']-j.created)+elapsed
             j.created = now-age
+            for key in ('start', 'finish'):
+                if key in j.plan:
+                    j.plan[key] += now - saved['monotonic'] - elapsed
             if j.state not in ('QUEUED','PAUSED','DONE','FAILED','CANCELLED'):
                 if j.state != 'RECONCILING':j.reconcile_state=j.state
                 j.state = 'RECONCILING'
@@ -346,7 +349,7 @@ class DurableDispatch:
                 result=self.fleet.operation(req, now)
                 if isinstance(result,dict):commands.append(result)
             return result, commands, []
-        return self.apply(action, fresh_admission=fresh)
+        return self.apply(action, fresh_admission=None if self.fleet.rolling_policy else fresh)
 
     def recover_execution(self, job_id):
         if self.fenced or self.fleet.jobs[job_id].robot in self.regional_holds:
