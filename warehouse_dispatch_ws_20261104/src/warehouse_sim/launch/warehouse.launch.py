@@ -15,6 +15,7 @@ import xacro
 
 
 from warehouse_sim.layout import SPAWN_POSES
+from warehouse_sim.ap13_scene import selected_scene
 
 
 def _make_nodes(context):
@@ -22,6 +23,10 @@ def _make_nodes(context):
     if not 1 <= count <= 10:
         raise ValueError('robots must be between 1 and 10')
     gui = LaunchConfiguration('gui').perform(context).lower() in ('true', '1', 'yes')
+    fixture = selected_scene()
+    spawns = fixture['spawns'] if fixture else SPAWN_POSES
+    if count > len(spawns):
+        raise ValueError('场景没有足够的独立起始位')
     mapping_mode = LaunchConfiguration('mapping_mode').perform(context).lower() in ('true', '1', 'yes')
     world_path = os.path.join(get_package_share_directory('warehouse_sim'), 'worlds', 'warehouse.sdf')
     xacro_path = os.path.join(get_package_share_directory('forklift_description'),
@@ -87,8 +92,8 @@ def _make_nodes(context):
                     name=f'spawn_{robot_id}',
                     arguments=[
                         '-world', 'warehouse', '-string', description, '-name', robot_id,
-                        '-x', str(SPAWN_POSES[index][0]), '-y', str(SPAWN_POSES[index][1]), '-z', '0.03',
-                        '-Y', str(SPAWN_POSES[index][2]),
+                        '-x', str(spawns[index][0]), '-y', str(spawns[index][1]), '-z', '0.03',
+                        '-Y', str(spawns[index][2]),
                     ],
                     output='screen',
                 )],

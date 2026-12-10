@@ -883,6 +883,13 @@ class LightweightExecution:
                 result[name] = (*self.xy(station), float(yaw) if yaw is not None else 0.)
         return result
 
+    def display_remaining(self, segment):
+        """Return the authorized suffix in travel order, including a retreat to the origin."""
+        sample = self.sample_index(segment, self.tick)
+        if segment.backing_from is not None:
+            return segment.points[sample::-1]
+        return segment.points[sample:]
+
     def confirm_pre_pickup_abort(self, robot, *, stopped):
         """Reconcile a confirmed navigation abort before handling began."""
         command = self.pending.get(robot)

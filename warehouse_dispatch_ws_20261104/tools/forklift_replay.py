@@ -61,6 +61,7 @@ class FleetReplay:
         self.scheduled = int(scheduled)
         self.events = []
         self.frames = []
+        self.path_indices = {}
         self.record = {
             'schema_version': SCHEMA_VERSION,
             'source': SOURCE,
@@ -77,6 +78,7 @@ class FleetReplay:
             },
             'vehicles': self.vehicles,
             'frames': self.frames,
+            'grant_paths': [],
             'events': self.events,
         }
 
@@ -126,10 +128,18 @@ class FleetReplay:
             item = cargo.get(name)
             rows.append([round(x, 2), round(y, 2), round(yaw, 3), state, vehicle.job,
                          round(engine.soc[name], 4), item is not None, reason, item])
+        grants = []
+        for name, segment in sorted(engine.active.items()):
+            path = tuple((round(x, 2), round(y, 2)) for x, y, _ in segment.points)
+            if path not in self.path_indices:
+                self.path_indices[path] = len(self.record['grant_paths'])
+                self.record['grant_paths'].append(path)
+            grants.append([name, segment.nodes, self.path_indices[path], engine.sample_index(segment, engine.tick),
+                           segment.backing_from is not None])
         self.frames.append({
             'tick': engine.tick, 'vehicles': rows, 'counts': counts,
             'closed_edges': sorted(engine.closed_edges),
-            'grants': [[name, segment.nodes] for name, segment in sorted(engine.active.items())],
+            'grants': grants,
         })
 
     def write(self, path, optimized, *, comparison=None, target_met=None):

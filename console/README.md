@@ -1,5 +1,16 @@
 # AMR 调度控制台
 
+## 当前车辆与任务管理
+
+实车和仿真使用同一套车辆与任务页面。实车按同一现场 IP、端口配置
+`--vehicle-address-binding IP VEHICLE_PORT VEHICLE_ID` 和
+`--ros-status-target VEHICLE_ID LOCAL_PORT`。实车手动调试单独启动并使用
+`--debug-target VEHICLE_ID LOCAL_PORT`。车端网关更新后按
+`/control/field` 拒绝其他工作模式的请求。仿真手动调试用
+`--mode sim --sim-debug-target VEHICLE_ID LOCAL_PORT` 和 `--profile gazebo`
+网关，通过 `/control/gazebo` 控制。实车应用的新图归属由
+`--field-warehouse` 提供。具体页面和启动步骤以[手动操作指南](../手动操作指南.md)为准。
+
 完整操作和当轮验收以工作区根目录的《手动操作指南.md》为准。
 
 | 部署 | 启动参数 | 默认入口 | 运行库 |
@@ -29,7 +40,9 @@ Gazebo 仿真版在「车队运行」连接 Ubuntu 的 ROS 调度服务。该服
 
 ## 实车调试
 
-实车车辆详情收到登记编号匹配的在线车况后，可进入调试模式。登记的 `19301` 端口只用于车况。调试指令经本机控制台、SSH 转发和车端 ROS 2 网关，发送到诺达佳底盘的 `/cmd_vel`（`TwistStamped`）和 `/nuodajia/fork_command`（`Int8`）。
+车辆管理可直接登记 ROS 2 车况。车端在现有 ROS 2 环境启动 `vehicle_gateway.py` 后，调度端使用 `--ros-status-target FIELD-01 18767` 绑定转发端口。在车端加 `--read-only` 时，网关只有订阅者。网页选 ROS 2 登记并点连接，显示里程计、诊断和相对叉高。旧 TCP 车况仍可通过同一台账登记。手动调试以 `--debug-target` 明确启用，且车辆和同一网关绑定时也会接收 ROS 2 车况。
+
+已登记的实车可打开调试页面。启动实际动作需要登记匹配的在线车况和调试许可。登记的 `19301` 端口只用于车况。调试指令经本机控制台、SSH 转发和车端 ROS 2 网关，发送到诺达佳底盘的 `/cmd_vel`（`TwistStamped`）和 `/nuodajia/fork_command`（`Int8`）。
 
 1. 将 `field/vehicle_gateway.py` 放到车端。在与 `nuodajia_ros_bridge` 同用户、同 ROS 2 Kilted 环境、同 `ROS_DOMAIN_ID` 的终端运行。`FIELD-01` 替换为控制台的精确登记编号，ROS 发现范围可继续使用 `LOCALHOST`。
 
@@ -49,7 +62,9 @@ Gazebo 仿真版在「车队运行」连接 Ubuntu 的 ROS 调度服务。该服
    python app.py --mode field --debug-target FIELD-01 18767 --open-browser
    ```
 
-按住「前进」「后退」「左转」「右转」「货叉提升」「货叉下降」执行，支持鼠标、触屏以及聚焦按钮后按住空格或回车。松手、失焦、离开调试页签时请求停止。车端每 50 ms 更新指令，超过 400 ms 未收到续约即发零值，底盘节点自身的命令超时继续生效。每辆车同时只接受一项调试操作。另有「停止调试运动与货叉」按钮，用于结束该网关当前的输出。
+独立手动模式不能与 `--field-site-config` 或 `--field-ros` 在同一进程启用。台架验证时为同一台车只运行一套能下发运动的服务。正式自动任务运行中人工接管，需要车端确认自动指令退出、车辆停稳和控制权交接。紧急情况使用独立现场急停。
+
+按住「前进」「后退」「左转」「右转」「货叉提升」「货叉下降」执行，支持鼠标、触屏以及聚焦按钮后按住空格或回车。松手、失焦、离开调试页签时请求停止。车端每 50 ms 更新指令，超过 400 ms 未收到续约即发零值，底盘节点自身的命令超时继续生效。每辆车同时只接受一项调试操作。另有「停止手动调试」按钮，用于结束该网关当前的输出。
 
 - 直行默认速度 `0.10 m/s`，速度上限 `0.30 m/s`。转向为前进转弯，角速度上限 `0.50 rad/s`。现场确认左转对应的角速度符号后，启动车端网关时加 `--left-angular-sign 1` 或 `--left-angular-sign -1`。
 - 货叉需要 `nuodajia_ros_bridge` 启动时启用 `fork_control_enabled:=true`，只支持持续举升、下降与停止。网关根据底盘诊断、ROS 订阅和指令发布者判断是否能开始，发现其他行驶或升降发布者时禁用调试输出。

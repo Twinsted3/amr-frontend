@@ -1,105 +1,195 @@
-<div class="debug-toolbar">
-  <div class="debug-tabs" role="tablist" aria-label="车辆调试功能">
-    <button type="button" role="tab" id="tab-control" aria-controls="debug-panel" aria-selected="true" data-view="control">车辆控制</button>
-    <button type="button" role="tab" id="tab-maps" aria-controls="debug-panel" aria-selected="false" tabindex="-1" data-view="maps">地图管理</button>
-    <button type="button" role="tab" id="tab-charge" aria-controls="debug-panel" aria-selected="false" tabindex="-1" data-view="charge">自动充电</button>
-    <button type="button" role="tab" id="tab-position" aria-controls="debug-panel" aria-selected="false" tabindex="-1" data-view="position">车辆位置调整</button>
-  </div>
-  <a id="debug-exit" class="button" href="{vehicle_url}">退出调试</a>
-</div>
-<p id="debug-status" role="status">正在核对车辆连接…</p>
-<div id="debug-workspace" hidden>
-  <!-- data-views 指定控件出现在哪些页签。共享同一个表单可以保留切换页签前填写的参数。 -->
-  <div id="debug-panel" role="tabpanel" aria-labelledby="tab-control" data-view="control" tabindex="0">
-    <div class="stack" data-views="control maps position">
-      <section class="panel panel-body debug-card" data-views="control">
-        <h2>控制权</h2>
-        <form class="debug-actions">
-          <button class="primary">抢占控制权</button><button class="debug-warning">释放控制权</button>
-        </form>
+<div class="vehicle-debug-console">
+  <header class="debug-toolbar">
+    <h2 id="debug-vehicle-title">车辆调试</h2>
+    <a id="debug-exit" class="button primary" href="{vehicle_url}">退出调试</a>
+  </header>
+  <p id="debug-status" role="status">正在核对车辆连接…</p>
+  <div id="debug-workspace" hidden>
+    <div class="debug-session">
+      <p id="debug-control-status" role="status">正在核对车端调试网关…</p>
+      <button id="debug-halt" type="button" class="debug-stop" aria-describedby="debug-control-status" disabled>停止手动调试</button>
+    </div>
+    <div class="debug-tabs" role="tablist" aria-label="车辆调试功能">
+      <button type="button" role="tab" id="tab-control" aria-controls="debug-panel" aria-selected="true">车辆控制</button>
+      <button type="button" role="tab" id="tab-charge" aria-controls="debug-charge-panel" aria-selected="false" tabindex="-1">自动充电</button>
+      <button type="button" role="tab" id="tab-position" aria-controls="debug-position-panel" aria-selected="false" tabindex="-1">车辆位置调整</button>
+    </div>
+    <div id="debug-panel" role="tabpanel" aria-labelledby="tab-control" tabindex="0">
+      <div class="debug-control-side">
+        <section class="panel panel-body debug-card">
+          <h2>控制权</h2>
+          <div class="debug-actions">
+            <button type="button" class="primary" disabled>抢占控制权</button>
+            <button type="button" class="debug-warning" disabled>释放控制权</button>
+          </div>
+          <p class="debug-note">车端尚未开放控制权申请与释放。</p>
+        </section>
+        <section class="panel panel-body debug-card" aria-labelledby="debug-mapping-title">
+          <h2 id="debug-mapping-title">扫图控制</h2>
+          <div class="debug-actions">
+            <button type="button" class="debug-start" disabled aria-describedby="mapping-readiness">开始扫图</button>
+            <button type="button" class="debug-warning" disabled aria-describedby="mapping-readiness">结束扫图</button>
+            <button type="button" class="primary" disabled aria-describedby="mapping-readiness">建图结果</button>
+            <button type="button" class="primary" disabled aria-describedby="mapping-readiness">地图列表</button>
+          </div>
+          <p class="debug-note" id="mapping-readiness">等待 <strong id="debug-mapping-vehicle">当前车辆</strong> 的扫图、建图结果和控制器地图列表接口。</p>
+        </section>
+        <section class="panel panel-body debug-card">
+          <h2>急停与重定位</h2>
+          <div class="debug-actions">
+            <button type="button" class="debug-stop" disabled>软急停</button>
+            <button type="button" class="debug-warning" disabled>取消软急停</button>
+            <button type="button" class="debug-start" disabled>重定位</button>
+            <button type="button" class="debug-warning" disabled>取消重定位</button>
+          </div>
+          <fieldset class="debug-pose" disabled>
+            <legend>地图坐标</legend>
+            <label>地图坐标 X（m）<input type="number" step="0.001"></label>
+            <label>地图坐标 Y（m）<input type="number" step="0.001"></label>
+            <label>朝向 θ（rad）<input type="number" step="0.001"></label>
+            <button type="button" class="primary">手动重定位</button>
+          </fieldset>
+          <p class="debug-note">软急停和重定位接口待接入。实车急停由车端独立安全链负责。</p>
+        </section>
+      </div>
+
+      <section class="panel panel-body debug-card">
+        <h2>基础运动控制</h2>
+        <fieldset class="debug-motion debug-open-loop">
+          <legend>开环运动</legend>
+          <form>
+            <label>运行速度（m/s）<input type="number" name="linear_mps" min="0.01" max="0.30" step="0.01" value="0.10" required></label>
+            <div class="debug-actions">
+              <button type="button" class="primary" data-debug-action="forward" disabled>前进</button>
+              <button type="button" class="primary" data-debug-action="reverse" disabled>后退</button>
+            </div>
+          </form>
+          <form>
+            <div class="debug-params">
+              <label>线速度（m/s）<input type="number" name="linear_mps" min="0.01" max="0.30" step="0.01" value="0.10" required></label>
+              <label>角速度（rad/s）<input type="number" name="angular_rad_s" min="0.01" max="0.50" step="0.01" value="0.10" required></label>
+            </div>
+            <div class="debug-actions">
+              <button type="button" class="primary" data-debug-action="left" disabled>左转</button>
+              <button type="button" class="primary" data-debug-action="right" disabled>右转</button>
+            </div>
+          </form>
+        </fieldset>
+        <fieldset class="debug-motion" disabled>
+          <legend>导航运动</legend>
+          <div class="debug-params debug-nav-row">
+            <label>速度（m/s）<input type="number" step="0.01"></label>
+            <label>距离（m）<input type="number" step="0.01"></label>
+            <div class="debug-actions"><button type="button" class="primary">平动</button><button type="button" class="debug-stop">停止平动</button></div>
+          </div>
+          <div class="debug-params debug-nav-row">
+            <label>角度（°）<input type="number" step="0.01"></label>
+            <label>角速度（rad/s）<input type="number" step="0.01"></label>
+            <div class="debug-actions"><button type="button" class="primary">转动</button><button type="button" class="debug-stop">停止转动</button></div>
+          </div>
+          <div class="debug-params debug-nav-row debug-arc-row">
+            <label>半径（m）<input type="number" step="0.01"></label>
+            <label>角度（°）<input type="number" step="0.01"></label>
+            <label>角速度（rad/s）<input type="number" step="0.01"></label>
+            <div class="debug-actions"><button type="button" class="primary">圆弧运动</button><button type="button" class="debug-stop">停止圆弧运动</button></div>
+          </div>
+          <p class="debug-note">定距、定角与圆弧运动需要独立的导航控制接口。</p>
+        </fieldset>
+        <fieldset class="debug-motion debug-fork">
+          <legend>货叉控制</legend>
+          <form class="debug-actions">
+            <button type="button" class="primary" data-debug-action="raise" disabled>货叉提升</button>
+            <button type="button" class="primary" data-debug-action="lower" disabled>货叉下降</button>
+          </form>
+          <fieldset class="debug-fork-target" disabled>
+            <label>货叉目标高度（m）<input type="number" min="0" step="0.001"></label>
+            <button type="button" class="primary">确定</button>
+          </fieldset>
+          <p class="debug-note" id="debug-fork-feedback">货叉高度未上报</p>
+          <p class="debug-note">自动定高暂未开放操作。</p>
+        </fieldset>
       </section>
-      <section class="panel panel-body debug-card" data-views="control maps">
-        <h2>扫图控制</h2>
-        <p data-views="maps" hidden>当前地图 · <span id="debug-map-name">未上报</span></p>
-        <form class="debug-actions">
-          <button class="debug-start">开始扫图</button><button class="debug-warning">结束扫图</button>
-          <button>建图结果</button><button>地图列表</button>
-        </form>
-      </section>
-      <section class="panel panel-body debug-card" data-views="control position">
-        <h2 data-views="control">急停与重定位</h2>
-        <form class="debug-actions" data-views="control">
-          <button class="debug-stop">软急停</button><button class="debug-warning">取消软急停</button>
-          <button class="debug-start">重定位</button><button class="debug-warning">取消重定位</button>
-        </form>
-        <form class="debug-pose">
-          <h3>手动重定位</h3>
-          <label>地图坐标 x (m)<input type="number" name="x_m" step="0.001" value="0.000" required></label>
-          <label>地图坐标 y (m)<input type="number" name="y_m" step="0.001" value="0.000" required></label>
-          <label>朝向 θ (rad)<input type="number" name="theta_rad" step="0.001" value="0.000" required></label>
-          <button class="primary">手动重定位</button>
-        </form>
+      <section class="debug-ros-panel" aria-labelledby="debug-ros-title">
+        <h2 id="debug-ros-title">ROS 地图渲染</h2>
+        <div id="debug-ros-map">
+          <p>当前车辆未提供实时地图反馈</p>
+        </div>
       </section>
     </div>
 
-    <section class="panel panel-body debug-card" data-views="control">
-      <h2>基础运动控制</h2>
-      <p id="debug-control-status" role="status" hidden>正在核对车端调试网关…</p>
-      <fieldset class="debug-motion debug-open-loop">
-        <legend>开环运动</legend>
-        <form>
-          <label>运行速度 (m/s)<input type="number" name="linear_mps" min="0.01" max="0.30" step="0.01" value="0.10" required></label>
-          <div class="debug-actions"><button class="primary" data-debug-action="forward">前进</button><button class="primary" data-debug-action="reverse">后退</button></div>
-        </form>
-        <form>
-          <div class="debug-params">
-            <label>线速度 (m/s)<input type="number" name="linear_mps" min="0.01" max="0.30" step="0.01" value="0.10" required></label>
-            <label>角速度 (rad/s)<input type="number" name="angular_rad_s" min="0.01" max="0.50" step="0.01" value="0.10" required></label>
-          </div>
-          <div class="debug-actions"><button class="primary" data-debug-action="left">左转</button><button class="primary" data-debug-action="right">右转</button></div>
-        </form>
-      </fieldset>
-      <!-- 表单字段名标出单位。停止按钮绕过参数校验，独立触发对应的停止操作。 -->
-      <fieldset class="debug-motion">
-        <legend>导航运动</legend>
-        <form>
-          <div class="debug-params">
-            <label>速度 (m/s)<input type="number" name="speed_mps" step="0.01" value="0.00" required></label>
-            <label>距离 (m)<input type="number" name="distance_m" step="0.01" value="0.00" required></label>
-          </div>
-          <div class="debug-actions"><button class="primary">平动</button><button class="debug-stop" formnovalidate>停止平动</button></div>
-        </form>
-        <form>
-          <div class="debug-params">
-            <label>角度 (°)<input type="number" name="angle_deg" step="0.01" value="0.00" required></label>
-            <label>角速度 (rad/s)<input type="number" name="angular_rad_s" step="0.01" value="0.00" required></label>
-          </div>
-          <div class="debug-actions"><button class="primary">转动</button><button class="debug-stop" formnovalidate>停止转动</button></div>
-        </form>
-        <form>
-          <div class="debug-params">
-            <label>半径 (m)<input type="number" name="radius_m" min="0" step="0.01" value="0.00" required></label>
-            <label>角度 (°)<input type="number" name="angle_deg" step="0.01" value="0.00" required></label>
-            <label>角速度 (rad/s)<input type="number" name="angular_rad_s" step="0.01" value="0.00" required></label>
-          </div>
-          <div class="debug-actions"><button class="primary">圆弧运动</button><button class="debug-stop" formnovalidate>停止圆弧运动</button></div>
-        </form>
-      </fieldset>
-      <h3>货叉控制</h3>
-      <form class="debug-actions"><button data-debug-action="raise">货叉提升</button><button data-debug-action="lower">货叉下降</button></form>
-      <button id="debug-halt" type="button" class="debug-stop" hidden>停止调试运动与货叉</button>
+    <section id="debug-charge-panel" class="panel panel-body debug-card" role="tabpanel"
+             aria-labelledby="tab-charge" tabindex="0" hidden>
+      <div class="debug-charge-bar">
+        <div class="debug-actions debug-charge-actions">
+          <button type="button" class="primary" disabled>开始充电</button>
+          <button type="button" class="debug-warning" disabled>停止充电</button>
+        </div>
+        <p class="debug-note">当前网关仅提供手动调试。自动充电操作需要充电接口。</p>
+      </div>
+      <h3>充电状态信息</h3>
+      <dl class="debug-metrics debug-charge-summary">
+        <div><dt>当前充电状态</dt><dd id="debug-charge-state">未上报</dd></div>
+        <div><dt>电池电量</dt><dd id="debug-charge-gauge"><span id="debug-charge-battery">未上报</span></dd></div>
+      </dl>
+      <dl class="debug-metrics debug-charge-details">
+        <div><dt>充电桩输出电压</dt><dd id="debug-charge-voltage">未上报</dd></div>
+        <div><dt>充电桩输出电流</dt><dd id="debug-charge-current">未上报</dd></div>
+        <div><dt>充电桩温度</dt><dd id="debug-charge-temperature">未上报</dd></div>
+        <div><dt>本次充电时长</dt><dd id="debug-charge-duration">未上报</dd></div>
+      </dl>
     </section>
 
-    <section class="panel debug-map" data-views="control maps position">
-      <div class="panel-head"><h2>ROS 地图渲染</h2></div>
-      <!-- ROS 地图接入点：后续在此容器绘制当前车辆的地图帧。 -->
-      <div id="debug-ros-map"><span>等待接入实时地图</span></div>
-    </section>
-
-    <section class="panel panel-body debug-card" data-views="charge" hidden>
-      <h2>自动充电</h2>
-      <p>充电状态 · <span id="debug-charge-state">未上报</span></p>
-      <form class="debug-actions"><button class="primary">开始自动充电</button><button class="debug-stop">停止自动充电</button></form>
+    <section id="debug-position-panel" class="panel panel-body debug-card" role="tabpanel"
+             aria-labelledby="tab-position" tabindex="0" hidden>
+      <div class="debug-position-toolbar" role="group" aria-label="车辆位置调整控制">
+        <button type="button" class="primary" disabled title="车端尚未开放控制权申请">抢占控制权</button>
+        <form>
+          <label>运行速度<input type="number" name="linear_mps" min="0.01" max="0.30" step="0.01" value="0.10" required><span>m/s</span></label>
+          <div class="debug-actions">
+            <button type="button" class="primary" data-debug-action="forward" disabled>前进</button>
+            <button type="button" class="primary" data-debug-action="reverse" disabled>后退</button>
+          </div>
+        </form>
+        <form>
+          <label>线速度<input type="number" name="linear_mps" min="0.01" max="0.30" step="0.01" value="0.10" required><span>m/s</span></label>
+          <label>角速度<input type="number" name="angular_rad_s" min="0.01" max="0.50" step="0.01" value="0.10" required><span>rad/s</span></label>
+          <div class="debug-actions">
+            <button type="button" class="primary" data-debug-action="left" disabled>左转</button>
+            <button type="button" class="primary" data-debug-action="right" disabled>右转</button>
+          </div>
+        </form>
+      </div>
+      <div class="canvas-wrap position-adjust-map-wrap" role="region" aria-label="车辆位置调整地图">
+        <canvas id="map-canvas" aria-label="调度地图及当前车辆的位置和朝向"></canvas>
+        <span id="map-tip" hidden></span>
+        <div class="debug-position-states">
+          <p id="debug-position-map-status" role="status">正在读取地图</p>
+          <p id="debug-position-vehicle-status">车辆状态待确认</p>
+          <p id="debug-position-stream-status">运行态推送未接入 · 通过 HTTP 轮询</p>
+          <p id="debug-position-pose-status" data-state="unavailable">位姿未收到</p>
+          <p id="debug-position-obstacles">障碍物数据待确认</p>
+        </div>
+        <p id="debug-position-map-empty" role="status">正在读取地图</p>
+        <div class="debug-position-zoom" role="group" aria-label="地图浏览工具">
+          <button id="zoom-in" type="button" aria-label="放大地图" disabled>+</button>
+          <button id="zoom-out" type="button" aria-label="缩小地图" disabled>−</button>
+          <button id="fit" type="button" aria-label="1:1 重置地图比例和位置" disabled>1:1</button>
+          <output id="map-scale">—</output>
+          <span class="debug-position-pan-hint">拖移</span>
+        </div>
+      </div>
+      <details class="debug-position-details">
+        <summary>原始车况反馈</summary>
+        <p class="debug-note" id="debug-position-frame">坐标来源未上报</p>
+        <dl class="debug-metrics">
+          <div><dt>X（m）</dt><dd id="debug-position-x">未上报</dd></div>
+          <div><dt>Y（m）</dt><dd id="debug-position-y">未上报</dd></div>
+          <div><dt>朝向（rad）</dt><dd id="debug-position-angle">未上报</dd></div>
+          <div><dt>线速度（m/s）</dt><dd id="debug-position-speed">未上报</dd></div>
+          <div><dt>角速度（rad/s）</dt><dd id="debug-position-angular">未上报</dd></div>
+        </dl>
+      </details>
     </section>
   </div>
 </div>
+<script src="/vehicle-position.js" defer></script>

@@ -422,7 +422,7 @@ class RouteGraph:
             return []
         result = []
         for index, (a, b) in enumerate(zip(nodes, nodes[1:])):
-            points = self.edge_points[a, b]
+            points = self.vehicle_edge_points((a, b))
             result.extend(points if index == 0 else points[1:])
         last = self.stations[nodes[-1]]
         if 'dir' in last and result:

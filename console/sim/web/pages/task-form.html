@@ -8,12 +8,22 @@
         </div>
         <div class="form-line">
           <label id="fleet-pickup-field">取货站点<select id="fleet-pickup" required></select></label>
-          <label id="fleet-target-field">卸货站点 / 目标<select id="fleet-target" required></select></label>
+          <label id="fleet-target-field"><span id="fleet-target-label">卸货站点</span><select id="fleet-target" required></select></label>
           <label id="fleet-charge-vehicle-field" hidden>叉车<select id="fleet-charge-vehicle" required disabled><option value="">请选择叉车</option></select></label>
           <label id="fleet-charge-point-field" hidden>充电点位<select id="fleet-charge-point" disabled><option value="">自动选择最近可用桩</option></select></label>
-          <button type="submit" id="fleet-submit" class="primary" disabled>提交车队任务</button>
         </div>
+        <details id="fleet-requirements">
+          <summary>选填任务约束</summary>
+          <div class="form-line">
+            <label>必经点<input id="fleet-via" maxlength="1024" placeholder="按顺序填写站点，用逗号分隔"></label>
+            <label>车型<input id="fleet-models" maxlength="1040" placeholder="车型名称，用逗号分隔"></label>
+            <label>业务时限（秒）<input id="fleet-deadline" type="number" min="0.01" max="86400" step="any"></label>
+            <label id="fleet-payload-field">搬运载荷（kg）<input id="fleet-payload" type="number" min="0.01" max="1000000" step="any"></label>
+            <label id="fleet-pallet-field">托盘规格（mm）<select id="fleet-pallet"><option value="">默认</option><option value="1000x1200">1000 × 1200</option><option value="800x1200">800 × 1200</option><option value="1000x1000">1000 × 1000</option></select></label>
+          </div>
+        </details>
         <p id="fleet-charge-note" hidden>车辆先完成当前任务。指定桩被占用时，充电单会排队等待该桩腾空。</p>
+        <div><button type="submit" id="fleet-submit" class="primary" disabled>提交车队任务</button></div>
       </form>
       <details class="panel-body ruled">
         <summary>批量任务</summary>

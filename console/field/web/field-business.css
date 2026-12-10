@@ -1,0 +1,39 @@
+.field-task-switch { flex-wrap: wrap; }
+.field-task-switch button[aria-pressed="true"] {
+  color: var(--blue-dark);
+  background: #e9f4fc;
+  border-color: #9ebdd1;
+}
+.field-draft-filters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.field-draft-filters .actions { grid-column: 1 / -1; }
+.field-draft-pages { justify-content: flex-end; }
+#field-draft-count { margin-right: auto; }
+#field-draft-list td:nth-child(2), #field-draft-list td:nth-child(3) { white-space: nowrap; }
+.field-form .field-draft-endpoint {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+}
+.field-draft-meta {
+  padding: 8px;
+  border-radius: 6px;
+  background: #edf5fb;
+  overflow-wrap: anywhere;
+}
+.field-waypoint-list { display: grid; gap: 6px; margin: 0; padding-left: 22px; }
+.field-waypoint-list:empty { display: none; }
+.field-waypoint-list select { margin-bottom: 4px; }
+.field-waypoint-list button { min-width: 35px; padding-inline: 6px; }
+#field-draft-actions { align-items: stretch; }
+@media (max-width: 620px) {
+  .field-draft-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 445px) {
+  .field-draft-filters { grid-template-columns: minmax(0, 1fr); }
+}

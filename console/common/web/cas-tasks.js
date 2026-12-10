@@ -1,0 +1,688 @@
+(() => {
+  const root = document.querySelector('.cas-workspace');
+  if (!root) return;
+
+  const el = id => document.getElementById('cas-task-' + id);
+  const sim = document.body.dataset.mode === 'sim';
+  const api = '/api/task-management/';
+  const types = {
+    transport: '物料搬运', maintenance: '设备维护', inspection: '安全检查', charging: '充电任务',
+    move: '移动后返程', standby: '到站待命', return: '返程',
+  };
+  const priorities = {low: '低', medium: '中', high: '高'};
+  const groups = {
+    draft: ['pending', '待执行'], QUEUED: ['pending', '待分配'],
+    accepting: ['running', '等待接单'], accepted: ['running', '已接单'], executing: ['running', '执行中'],
+    EXECUTING: ['running', '执行中'], CHARGING: ['running', '充电中'],
+    PAUSED: ['paused', '已暂停'], PAUSED_ACTIVE: ['paused', '已暂停'], PAUSING: ['paused', '正在暂停'],
+    succeeded: ['completed', '已完成'], DONE: ['completed', '已完成'],
+    cancelled: ['cancelled', '已取消'], CANCELLED: ['cancelled', '已取消'], cancelling: ['running', '正在取消'],
+    failed: ['issue', '失败'], FAILED: ['issue', '失败'], rejected: ['issue', '已拒绝'],
+    unknown: ['issue', '待确认'], timed_out: ['issue', '超时'],
+  };
+  const operations = {pickup: '取货', dropoff: '卸货'};
+  const actions = [
+    ['view', '查看'], ['execute', '执行'], ['pause', '暂停'], ['resume', '继续'],
+    ['edit', '编辑'], ['cancel', '取消'], ['delete', '删除'],
+  ];
+  const form = el('form'), filters = el('filters');
+  const formField = name => form.elements.namedItem(name);
+  const query = new URLSearchParams(location.search);
+  let mode = query.get('tab') === 'chain' ? 'chain' : 'path';
+  let requested = query.get('task');
+  let records = {path: [], chain: []}, live = {}, nativeMap = {};
+  let recordErrors = {path: '', chain: ''}, liveError = '';
+  let page = 1, editing = null, editRequest = 0, mapSelection = null, stations = [];
+  let filtersApplied = {}, busy = false, refreshPending = false, loaded = false;
+
+  async function get(path, body) {
+    const response = await fetch(path, body === undefined ? {} : {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    });
+    const value = await response.json();
+    if (!response.ok || value.status === 'UNKNOWN' || value.error && body !== undefined) {
+      throw new Error(value.error || value.message || '请求未成功');
+    }
+    return value;
+  }
+
+  async function readStored(kind) {
+    const items = [];
+    let count;
+    for (let part = 1; count === undefined || items.length < count; part++) {
+      const result = await get(api + kind + '?state=draft&size=50&page=' + part);
+      items.push(...result.items);
+      count = result.total;
+      if (result.items.length < 50) break;
+    }
+    return Array.from(new Map(items.map(item => [item.id, item])).values());
+  }
+
+  async function refresh(includeStored = false) {
+    if (refreshPending) return;
+    refreshPending = true;
+    try {
+      let checks = [get(sim ? '/api/fleet/state' : '/api/field/state')];
+      if (includeStored) checks = checks.concat(readStored('path'), readStored('chain'));
+      const results = await Promise.allSettled(checks);
+      if (results[0].status === 'fulfilled') {
+        const next = results[0].value;
+        if (!sim) {
+          live = next;
+        } else if (next.fresh) {
+          if (nativeMap.session !== next.session || nativeMap.connection !== next.connection) {
+            nativeMap = {};
+            try {
+              const geometry = await get('/api/fleet/map');
+              if (next.connection === geometry.connection) nativeMap = {
+                ...geometry, session: next.session, connection: next.connection,
+              };
+            } catch { /* Individual actions will stay unavailable while the map is unconfirmed. */ }
+          }
+          live = next;
+        } else {
+          live = next;
+          nativeMap = {};
+        }
+        liveError = '';
+      } else {
+        liveError = results[0].reason.message;
+        live = {};
+        nativeMap = {};
+      }
+      if (includeStored) {
+        ['path', 'chain'].forEach((kind, index) => {
+          const result = results[index + 1];
+          if (result.status === 'fulfilled') records[kind] = result.value;
+          recordErrors[kind] = result.status === 'rejected' ? result.reason.message : '';
+        });
+      }
+    } finally {
+      refreshPending = false;
+      if (includeStored) loaded = true;
+      draw();
+    }
+  }
+
+  function slot(station) {
+    return station ? {station} : null;
+  }
+
+  function liveRecords() {
+    if (!sim) return (live.tasks || []).map(task => ({
+      ...task, taskType: 'standby', taskName: task.name, endPos: slot(task.target),
+      map_id: task.map_id, bucket: 'native', token: 'native:' + task.id,
+    }));
+    return Object.values(live.state?.jobs || {}).map(task => ({
+      ...task, bucket: 'native', token: 'native:' + task.id, taskName: task.id,
+      taskType: task.kind === 'charge' ? 'charging' : task.kind,
+      startPos: slot(task.kind === 'transport' ? task.goals?.[0] : task.origin_station),
+      endPos: slot(task.goals?.at(-1)),
+      waypoint: task.requirements?.via || [],
+      pry: task.priority === 100 ? 'high' : task.priority === -100 ? 'low' : 'medium',
+    }));
+  }
+
+  function rows() {
+    const stored = records[mode].map(row => ({...row, bucket: mode, token: mode + ':' + row.id}));
+    if (mode === 'chain') return stored;
+    const storedById = new Map(stored.map(row => [row.id, row]));
+    const running = liveRecords().map(row => {
+      const origin = storedById.get(row.id);
+      if (origin) {
+        storedById.delete(row.id);
+        return {...origin, ...row, taskName: origin.taskName, bucket: 'linked', token: 'native:' + row.id,
+          isCycle: origin.isCycle, desc: origin.desc, runHeight: origin.runHeight, endPoint: origin.endPoint};
+      }
+      return row;
+    });
+    return running.concat(Array.from(storedById.values())).sort((a, b) =>
+      String(b.created_at || '').localeCompare(String(a.created_at || '')) || a.id.localeCompare(b.id));
+  }
+
+  function status(row) {
+    return groups[row.state] || ['issue', '待确认'];
+  }
+
+  function formatPoint(point) {
+    if (!point) return '—';
+    const work = operations[point.operation];
+    return point.station + (work ? ' · ' + work : '') +
+      (point.forkHeight == null ? '' : ' · ' + Number(point.forkHeight).toFixed(2) + ' m');
+  }
+
+  function simSubmitReason(row) {
+    if (!sim) return '实车的此类任务等待对应车端作业接口与回执';
+    if (recordErrors.path) return '请先重新读取任务记录';
+    if (!live.fresh || !live.can_command) return '仿真执行端尚未就绪';
+    if (!['transport', 'charging'].includes(row.taskType)) return '等待甲方工序及回执接口确认';
+    const actualMap = Number.isInteger(live.map_id) && row.map_id === live.map_id;
+    if (row.taskType === 'charging') {
+      if (row.startPos || row.waypoint.length || row.endPoint || row.runHeight != null || row.isCycle
+          || row.endPos && (row.endPos.operation !== 'none' || !row.endPos.station.startsWith('CP_'))) {
+        return '仿真充电仅可指定一个有效充电点';
+      }
+      if (row.endPos && (!actualMap || !Object.hasOwn(nativeMap.stations || {}, row.endPos.station))) {
+        return '充电点与当前运行地图未确认一致';
+      }
+      return Object.values(live.state?.robots || {}).some(robot => robot.dispatch_state === 'enabled')
+        ? '' : '当前无可用于充电的车辆';
+    }
+    if (!row.startPos || !row.endPos || row.startPos.station === row.endPos.station) return '请选择不同的起始位置和目标位置';
+    if (row.isCycle || row.endPoint || row.runHeight != null || row.startPos.forkHeight != null
+        || row.endPos.forkHeight != null || !['none', 'pickup'].includes(row.startPos.operation)
+        || !['none', 'dropoff'].includes(row.endPos.operation)) return '当前执行端尚不支持这份任务中的选项';
+    if (!actualMap || !nativeMap.stations) return '任务地图与当前运行地图未确认一致';
+    return [row.startPos.station, row.endPos.station, ...row.waypoint].every(
+      station => Object.hasOwn(nativeMap.stations, station)) ? '' : '运行地图不包含全部站点';
+  }
+
+  function unavailable(row, operation) {
+    if (operation === 'view') return '';
+    if (busy) return '正在提交操作';
+    if (row.bucket === 'path' || row.bucket === 'chain') {
+      if (operation === 'edit' || operation === 'delete') return '';
+      if (operation === 'execute') return row.bucket === 'chain' ? '等待任务链执行及回执接口' : simSubmitReason(row);
+      return '当前为待执行任务';
+    }
+    if (operation === 'delete') return '执行记录保留供追溯';
+    if (operation === 'execute') return '任务已提交';
+    if (!sim) {
+      if (operation !== 'cancel') return '实车仅提供已确认的取消接口';
+      return row.allowed_cancel && row.state !== 'cancelling' ? '' : '当前任务不能取消';
+    }
+    if (!live.can_command) return '仿真执行端尚未就绪';
+    if (operation === 'edit') {
+      return ['QUEUED', 'PAUSED'].includes(row.state) && !row.robot && !row.execution_id
+        && !row.handoff?.phase && ['transport', 'move', 'standby'].includes(row.kind) ? '' : '任务当前不可编辑';
+    }
+    const statePermissions = {
+      pause: ['QUEUED', 'EXECUTING'],
+      resume: ['PAUSED', 'PAUSED_ACTIVE'],
+      cancel: ['QUEUED', 'EXECUTING', 'PAUSED', 'PAUSED_ACTIVE', 'PAUSING', 'CHARGING', 'WAITING'],
+    };
+    if (live.source === 'LIVE_LIGHTWEIGHT_SIMULATION' && row.robot && row.state !== 'CHARGING') {
+      return '轻量仿真中请等待当前动作到站后再操作';
+    }
+    return statePermissions[operation]?.includes(row.state) ? '' : '当前状态不能使用此操作';
+  }
+
+  function tableRow(row) {
+    const group = status(row);
+    const steps = mode === 'chain';
+    const values = steps ? [row.id, row.taskName, row.desc, group[1]]
+      : [row.id, row.taskName, types[row.taskType], formatPoint(row.startPos), formatPoint(row.endPos),
+        row.waypoint?.join('、'), row.endPoint, row.runHeight == null ? '—' : Number(row.runHeight).toFixed(2),
+        row.isCycle ? '是' : '否', group[1], priorities[row.pry]];
+    const buttons = actions.map(([operation, label]) => {
+      const blocked = unavailable(row, operation);
+      return '<button type="button" data-task-token="' + escape(row.token) + '" data-cas-action="' + operation +
+        '"' + (blocked ? ' disabled title="' + escape(blocked) + '"' : '') + '>' + label + '</button>';
+    }).join('');
+    const compact = steps ? [3] : [2, 7, 8, 9, 10];
+    return '<tr>' + values.map((value, index) => {
+      const classes = index === 0 ? ' class="cas-task-id" title="' + escape(value) + '"'
+        : compact.includes(index) ? ' class="cas-task-nowrap"' : '';
+      const text = escape(value || '—');
+      let content = text;
+      if (index === (steps ? 3 : 9)) {
+        content = '<span class="cas-task-state" data-state="' + group[0] + '">' + text + '</span>';
+      } else if (!steps && index === 2 && value) {
+        content = '<span class="cas-task-state cas-task-type">' + text + '</span>';
+      } else if (!steps && index === 10 && value) {
+        content = '<span class="cas-task-state" data-priority="' + escape(row.pry) + '">' + text + '</span>';
+      }
+      return '<td' + classes + '>' + content + '</td>';
+    }).join('') +
+      '<td class="cas-task-actions"><div>' + buttons + '</div></td></tr>';
+  }
+
+  function matches(row) {
+    const term = (filtersApplied.search || '').trim().toLowerCase();
+    const words = [row.id, row.taskName, types[row.taskType], row.startPos?.station, row.endPos?.station];
+    if (term && !words.some(word => String(word || '').toLowerCase().includes(term))) return false;
+    if (filtersApplied.state && status(row)[0] !== filtersApplied.state) return false;
+    if (mode === 'chain') return true;
+    if (filtersApplied.priority && row.pry !== filtersApplied.priority) return false;
+    const created = new Date(row.created_at);
+    const date = row.created_at && Number.isFinite(created.getTime())
+      ? [created.getFullYear(), created.getMonth() + 1, created.getDate()]
+        .map(part => String(part).padStart(2, '0')).join('-') : '';
+    return !(filtersApplied.from && (!date || date < filtersApplied.from)
+      || filtersApplied.to && (!date || date > filtersApplied.to));
+  }
+
+  function notice(message, error = false, id = 'notice') {
+    el(id).textContent = message;
+    el(id).dataset.error = String(error);
+  }
+
+  function draw() {
+    const listed = rows();
+    el('table').setAttribute('aria-busy', String(!loaded));
+    for (const button of root.querySelectorAll('[data-cas-kind]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.casKind === mode));
+    }
+    for (const control of root.querySelectorAll('[data-cas-path-filter]')) control.hidden = mode === 'chain';
+    el('stats').hidden = mode === 'chain';
+    el('new').textContent = mode === 'chain' ? '新建自定义任务' : '新建任务';
+    const total = listed.length;
+    const stats = {total, running: 0, completed: 0, pending: 0};
+    for (const item of listed) {
+      const group = status(item)[0];
+      if (Object.hasOwn(stats, group)) stats[group]++;
+    }
+    for (const card of el('stats').querySelectorAll('[data-cas-stat]')) {
+      card.textContent = loaded ? String(stats[card.dataset.casStat]) : '—';
+    }
+    const found = listed.filter(matches);
+    const size = Number(el('size').value), pages = Math.max(1, Math.ceil(found.length / size));
+    page = Math.min(page, pages);
+    const header = mode === 'chain' ? ['ID', '名称', '备注', '状态']
+      : ['任务 ID', '任务名称', '任务类型', '起始位置', '目标位置', '必经点', '停靠点', '运货高度（m）',
+        '是否循环', '状态', '优先级'];
+    const rowsMarkup = found.slice((page - 1) * size, page * size).map(tableRow).join('');
+    const empty = rowsMarkup ? '' : '<p class="cas-task-empty">' +
+      (loaded ? '暂无匹配任务' : '正在读取任务') + '</p>';
+    const focus = document.activeElement;
+    setMarkup(el('table'), '<table data-kind="' + mode + '"><thead><tr>' +
+      header.map(label => '<th scope="col">' + label + '</th>').join('') +
+      '<th scope="col" class="cas-task-actions">操作</th></tr></thead><tbody>' +
+      rowsMarkup + '</tbody></table>' + empty);
+    if (focus?.dataset?.taskToken && !focus.isConnected) {
+      Array.from(el('table').querySelectorAll('[data-task-token]')).find(button =>
+        button.dataset.taskToken === focus.dataset.taskToken && button.dataset.casAction === focus.dataset.casAction)?.focus();
+    }
+    el('count').textContent = '共 ' + found.length + ' 条';
+    el('current').textContent = page;
+    el('current').setAttribute('aria-label', '第 ' + page + ' / ' + pages + ' 页');
+    const jump = el('jump');
+    jump.max = pages;
+    if (document.activeElement !== jump) jump.value = page;
+    el('previous').disabled = page === 1;
+    el('next').disabled = page >= pages;
+    const errors = [recordErrors[mode], mode === 'path' ? liveError : ''].filter(Boolean);
+    if (errors.length) notice(errors.join(' · '), true);
+    if (requested && mode === 'path') {
+      const row = listed.find(item => item.id === requested);
+      if (row && !el('form-dialog').open) {
+        requested = null;
+        view(row);
+      }
+    }
+  }
+
+  function view(row) {
+    const labels = [['编号', row.id], ['名称', row.taskName], ['状态', status(row)[1]],
+      ['创建时间', row.created_at ? formatTime(row.created_at) : '—'], ['备注', row.desc]];
+    if (row.bucket !== 'chain') {
+      labels.push(['任务类型', types[row.taskType]], ['优先级', priorities[row.pry]],
+        ['起始位置', formatPoint(row.startPos)], ['目标位置', formatPoint(row.endPos)],
+        ['必经点', row.waypoint?.join('、')], ['停靠点', row.endPoint],
+        ['运货高度', row.runHeight == null ? '—' : Number(row.runHeight).toFixed(2) + ' m'],
+        ['是否循环', row.isCycle ? '是' : '否'], ['执行车辆', row.vehicle_id || row.robot || row.next_robot],
+        ['最新反馈', row.detail || row.reason]);
+    }
+    const markup = '<dl class="cas-task-detail-data">' + labels.map(([label, value]) =>
+      '<div><dt>' + escape(label) + '</dt><dd>' + escape(value || '—') + '</dd></div>').join('') + '</dl>';
+    const chain = row.bucket === 'chain' ? '<h3>任务链 JSON</h3><pre>' +
+      escape(JSON.stringify(row.steps, null, 2)) + '</pre>' : '';
+    const link = sim && ['native', 'linked'].includes(row.bucket)
+      ? '<a class="button" href="/tasks/detail?job=' + encodeURIComponent(row.id) + '">查看执行记录</a>' : '';
+    el('detail').innerHTML = markup + chain + link;
+    el('detail-dialog').showModal();
+  }
+
+  function stationOptions(selected = '') {
+    const values = selected && !stations.includes(selected) ? [selected, ...stations] : stations;
+    return '<option value="">暂不指定</option>' + values.map(station =>
+      '<option value="' + escape(station) + '"' + (selected === station ? ' selected' : '') +
+      '>' + escape(station) + '</option>').join('');
+  }
+
+  function addWaypoint(station = '') {
+    const list = el('waypoints');
+    if (list.children.length >= 32) return;
+    const item = document.createElement('li');
+    item.innerHTML = '<div><select aria-label="必经站点">' + stationOptions(station) +
+      '</select><button type="button" data-cas-waypoint="up" aria-label="上移">↑</button>' +
+      '<button type="button" data-cas-waypoint="down" aria-label="下移">↓</button>' +
+      '<button type="button" data-cas-waypoint="remove">移除</button></div>';
+    list.append(item);
+    el('add-waypoint').disabled = list.children.length >= 32 || !stations.length;
+  }
+
+  function togglePoint(prefix) {
+    const canChoose = Boolean(formField(prefix + 'Station').value);
+    const operation = formField(prefix + 'Operation');
+    operation.disabled = !canChoose;
+    if (!canChoose) operation.value = 'none';
+    const usesFork = operation.value !== 'none';
+    formField(prefix + 'Height').disabled = !usesFork;
+    root.querySelector('[data-cas-height="' + prefix + '"]').hidden = !usesFork;
+  }
+
+  async function edit(row) {
+    const opened = ++editRequest;
+    editing = row || null;
+    form.reset();
+    notice('', false, 'form-status');
+    el('modal-title').textContent = editing ? (mode === 'chain' ? '编辑任务链' : '编辑任务')
+      : (mode === 'chain' ? '新建任务链' : '新建任务');
+    el('path-form').hidden = mode !== 'path';
+    el('chain-form').hidden = mode !== 'chain';
+    for (const name of ['path', 'chain']) {
+      for (const control of el(name + '-form').querySelectorAll('input,select,textarea,button')) {
+        control.disabled = mode !== name;
+      }
+    }
+    el('save').disabled = true;
+    el('save').textContent = editing ? '保存修改' : mode === 'chain' ? '创建' : '创建任务';
+    const pathForm = el('path-form');
+    pathForm.inert = mode === 'path';
+    pathForm.setAttribute('aria-busy', String(mode === 'path'));
+    el('form-dialog').dataset.kind = mode;
+    el('form-dialog').showModal();
+
+    if (mode === 'chain') {
+      formField('chainName').value = row?.taskName || '';
+      formField('chainDesc').value = row?.desc || '';
+      formField('chainJson').value = row ? JSON.stringify(row.steps, null, 2) : '';
+      el('save').disabled = false;
+      return;
+    }
+
+    notice('正在读取地图和站点…', false, 'form-status');
+    let setting;
+    try {
+      setting = await get('/api/state');
+    } catch {
+      if (el('form-dialog').open && opened === editRequest) {
+        notice('无法读取地图和站点，稍后可重新打开表单。', true, 'form-status');
+      }
+    }
+    if (!el('form-dialog').open || opened !== editRequest) return;
+    const mapId = row?.map_id ?? (sim ? live.map_id : live.active_map_id) ?? setting?.preview_map_id ?? null;
+    const chosen = typeof mapId === 'number' && (setting?.maps || []).find(item => item.id === mapId);
+    mapSelection = chosen?.id ?? null;
+    let availableStations = [];
+    let selectionError = false;
+    if (chosen) {
+      try {
+        const data = await get('/api/maps/' + chosen.id);
+        availableStations = Object.keys(data.stations || {}).sort((a, b) => a.localeCompare(b, 'zh-CN', {numeric: true}));
+      } catch {
+        selectionError = true;
+      }
+      if (!el('form-dialog').open || opened !== editRequest) return;
+      notice(selectionError ? '关联地图暂不可读，请稍后再编辑。' : '', selectionError, 'form-status');
+    } else if (!row?.map_id) {
+      notice('当前地图库没有可选站点，仍可保存任务表单。', false, 'form-status');
+    } else {
+      notice('原任务地图已归档，请在任务详情核对。', true, 'form-status');
+      selectionError = true;
+    }
+    if (!el('form-dialog').open || opened !== editRequest) return;
+    stations = availableStations;
+    formField('pathName').value = row?.taskName || '';
+    formField('pathDesc').value = row?.desc || '';
+    formField('taskType').value = row?.taskType || 'transport';
+    formField('pry').value = row?.pry || 'medium';
+    formField('isCycle').checked = Boolean(row?.isCycle);
+    formField('runHeight').value = row?.runHeight ?? '';
+    for (const prefix of ['start', 'end']) {
+      const point = row?.[prefix + 'Pos'];
+      formField(prefix + 'Station').innerHTML = stationOptions(point?.station);
+      formField(prefix + 'Operation').value = point?.operation || 'none';
+      formField(prefix + 'Height').value = point?.forkHeight ?? '';
+      togglePoint(prefix);
+    }
+    formField('endPoint').innerHTML = stationOptions(row?.endPoint);
+    el('waypoints').replaceChildren();
+    for (const waypoint of row?.waypoint || []) addWaypoint(waypoint);
+    el('add-waypoint').disabled = !stations.length || el('waypoints').children.length >= 32;
+    pathForm.inert = false;
+    pathForm.setAttribute('aria-busy', 'false');
+    el('save').disabled = selectionError;
+  }
+
+  function numericField(name) {
+    const field = formField(name);
+    return field.value === '' ? null : field.valueAsNumber;
+  }
+
+  function point(prefix) {
+    const station = formField(prefix + 'Station').value;
+    if (!station) return null;
+    const operation = formField(prefix + 'Operation').value;
+    return {station, operation, forkHeight: operation === 'none' ? null : numericField(prefix + 'Height')};
+  }
+
+  function formBody() {
+    if (mode === 'chain') {
+      let steps;
+      try {
+        steps = JSON.parse(formField('chainJson').value);
+      } catch {
+        throw new Error('任务链须为有效 JSON');
+      }
+      return {taskName: formField('chainName').value.trim(), desc: formField('chainDesc').value, steps};
+    }
+    return {
+      taskName: formField('pathName').value.trim(), taskType: formField('taskType').value,
+      startPos: point('start'), endPos: point('end'), map_id: mapSelection,
+      waypoint: Array.from(el('waypoints').querySelectorAll('select'), item => item.value).filter(Boolean),
+      endPoint: formField('endPoint').value || null, runHeight: numericField('runHeight'),
+      isCycle: formField('isCycle').checked, pry: formField('pry').value, desc: formField('pathDesc').value,
+    };
+  }
+
+  async function sendSimulation(command) {
+    const session = live.session, connection = live.connection;
+    if (!live.can_command || typeof session !== 'string' || !session || connection == null) {
+      throw new Error('仿真连接和会话未就绪');
+    }
+    return get('/api/fleet/commands', {session, connection, request: command});
+  }
+
+  async function confirmTask(row, operation) {
+    const dialog = el('confirm-dialog');
+    dialog.returnValue = '';
+    el('confirm-title').textContent = operation === 'delete' ? '删除任务' : '取消任务';
+    el('confirm-message').textContent = (operation === 'delete' ? '删除' : '取消') + '任务「' + row.taskName + '」？';
+    el('confirm-button').classList.toggle('cas-task-danger', operation === 'delete');
+    return new Promise(resolve => {
+      dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), {once: true});
+      dialog.showModal();
+    });
+  }
+
+  async function run(row, operation) {
+    const blocked = unavailable(row, operation);
+    if (blocked) {
+      notice(blocked, true);
+      return;
+    }
+    if (operation === 'view') {
+      view(row);
+      return;
+    }
+    if (operation === 'edit') {
+      if (row.bucket === 'native' || row.bucket === 'linked') {
+        location.assign('/tasks/edit?job=' + encodeURIComponent(row.id));
+      } else {
+        await edit(row);
+      }
+      return;
+    }
+    if (['delete', 'cancel'].includes(operation) && !(await confirmTask(row, operation))) return;
+    if (operation === 'execute' && row.taskType === 'charging') {
+      openCharge(row);
+      return;
+    }
+    busy = true;
+    draw();
+    try {
+      if (operation === 'delete') {
+        await get(api + mode + '/' + row.id + '/delete', {revision: row.revision});
+        records[mode] = records[mode].filter(item => item.id !== row.id);
+        notice('任务已删除');
+      } else if (operation === 'execute') {
+        const command = {
+          id: row.id, type: 'transport', pickup: row.startPos.station, dropoff: row.endPos.station,
+          priority: {low: -100, medium: 0, high: 100}[row.pry],
+        };
+        if (row.waypoint.length) command.requirements = {via: row.waypoint};
+        await sendSimulation(command);
+        notice('仿真调度已受理，执行状态以反馈为准。');
+      } else if (sim) {
+        await sendSimulation({id: row.id, operation});
+        notice('仿真调度已受理，执行状态以反馈为准。');
+      } else {
+        const result = await get('/api/field/tasks/' + encodeURIComponent(row.id) + '/cancel', {});
+        notice(result.detail || '已请求车端取消，等待停车反馈。');
+      }
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      busy = false;
+      await refresh();
+      draw();
+    }
+  }
+
+  root.addEventListener('click', event => {
+    const close = event.target.closest('[data-cas-close]');
+    if (close) close.closest('dialog').close();
+    const tab = event.target.closest('[data-cas-kind]');
+    if (tab) {
+      mode = tab.dataset.casKind;
+      const url = new URL(location.href);
+      if (mode === 'chain') url.searchParams.set('tab', mode);
+      else url.searchParams.delete('tab');
+      history.replaceState(null, '', url);
+      form.reset();
+      filters.reset();
+      filtersApplied = {};
+      page = 1;
+      notice('');
+      draw();
+    }
+    const action = event.target.closest('[data-cas-action]');
+    if (action) {
+      const row = rows().find(item => item.token === action.dataset.taskToken);
+      if (row) void run(row, action.dataset.casAction);
+    }
+    const waypoint = event.target.closest('[data-cas-waypoint]');
+    if (waypoint) {
+      const item = waypoint.closest('li');
+      const neighbor = waypoint.dataset.casWaypoint === 'up' ? item.previousElementSibling : item.nextElementSibling;
+      if (waypoint.dataset.casWaypoint === 'remove') item.remove();
+      else if (neighbor && waypoint.dataset.casWaypoint === 'up') neighbor.before(item);
+      else if (neighbor) neighbor.after(item);
+      el('add-waypoint').disabled = !stations.length || el('waypoints').children.length >= 32;
+    }
+  });
+  el('new').addEventListener('click', () => void edit());
+  el('refresh').addEventListener('click', () => {
+    notice('');
+    void refresh(true);
+  });
+  el('previous').addEventListener('click', () => { page = Math.max(1, page - 1); draw(); });
+  el('next').addEventListener('click', () => { page++; draw(); });
+  el('size').addEventListener('change', () => { page = 1; draw(); });
+  el('jump').addEventListener('change', event => {
+    const input = event.currentTarget;
+    if (Number.isInteger(input.valueAsNumber)) page = Math.min(Number(input.max), Math.max(1, input.valueAsNumber));
+    input.value = page;
+    draw();
+  });
+  el('add-waypoint').addEventListener('click', () => addWaypoint());
+  for (const prefix of ['start', 'end']) {
+    for (const suffix of ['Station', 'Operation']) {
+      formField(prefix + suffix).addEventListener('change', () => togglePoint(prefix));
+    }
+  }
+  filters.addEventListener('submit', event => {
+    event.preventDefault();
+    const selected = Object.fromEntries(new FormData(filters));
+    if (mode === 'path' && selected.from && selected.to && selected.from > selected.to) {
+      notice('结束日期应在开始日期之后', true);
+      return;
+    }
+    filtersApplied = selected;
+    page = 1;
+    notice('');
+    draw();
+  });
+  filters.addEventListener('reset', () => {
+    filtersApplied = {};
+    page = 1;
+    notice('');
+    draw();
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (el('save').disabled) return;
+    el('save').disabled = true;
+    try {
+      const data = formBody();
+      const editor = editing, kind = mode;
+      if (editor) data.revision = editor.revision;
+      const result = await get(api + kind + (editor ? '/' + editor.id : ''), data);
+      records[kind] = [result, ...records[kind].filter(item => item.id !== result.id)];
+      el('form-dialog').close();
+      page = 1;
+      notice(editor ? '修改已保存' : '任务已创建');
+      draw();
+      await refresh(true);
+    } catch (error) {
+      notice(error.message, true, 'form-status');
+    } finally {
+      el('save').disabled = false;
+    }
+  });
+
+  let chargeTask;
+  const chargeForm = el('charge-form');
+  function openCharge(row) {
+    chargeTask = row;
+    const vehicles = Object.entries(live.state?.robots || {}).filter(([, value]) => value.dispatch_state === 'enabled');
+    chargeForm.elements.namedItem('robot').innerHTML = '<option value="">选择车辆</option>' + vehicles.map(([id]) =>
+      '<option value="' + escape(id) + '">' + escape(id) + '</option>').join('');
+    notice('', false, 'charge-status');
+    el('charge-dialog').showModal();
+  }
+  chargeForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const row = chargeTask;
+    const reason = unavailable(row, 'execute');
+    if (reason) {
+      notice(reason, true, 'charge-status');
+      return;
+    }
+    const robot = chargeForm.elements.namedItem('robot').value;
+    busy = true;
+    const submit = chargeForm.querySelector('[type="submit"]');
+    submit.disabled = true;
+    try {
+      const command = {operation: 'request_charge', id: row.id, robot};
+      if (row.endPos) command.goal = row.endPos.station;
+      await sendSimulation(command);
+      el('charge-dialog').close();
+      notice('仿真充电任务已受理');
+      await refresh();
+    } catch (error) {
+      notice(error.message, true, 'charge-status');
+    } finally {
+      busy = false;
+      submit.disabled = false;
+      draw();
+    }
+  });
+  document.getElementById('page-heading-actions')?.append(el('heading-actions'));
+  window.setInterval(() => {
+    if (!busy && !document.hidden && !el('confirm-dialog').open) void refresh();
+  }, 1800);
+  void refresh(true);
+})();

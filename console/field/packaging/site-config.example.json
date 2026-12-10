@@ -1,0 +1,6 @@
+{
+  "vehicle_id": "FIELD-01",
+  "allow_commands": false,
+  "provider": "your_site_adapter:create_adapter",
+  "options": {}
+}

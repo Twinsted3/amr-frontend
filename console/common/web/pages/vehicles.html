@@ -1,0 +1,89 @@
+<script src="/cas-vehicles.js" defer></script>
+<div class="managed-vehicles" id="vehicle-management">
+  <div class="managed-toolbar">
+    <div class="actions" id="managed-heading-actions">
+      <button id="managed-vehicle-add" class="primary" type="button">＋新增车辆</button>
+      <button id="managed-vehicle-refresh" type="button">刷新</button>
+      <button id="managed-simulation-picker" type="button" class="simulation-only">场景车辆</button>
+    </div>
+  </div>
+  <div class="managed-columns">
+    <section class="panel managed-index" aria-label="车辆列表">
+      <div class="panel-head"><h2>车辆列表</h2><span id="managed-vehicle-count"></span></div>
+      <div id="managed-vehicle-list" class="managed-vehicle-list"><p>正在读取车辆。</p></div>
+      <div class="managed-pagination" aria-label="车辆列表分页">
+        <span id="managed-pagination-count" role="status"></span>
+        <label><span class="vehicle-visually-hidden">每页条数</span><select id="managed-page-size"><option value="10">10 条 / 页</option><option value="20">20 条 / 页</option><option value="50">50 条 / 页</option></select></label>
+        <button type="button" id="managed-prev" aria-label="上一页">‹</button>
+        <span id="managed-page" aria-live="polite">1</span>
+        <button type="button" id="managed-next" aria-label="下一页">›</button>
+        <label class="managed-jump">前往 <input id="managed-page-jump" type="number" aria-label="页码" min="1" max="1" step="1" value="1"> 页</label>
+      </div>
+    </section>
+    <section class="panel managed-detail" aria-label="车辆详情">
+      <div class="panel-head">
+        <div><h2 id="managed-vehicle-name">车辆详情</h2></div>
+        <div class="actions" id="managed-detail-actions" hidden>
+          <button type="button" id="managed-vehicle-edit" class="primary">编辑</button>
+          <button type="button" id="managed-vehicle-remove" class="managed-delete">删除</button>
+        </div>
+      </div>
+      <div class="panel-body" id="managed-vehicle-empty">
+        <div class="managed-empty"><img src="/cas-empty-box.svg" alt="" width="160" height="174">
+          <p>请选择一辆车辆查看详情</p></div>
+      </div>
+      <div class="panel-body managed-detail-body" id="managed-vehicle-body" hidden>
+        <section><h3>基本信息</h3><div id="managed-basic-info"></div></section>
+        <section><h3>状态信息</h3><div id="managed-status-info"></div></section>
+        <section class="simulation-only" id="managed-sample-actions" hidden>
+          <h3>历史车况</h3>
+          <div class="actions">
+            <button type="button" data-managed-sample="sample_tcp">历史样本</button>
+            <button type="button" data-managed-sample="fork_sample_tcp">货叉样本</button>
+            <button type="button" data-managed-sample="disconnect">断开</button>
+          </div>
+        </section>
+        <section id="managed-simulation-actions" class="simulation-only" hidden>
+          <h3>调度操作</h3>
+          <div id="simulation-name" hidden></div><div id="simulation-status" hidden></div>
+          <div id="simulation-details"></div><div class="actions" id="simulation-controls"></div>
+        </section>
+      </div>
+    </section>
+  </div>
+  <dialog id="managed-vehicle-dialog" class="managed-dialog" aria-labelledby="managed-vehicle-dialog-title">
+    <form id="managed-vehicle-form">
+      <div class="managed-dialog-header"><h2 id="managed-vehicle-dialog-title">新增车辆</h2><button type="button" data-close-vehicle-dialog aria-label="关闭">×</button></div>
+      <div class="managed-form-grid">
+        <label id="managed-id-field" hidden>车辆编号<input name="record_id" readonly></label>
+        <label><span><span class="managed-required" aria-hidden="true">*</span>车辆名称</span><input name="name" maxlength="120" placeholder="请输入车辆名称" required></label>
+        <label><span><span class="managed-required" aria-hidden="true">*</span>车辆类型</span><select name="vehicle_type" required><option value="">请选择车辆类型</option><option>潜伏式</option><option>叉车式</option><option>牵引式</option></select></label>
+        <label><span><span class="managed-required" aria-hidden="true">*</span>品牌</span><select name="brand" aria-label="品牌" required><option value="">请选择品牌</option><option>诺达佳</option><option>新松</option><option>海康威视</option><option>大华</option><option>宇视</option><option>华为</option></select></label>
+        <label>电机品牌<input name="motor_brand" maxlength="120"></label>
+        <label>雷达品牌<input name="radar_brand" maxlength="120"></label>
+        <label><span><span class="managed-endpoint-label" aria-hidden="true">*</span>IP 地址</span><input name="host" inputmode="decimal" maxlength="15" placeholder="请输入车辆 IPv4 地址" required></label>
+        <label><span><span class="managed-endpoint-label" aria-hidden="true">*</span>端口号</span><input name="port" type="number" inputmode="numeric" min="1" max="65535" placeholder="请输入配置端口" required></label>
+      </div>
+      <p id="managed-form-error" role="alert" hidden></p>
+      <div class="actions managed-dialog-actions"><button type="button" data-close-vehicle-dialog>取消</button><button class="primary" type="submit">确定</button></div>
+    </form>
+  </dialog>
+  <dialog id="managed-remove-dialog" class="managed-dialog managed-confirm" aria-labelledby="managed-remove-title">
+    <form method="dialog">
+      <div class="managed-dialog-header"><h2 id="managed-remove-title">删除车辆</h2>
+        <button type="button" data-close-managed-remove aria-label="关闭">×</button></div>
+      <p id="managed-remove-message"></p>
+      <div class="actions managed-dialog-actions"><button type="submit" value="dismiss" autofocus>取消</button>
+        <button type="submit" class="managed-delete" value="confirm">确定</button></div>
+    </form>
+  </dialog>
+  <dialog id="simulation-picker-dialog" class="managed-dialog simulation-only" aria-labelledby="simulation-picker-title">
+    <div class="managed-dialog-header"><h2 id="simulation-picker-title">场景车辆</h2><button type="button" data-close-simulation-dialog aria-label="关闭">×</button></div>
+    <form id="simulation-add" class="form-line">
+      <label>已发现车辆<select id="simulation-vehicle" required></select></label>
+      <button id="simulation-add-button" type="submit" class="primary" disabled>纳入调度</button>
+    </form>
+    <p id="simulation-discovery"></p>
+    <a class="back-link" href="/vehicles/telemetry">查看历史车况</a>
+  </dialog>
+</div>

@@ -1,12 +1,14 @@
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+from io import StringIO
 import json
 from threading import Thread
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
-from app import ConsoleServer, Handler
+from app import ConsoleServer, Handler, main
 from common.dispatch import Dispatch
 from common.telemetry import Telemetry
 from common.views import NOT_FOUND, find_page, render_page, web_asset
@@ -26,9 +28,11 @@ class VehicleDebugTest(unittest.TestCase):
         self.assertIn('href="/vehicles">退出调试', html)
         self.assertIn('src="/vehicle-debug.js"', html)
         listing, _ = find_page('/vehicles', 'sim')
-        self.assertIn(f'href="{path}"', render_page(listing, mode='sim').decode())
+        vehicle_list = render_page(listing, mode='sim').decode()
+        self.assertIn('id="managed-vehicle-dialog"', vehicle_list)
+        self.assertNotIn(f'href="{path}"', vehicle_list)
 
-    def test_debug_route_requires_current_field_telemetry_for_selected_vehicle(self):
+    def test_registered_field_vehicle_debug_page_is_viewable_without_live_telemetry(self):
         server = ConsoleServer(('127.0.0.1', 0), Handler)
         self.addCleanup(server.server_close)
         server.mode, server.fleet = 'field', None
@@ -51,19 +55,38 @@ class VehicleDebugTest(unittest.TestCase):
         debug = detail + '/debug'
         self.assertEqual(find_page(debug, mode='sim')[1], vehicle['id'])
         self.assertEqual(get('/vehicles/999/debug')[0], 404)
-        self.assertEqual(get(debug)[:2], (302, detail))
+        with patch.object(server.vehicles, 'debug_control') as control:
+            status, location, page = get(debug)
+            self.assertEqual(status, 200)
+            self.assertIsNone(location)
+            self.assertIn(f'data-record="{vehicle["id"]}"', page)
+            self.assertIn(f'href="{detail}">退出调试', page)
 
-        feed = server.vehicles.feeds[vehicle['id']] = Telemetry()
-        feed.mode = 'sample_tcp'
-        feed.publish(feed.stop, vehicle={'vehicle_id': 'FIELD-01'}, status='接收中')
-        self.assertEqual(get(debug)[:2], (302, detail))
-        feed.mode = 'tcp'
-        status, _, page = get(debug)
-        self.assertEqual(status, 200)
-        self.assertIn('手动重定位', page)
-        self.assertIn(f'href="{detail}">退出调试', page)
-        feed.last_seen -= 4
-        self.assertEqual(get(debug)[:2], (302, detail))
+            feed = server.vehicles.feeds[vehicle['id']] = Telemetry()
+            feed.mode = 'sample_tcp'
+            feed.publish(feed.stop, vehicle={'vehicle_id': 'FIELD-01'}, status='接收中')
+            self.assertEqual(get(debug)[:2], (200, None))
+            feed.mode = 'tcp'
+            self.assertEqual(get(debug)[:2], (200, None))
+            feed.last_seen -= 4
+            self.assertEqual(get(debug)[:2], (200, None))
+            control.assert_not_called()
+
+    def test_manual_debug_cannot_start_with_other_execution_profiles(self):
+        for options in (
+            ['--mode', 'sim'],
+            ['--field-site-config', 'site.json'],
+            ['--field-ros', 'shadow'],
+            ['--field-ros', 'fixture'],
+            ['--field-ros', 'gazebo'],
+        ):
+            with self.subTest(options=options):
+                argv = ['app.py', '--debug-target', 'FIELD-01', '18767', *options]
+                with patch('sys.argv', argv), redirect_stderr(StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as rejected:
+                        main()
+                self.assertEqual(rejected.exception.code, 2)
+                self.assertIn('--debug-target 需单独运行实车手动调试', stderr.getvalue())
 
     def test_field_control_relay_and_lease(self):
         def serve(server):

@@ -2,6 +2,7 @@
 
 import json
 import math
+import re
 import sqlite3
 import threading
 
@@ -19,6 +20,14 @@ def event(task, state, message):
     task['events'].append({'at': task['updated_at'], 'state': state, 'message': message})
 
 
+def map_resource_fields(map_id, version_no, created_at):
+    return {
+        'version': f'V{version_no}' if version_no is not None else None,
+        'created_at': created_at,
+        'storage_url': f'/api/maps/{map_id}/file',
+    }
+
+
 class Dispatch:
     def __init__(self, db_path, data_dir, *, local_executor=True):
         self.lock = threading.RLock()
@@ -28,9 +37,14 @@ class Dispatch:
                 id INTEGER PRIMARY KEY, name TEXT NOT NULL, raw TEXT NOT NULL, geometry TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS archived_maps (id INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS site_map_metadata (
+                map_id INTEGER PRIMARY KEY, warehouse TEXT, source_id INTEGER, scan_draft INTEGER NOT NULL,
+                series_id INTEGER, version_no INTEGER CHECK (version_no > 0), created_at TEXT
+            );
             CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id=1), body TEXT NOT NULL);
         ''')
+        self._migrate_map_metadata()
         with self.db:
             if data_dir is not None and not self.db.execute('SELECT 1 FROM maps LIMIT 1').fetchone():
                 for name in ('workshop.smap', 'default.smap'):
@@ -49,28 +63,110 @@ class Dispatch:
                     self.store_task(task)
                 self.store_state(state)
 
+    def _migrate_map_metadata(self):
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            columns = {row[1] for row in self.db.execute('PRAGMA table_info(site_map_metadata)')}
+            additions = {
+                'series_id': 'INTEGER',
+                'version_no': 'INTEGER CHECK (version_no > 0)',
+                'created_at': 'TEXT',
+            }
+            for column, declaration in additions.items():
+                if column not in columns:
+                    self.db.execute(f'ALTER TABLE site_map_metadata ADD COLUMN {column} {declaration}')
+            if 'version_no' not in columns:
+                self._backfill_map_versions()
+            self.db.execute('''
+                CREATE UNIQUE INDEX IF NOT EXISTS site_map_metadata_series_version
+                ON site_map_metadata(series_id, version_no)
+            ''')
+
+    def _backfill_map_versions(self):
+        # The old table records field imports and their explicit parents. Plain
+        # maps without metadata do not establish either a root or a lineage.
+        known = {}
+        latest = {}
+        rows = self.db.execute('''
+            SELECT metadata.map_id, metadata.source_id, metadata.warehouse
+            FROM site_map_metadata AS metadata JOIN maps ON maps.id = metadata.map_id
+            ORDER BY metadata.map_id
+        ''').fetchall()
+        for map_id, source_id, warehouse in rows:
+            if source_id is None:
+                series_id = map_id
+            elif source_id in known and known[source_id][1] == warehouse:
+                series_id = known[source_id][0]
+            else:
+                continue
+            version_no = latest.get(series_id, 0) + 1
+            known[map_id] = (series_id, warehouse)
+            latest[series_id] = version_no
+            self.db.execute('UPDATE site_map_metadata SET series_id=?, version_no=? WHERE map_id=?',
+                            (series_id, version_no, map_id))
+
     def _insert_map(self, raw, geometry):
         result = self.db.execute('INSERT INTO maps(name,raw,geometry) VALUES(?,?,?)',
                                  (geometry['name'], json.dumps(raw, ensure_ascii=False, allow_nan=False),
                                   json.dumps(geometry, ensure_ascii=False, allow_nan=False)))
         return {'id': result.lastrowid, 'name': geometry['name']}
 
-    def add_map(self, raw):
-        geometry = parse_map(raw)
+    def _map_metadata(self, result, geometry, warehouse, *, field_map, source_id=None):
+        map_id = result['id']
+        if source_id is None:
+            series_id, version_no = map_id, 1
+        else:
+            ancestor = self.db.execute('SELECT series_id FROM site_map_metadata WHERE map_id=?',
+                                       (source_id,)).fetchone()
+            # An unnumbered old map anchors the series without inventing its version.
+            series_id = ancestor[0] if ancestor and ancestor[0] is not None else source_id
+            version_no = self.db.execute('''
+                SELECT COALESCE(MAX(version_no), 0) + 1 FROM site_map_metadata WHERE series_id=?
+            ''', (series_id,)).fetchone()[0]
+
+        created_at = now()
+        draft = field_map and (not geometry['edges'] or len(geometry['stations']) < 2)
+        self.db.execute('''
+            INSERT INTO site_map_metadata(map_id,warehouse,source_id,scan_draft,series_id,version_no,created_at)
+            VALUES (?,?,?,?,?,?,?)
+        ''', (map_id, warehouse, source_id, draft, series_id, version_no, created_at))
+        if field_map:
+            result.update(warehouse=warehouse, scan_draft=draft)
+        result.update(map_resource_fields(map_id, version_no, created_at))
+
+    def map_metadata(self, map_id):
+        with self.lock:
+            row = self.db.execute('SELECT version_no, created_at FROM site_map_metadata WHERE map_id=?',
+                                  (map_id,)).fetchone()
+            return map_resource_fields(map_id, *(row or (None, None)))
+
+    def map_warehouse(self, map_id):
+        with self.lock:
+            row = self.db.execute('SELECT warehouse FROM site_map_metadata WHERE map_id=?', (map_id,)).fetchone()
+            return row[0] if row else None
+
+    def add_map(self, raw, *, allow_empty=False, warehouse=None):
+        if warehouse is not None:
+            if not isinstance(warehouse, str) or not re.fullmatch(r'[\w.-]{1,64}', warehouse.strip()):
+                raise ValueError('仓库编号须为 1 至 64 个字母、数字、汉字或 _.-')
+            warehouse = warehouse.strip()
+        geometry = parse_map(raw, allow_empty=allow_empty)
         with self.lock, self.db:
             result = self._insert_map(raw, geometry)
+            self._map_metadata(result, geometry, warehouse, field_map=allow_empty or warehouse is not None)
             row = self.db.execute('SELECT body FROM state WHERE id=1').fetchone()
             if row:
                 state = json.loads(row[0])
-                if state['map_id'] is None:
+                if state['map_id'] is None and not allow_empty:
                     state['map_id'] = result['id']
                     self.store_state(state)
             return result
 
-    def save_map_version(self, source_id, document, use=False):
-        geometry = parse_map(document)
+    def save_map_version(self, source_id, document, use=False, *, allow_empty=False):
+        geometry = parse_map(document, allow_empty=allow_empty)
         document = {**document, 'header': {**document['header'], 'mapName': geometry['name']}}
         with self.lock, self.db:
+            self.db.execute('BEGIN IMMEDIATE')
             source = self.map(source_id, raw=True)
             comparable = {**document, 'header': {**document['header'], 'mapName': source['header']['mapName']}}
             if comparable == source:
@@ -79,6 +175,8 @@ class Dispatch:
                                (geometry['name'],)).fetchone():
                 raise ValueError('地图名称已存在，请为新版本另取名称')
             result = self._insert_map(document, geometry)
+            warehouse = self.map_warehouse(source_id) if allow_empty else None
+            self._map_metadata(result, geometry, warehouse, field_map=allow_empty, source_id=source_id)
             if use:
                 state = self.state()
                 state['preview_map_id'] = result['id']
@@ -276,9 +374,20 @@ class Dispatch:
     def map_snapshot(self):
         with self.lock:
             state = self.state()
-            maps = [{'id': row[0], 'name': row[1]} for row in self.db.execute(
-                'SELECT id,name FROM maps WHERE id NOT IN (SELECT id FROM archived_maps) ORDER BY id')]
-            return {'maps': maps, 'preview_map_id': state.get('preview_map_id', state['map_id'])}
+            maps = []
+            for map_id, name, warehouse, draft, version_no, created_at in self.db.execute('''
+                SELECT id, name, warehouse, scan_draft, version_no, created_at FROM maps
+                LEFT JOIN site_map_metadata ON map_id=id
+                WHERE id NOT IN (SELECT id FROM archived_maps) ORDER BY id
+            '''):
+                item = {'id': map_id, 'name': name, **map_resource_fields(map_id, version_no, created_at)}
+                if warehouse:
+                    item['warehouse'] = warehouse
+                if draft:
+                    item['scan_draft'] = True
+                maps.append(item)
+            preview = state.get('preview_map_id', state['map_id'])
+            return {'maps': maps, 'preview_map_id': preview if preview is not None else maps[0]['id'] if maps else None}
 
     def snapshot(self):
         with self.lock:

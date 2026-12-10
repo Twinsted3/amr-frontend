@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from common.vehicles import Vehicles
+from field.vehicles import GatewayVehicles
 from .sample_vehicle import SampleVehicle
 
 
@@ -14,7 +14,12 @@ SAMPLE_FILES = {
 }
 
 
-class SimVehicles(Vehicles):
+class SimVehicles(GatewayVehicles):
+    expected_profile = 'gazebo'
+
+    def __init__(self, dispatch, debug_targets=None, address_bindings=None):
+        super().__init__(dispatch, debug_targets, address_bindings=address_bindings)
+
     connection_modes = tuple(SAMPLE_FILES)
 
     def address(self, identity, body):

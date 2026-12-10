@@ -31,7 +31,7 @@ def curve(start, end, a, b):
     ]
 
 
-def parse_map(document):
+def parse_map(document, *, allow_empty=False):
     if not isinstance(document, dict) or not isinstance(document.get('header'), dict):
         raise ValueError('请选择带 header 的 SMAP 文件')
     name = document['header'].get('mapName')
@@ -43,9 +43,9 @@ def parse_map(document):
         if not isinstance(key, str) or not key.strip() or len(key) > 120 or key in stations:
             raise ValueError('站点名称缺失、过长或重复')
         stations[key] = point(entry.get('pos'))
-    if not stations:
-        raise ValueError('地图没有可用站点')
     background = [point(item) for item in list_field(document, 'normalPosList', 250000)]
+    if not stations and not (allow_empty and background):
+        raise ValueError('地图没有可用站点或扫描背景' if allow_empty else '地图没有可用站点')
     edges = []
     for entry in list_field(document, 'advancedCurveList', 20000):
         start, end = entry.get('startPos'), entry.get('endPos')

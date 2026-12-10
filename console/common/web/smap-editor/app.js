@@ -107,9 +107,9 @@ function bounds() {
   const h = map.header || {};
   let minX = h.minPos?.x ?? -1, minY = h.minPos?.y ?? -1;
   let maxX = h.maxPos?.x ?? 1, maxY = h.maxPos?.y ?? 1;
-  for (const p of points()) {
-    minX = Math.min(minX, p.pos.x); minY = Math.min(minY, p.pos.y);
-    maxX = Math.max(maxX, p.pos.x); maxY = Math.max(maxY, p.pos.y);
+  for (const pos of [...points().map(p => p.pos), ...(map.normalPosList || [])]) {
+    minX = Math.min(minX, pos.x); minY = Math.min(minY, pos.y);
+    maxX = Math.max(maxX, pos.x); maxY = Math.max(maxY, pos.y);
   }
   return {minX, minY, maxX, maxY};
 }
@@ -452,6 +452,11 @@ function renderAreas(){
   });
 }
 
+function mapRecordLabel(id, version) {
+  const label = `地图库记录 #${id}`;
+  return version ? `${label} · 资源版本 ${version}` : label;
+}
+
 async function save(use = false) {
   if (!versionedSave) {
     showToast("当前服务版本不支持版本保存，请重启控制台后刷新", true);
@@ -483,17 +488,18 @@ async function save(use = false) {
     const changedWhileSaving = JSON.stringify(map) !== pendingContent;
     map.header.mapName = result.name;
     editorMapId = result.id;
-    $("#filePath").textContent = `SMAP: ${result.name} · 地图库版本 #${result.id}`;
+    const recordLabel = mapRecordLabel(result.id, result.version);
+    $("#filePath").textContent = `SMAP: ${result.name}\n${recordLabel}`;
     if (changedWhileSaving) {
       markDirty();
-      showToast(`已保存版本 #${result.id}，仍有后续改动未保存`);
+      showToast(`已保存${recordLabel}，仍有后续改动未保存`);
       return;
     }
     dirty = false;
     $("#saveState").textContent = "已保存";
     $("#saveState").className = "status saved";
-    if (use) window.top.location.assign(result.map_id ? "/maps" : "/");
-    else showToast(`已保存为版本 #${result.id}：${result.name}`);
+    if (use) window.top.location.assign((result.map_id || result.preview_map_id) ? "/maps" : "/");
+    else showToast(`已保存${recordLabel}（${result.name}）`);
   } catch (error) {
     $("#saveState").textContent = "保存失败";
     $("#saveState").className = "status dirty";
@@ -526,4 +532,4 @@ canUseMap = data.can_use === true;
 $("#saveBtn").disabled = !versionedSave;
 $("#saveUseBtn").disabled = !versionedSave || !canUseMap;
 if (!versionedSave) showToast("当前服务版本较旧，请重启控制台后刷新", true);
-warehouseObstacles=data.warehouse_obstacles||[];slamBackground=data.slam_background||null;$("#toggleEntitiesBtn").hidden=!warehouseObstacles.length;if(slamBackground){slamImage=new Image();slamImage.onload=draw;slamImage.src=`${slamBackground.url}?v=${Date.now()}`;}$("#filePath").textContent=`SMAP: ${data.map_path}\n地图库版本: #${editorMapId}`;$("#saveState").textContent="已载入";$("#saveState").className="status saved";resize();fitView();updateStats();renderAreas();updateHistoryButtons();}catch(error){$("#saveState").textContent="载入失败";showToast(error.message,true);}})();
+warehouseObstacles=data.warehouse_obstacles||[];slamBackground=data.slam_background||null;$("#toggleEntitiesBtn").hidden=!warehouseObstacles.length;if(slamBackground){slamImage=new Image();slamImage.onload=draw;slamImage.src=`${slamBackground.url}?v=${Date.now()}`;}$("#filePath").textContent=`SMAP: ${data.map_path}\n${mapRecordLabel(editorMapId, data.version)}`;$("#saveState").textContent="已载入";$("#saveState").className="status saved";resize();fitView();updateStats();renderAreas();updateHistoryButtons();}catch(error){$("#saveState").textContent="载入失败";showToast(error.message,true);}})();

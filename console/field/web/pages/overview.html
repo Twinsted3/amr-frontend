@@ -1,0 +1,40 @@
+<div class="actions map-page-actions" data-heading-actions>
+  <a class="button" href="/maps">地图管理</a>
+  <a class="button" href="/vehicles">车辆管理</a>
+  <a id="edit-current-map" class="button primary" hidden>编辑预览版本</a>
+</div>
+<article class="panel map-panel overview-panel">
+  <div class="overview-map-head">
+    <div class="overview-map-name">
+      <h2>浏览器预览地图</h2>
+      <strong id="map-detail-name">—</strong>
+      <p id="map-caption" role="status">正在读取地图</p>
+    </div>
+    <dl class="overview-indicators">
+      <div><dt>当前生效地图</dt><dd id="field-active-map">—</dd></div>
+      <div><dt>调度车辆</dt><dd id="field-vehicle-id">—</dd></div>
+      <div><dt>数据来源</dt><dd id="field-source">正在读取</dd></div>
+    </dl>
+  </div>
+  <div class="canvas-wrap overview-map-canvas">
+    <canvas id="map-canvas" aria-label="浏览器预览地图"></canvas>
+    <div class="overview-zoom" role="group" aria-label="地图缩放">
+      <button id="zoom-in" type="button" aria-label="放大地图" title="放大地图">＋</button>
+      <button id="zoom-out" type="button" aria-label="缩小地图" title="缩小地图">−</button>
+    </div>
+    <div id="map-tip" hidden></div>
+  </div>
+  <div class="overview-map-footer">
+    <div class="overview-legend" aria-label="地图图例">
+      <span><i class="overview-key station" aria-hidden="true"></i>站点</span>
+      <span><i class="overview-key route" aria-hidden="true"></i>路径</span>
+      <span><i class="field-map-symbol ros" aria-hidden="true"></i>ROS 车辆及朝向</span>
+      <span><i class="field-map-symbol tcp" aria-hidden="true"></i>同名地图的 TCP 车况</span>
+    </div>
+    <span id="map-scale" class="overview-map-scale"></span>
+    <div class="overview-vehicle-state" aria-label="地图车辆状态">
+      <strong id="field-map-overlay-state">等待读取车况与地图版本</strong>
+      <span class="overview-vehicle-detail" id="field-map-overlay-detail"></span>
+    </div>
+  </div>
+</article>
