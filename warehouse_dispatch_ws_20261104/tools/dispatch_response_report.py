@@ -23,6 +23,8 @@ def summarize(paths):
     phases = defaultdict(Counter)
     last = 0
     for r in events:
+        if r.get('speculative'):
+            continue
         stage, t = r['stage'], r['mono_ns']
         last = max(last,t)
         if stage=='request_validated':
@@ -53,6 +55,7 @@ def summarize(paths):
                 if r.get('eta_s') is not None:
                     j['eta_s'] = r['eta_s']
                     j['assigned_model'] = r.get('model')
+                    j['seconds_per_unit'] = r.get('seconds_per_unit',1.)
         if stage=='completed':
             j.setdefault('complete_ns',t)
             j['complete_model'] = r.get('model')
@@ -60,7 +63,7 @@ def summarize(paths):
             phases[j['job']]['candidate_ms'] += (t-r['start_ns'])/1e6
             for reason,n in r['exclusions'].items():
                 j['reasons'][reason] = j['reasons'].get(reason,0)+n
-        if stage in ('sim_send','ros_send') and r.get('op') not in ('withdraw_order','stop','renew'):
+        if stage in ('sim_send','ros_send') and r.get('op') not in ('withdraw_order','hold_position','stop','renew'):
             tx = commits.get((r['process'],r['command']))
             if tx and 'output_ns' not in j:
                 j.update(output_ns=t, commit_ns=tx['ns'], revision=tx['revision'], command=r['command'],
@@ -75,6 +78,8 @@ def summarize(paths):
                 j[source+'_ms'] = (j[source+'_ns']-j['received_ns'])/1e6
         if 'output_ns' not in j:
             j['pending_ms']=(last-j['received_ns'])/1e6
+        if j.get('assigned_model') is not None and j.get('complete_model') is not None and 'eta_s' in j:
+            j['eta_error_s'] = (j['complete_model']-j['assigned_model'])*j['seconds_per_unit'] - j['eta_s']
         j.update(phases[j['job']])
     stats = {k:dist([j[k+'_ms'] for j in jobs.values() if k+'_ms' in j],1000)
              for k in ('plan','commit','output','receive','complete')}

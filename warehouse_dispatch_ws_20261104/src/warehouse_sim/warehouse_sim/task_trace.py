@@ -14,12 +14,13 @@ stream = open(path.replace('{pid}', str(os.getpid())), 'x', encoding='utf-8') if
 process = uuid.uuid4().hex
 lock = threading.Lock()
 candidate = ContextVar('candidate', default=None)
+speculative = ContextVar('speculative', default=False)
 
 
 def record(stage, **fields):
     global stream
     if stream:
-        row = dict(stage=stage, process=process, mono_ns=time.perf_counter_ns(),
+        row = dict(stage=stage, process=process, speculative=speculative.get(), mono_ns=time.perf_counter_ns(),
                    wall_ns=time.time_ns(), **fields)
         with lock:
             if stream:

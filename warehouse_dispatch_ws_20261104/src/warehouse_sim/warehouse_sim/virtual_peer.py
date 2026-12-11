@@ -49,7 +49,7 @@ class VirtualPeer:
                     soc=.9, localized=True, control='auto', safety='ready', fault=False, cargo_known=True,
                     cargo_id=state['cargo_id'], phase=state['phase'], retired=state['retired'],
                     origin_boot=active.get('boot'), stop_command_id=state.get('stop_id'), renew_id=state.get('renew_id'),
-                    starts=state['starts'], orders=state.get('orders', {}), order_receipt=state.get('order_receipt'),
+                    starts=state['starts'], station_hold=state.get('station_hold'), orders=state.get('orders', {}), order_receipt=state.get('order_receipt'),
                     **{k: active.get(k) for k in ('job','task_id','command_id','grant_id','generation')})
 
     def accept(self, envelope):
@@ -64,9 +64,18 @@ class VirtualPeer:
         if old:
             if command != old['body']:
                 raise ValueError('changed command payload')
-            if old['state'] != 'ACCEPTED' or command['op'] not in ('book_order','withdraw_order'):
+            if old['state'] != 'ACCEPTED' or command['op'] not in ('book_order','withdraw_order','hold_position'):
                 return False
         state = self.state
+        if command['op']=='hold_position':
+            if (state['active'] or state['phase']!='idle' or command['pose']!=list(state['pose'])
+                    or not isinstance(command['token'],str) or not command['token']
+                    or state.get('station_hold') not in (None,command['token'])):
+                raise ValueError('hold requires current stationary pose and matching authority')
+            self.store.accept(command)
+            state['station_hold'] = command['token']
+            self.store.transition(command['command_id'],'SUCCEEDED',metadata={'model':state})
+            return True
         if command['op'] in ('book_order','withdraw_order'):
             return self.accept_order(command)
         if command['op'] == 'renew':
@@ -93,6 +102,8 @@ class VirtualPeer:
         if (command['op'] not in ('segment','handling') or state['active']
                 or command['generation'] <= state['generation']):
             raise ValueError('conflicting execution or old authority')
+        if command.get('release_hold') != state.get('station_hold'):
+            raise ValueError('current station hold needs an explicit authorized release')
         orders = state.get('orders', {})
         ticket = command.get('ticket')
         if ticket and orders.get(ticket) != command['job'] and [ticket, command['job']] != state.get('current_order'):
@@ -108,6 +119,7 @@ class VirtualPeer:
         self.store.accept(command)
         if ticket:
             orders.pop(ticket, None)
+        state['station_hold'] = None
         state['current_order'] = [ticket, command['job']]
         state.update(active=command, phase='accepted', retired=False, stop_id=None, generation=command['generation'],
                      starts=state['starts']+1)

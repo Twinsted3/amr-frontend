@@ -443,6 +443,24 @@ class FleetExecution:
             if abs(math.remainder(sample.pose[2]-expected_pose[2], math.tau)) > .01:
                 self.hold(name, 'idle forklift orientation changed without a granted trajectory')
                 return
+        barrier = v.get('station_hold')
+        reported = msg.get('station_hold')
+        if barrier and grant and grant.get('release_hold') == barrier['token']:
+            if reported is not None:
+                self.hold(name,'motion receipt did not retire station hold')
+                return
+            v.pop('station_hold')
+        elif barrier:
+            if reported == barrier['token']:
+                barrier['confirmed'] = True
+                c = barrier['command']
+                acks.append((c['task_id'],'goal',c['command_id']))
+            elif reported is not None or barrier.get('confirmed'):
+                self.hold(name,'station hold inventory differs')
+                return
+        elif reported is not None:
+            self.hold(name,'foreign station hold')
+            return
         v.update(pose=list(sample.pose), safe=True, reason='', phase=phase, loaded=bool(sample.cargo_id))
         self.fleet.update(name, v['station'], sample.soc, self.clock())
         if job and job.state == 'RECONCILING':
@@ -471,7 +489,7 @@ class FleetExecution:
         if not arrival.confirms(ref, grant['grant_id'], grant['points'][-1]):
             self.hold(name, 'clearance pose or stop unconfirmed')
             return
-        v.update(station=grant['end'], grant=None, settled=grant['grant_id'])
+        v.update(station=grant['end'], grant=None, settled=grant['grant_id'], claim_ns=time.perf_counter_ns())
         self.fleet.update(name, v['station'], sample.soc, self.clock())
         self.event('grant_cleared', name, task_id=job.id, grant_id=grant['grant_id'], station=v['station'],
                    stopped=sample.stopped, pose=list(sample.pose), boot=v['boot'])
@@ -524,7 +542,7 @@ class FleetExecution:
             eligible = {j.id for j in (ranked+ranked)[cursor:cursor+4]}
             self.slice_cursor = cursor+4
         for intent in self.fleet.tick(now, feedback_unavailable=absent, supplied=supplied, eligible=eligible):
-            self.vehicles[intent['robot']]['intent'] = intent
+            self.vehicles[intent['robot']].update(intent=intent,intent_ns=time.perf_counter_ns())
 
     def revisit_plans(self, now, absent):
         window = PlanWindow(self.fleet, now, absent, self.fleet.rolling_policy)
@@ -888,7 +906,11 @@ class FleetExecution:
         current_edges = tuple(v.get('physical_blockers', ()))
         if current_edges != previous_edges:
             v['edge_changed_ns'] = time.perf_counter_ns()
-            self.event('physical_wait_changed', name, previous=previous_edges, blockers=current_edges)
+            # The new prefix cannot conflict before both its intent and the blocking claims exist.
+            appearance = max([v.get('intent_ns',0),v.get('claim_ns',0)] +
+                             [self.vehicles[n].get('claim_ns',0) for n in current_edges])
+            self.event('physical_wait_changed', name, previous=previous_edges, blockers=current_edges,
+                       appeared_ns=appearance, task_id=job.id)
             if current_edges and not step:
                 new_step = self.recovery_step(name, edges_changed=True)
                 if new_step:
@@ -897,7 +919,18 @@ class FleetExecution:
         if not passage:
             if step:
                 self.discard_recovery('next step blocked', name)
+            if current_edges and not v.get('station_hold'):
+                token, command_id = uid(), uid()
+                command = dict(op='hold_position', command_id=command_id, task_id=command_id, job=job.id,
+                               robot=name, boot=v['boot'], map_version=self.version, token=token, pose=list(v['pose']))
+                v['station_hold'] = dict(token=token, command=command, confirmed=False)
+            barrier = v.get('station_hold')
+            if barrier and not barrier['confirmed']:
+                return self.hold_command(name,barrier)
             return
+        barrier = v.get('station_hold')
+        if barrier and not barrier['confirmed']:
+            return self.hold_command(name,barrier)
         nodes, points, cells = list(passage.nodes), passage.points, passage.cells
         v['generation'] += 1
         ident = VehicleIdentity(name, self.map_name, str(v['boot']))
@@ -915,15 +948,26 @@ class FleetExecution:
                      control_seq=v['generation'], action=action, cargo_id=intent.get('cargo_id'),
                      resources=sorted(passage.resources), directions=self.authority.travel_directions(nodes),
                      recovery=self.group_for(name)['id'] if step else None)
+        if barrier:
+            grant['release_hold'] = barrier['token']
         if job.promise:
             grant['ticket'] = job.promise['ticket']
         self.renew_until[grant['grant_id']] = self.clock() + self.lease
         v['grant'] = {**grant, 'cells': sorted(cells)}
+        v['claim_ns'] = time.perf_counter_ns()
         if cells != passage.motion_cells:
             v['grant']['motion_cells'] = sorted(passage.motion_cells)
         self.event('grant_committed', name, task_id=job.id, grant_id=motion.grant_id, nodes=nodes,
                    cells=len(cells), generation=v['generation'], command_id=ref.command_id)
         return grant
+
+    def hold_command(self, name, barrier):
+        command = barrier['command']
+        if command['boot'] != self.vehicles[name]['boot']:
+            command_id = uid()
+            command = {**command,'boot':self.vehicles[name]['boot'],'task_id':command_id,'command_id':command_id}
+            barrier['command'] = command
+        return command
 
     def rejected(self, name, error):
         with self.lock:

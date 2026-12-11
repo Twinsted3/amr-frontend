@@ -16,6 +16,9 @@ class RollingPolicy:
     append_only: bool = False
     incremental_cost: bool = True
     adaptive_priority: bool = True
+    local_exchange: bool = False
+    cross_vehicle: bool = False
+    adaptive_depth: bool = False
 
     def __post_init__(self):
         if type(self.depth) is not int or not 1 <= self.depth <= 5:
@@ -122,7 +125,12 @@ class PlanWindow:
         fleet = self.fleet
         for name in names:
             chain = self.queues[name]
-            if len(chain) >= self.policy.depth:
+            limit = self.policy.depth
+            if self.policy.adaptive_depth and chain:
+                remaining = max(0., (chain[-1].plan['finish']-self.now)*self.scale)
+                if remaining > .5*self.policy.horizon_s or name in fleet.waiting_robots:
+                    limit = min(limit,2)
+            if len(chain) >= limit:
                 rejected['slot_full'] += 1
                 continue
             try:
@@ -178,6 +186,54 @@ class PlanWindow:
                        job.requested_robot in (None, name) and self.fleet.vehicle_fits(job, robot)),
                       key=lambda n: (lower(n), n))
 
+    def revise_suffixes(self, deadline):
+        def score(name, chain):
+            (travel,wait,energy,late,empty),eta = self.project(name,chain)
+            urgent = sum((times[1]-self.now)*self.scale for j,times in zip(chain,eta)
+                         if self.fleet.scheduling_priority(j,self.now)[0]<=2)
+            return travel + wait + energy*self.fleet.policy['battery_penalty_s'] + late + urgent, eta
+
+        def movable(job):
+            return not job.promise and (job.plan['start']-self.now)*self.scale>self.policy.freeze_s
+
+        attempts = 0
+        for name, chain in list(self.queues.items()):
+            if not chain or not movable(chain[-1]):
+                continue
+            alternatives = []
+            if self.policy.local_exchange and len(chain)>1 and movable(chain[-2]):
+                alternatives.append((name, chain[:-2]+[chain[-1],chain[-2]], None))
+            if self.policy.cross_vehicle:
+                for other in self.ranked(chain[-1])[:3]:
+                    if other!=name and len(self.queues[other])<self.policy.depth:
+                        alternatives.append((other,chain[:-1],self.queues[other]+[chain[-1]]))
+            for other, first, second in alternatives:
+                if attempts>=24 or time.perf_counter()>=deadline:
+                    return
+                attempts+=1
+                try:
+                    old,_ = score(name,chain)
+                    new,eta = score(name,first)
+                    if second is not None:
+                        before,_ = score(other,self.queues[other])
+                        after,other_eta = score(other,second)
+                        old,new=old+before,new+after
+                    if new+1. >= old:
+                        continue
+                except ValueError:
+                    continue
+                changes=[(name,chain,first,eta)]
+                if second is not None:
+                    changes.append((other,self.queues[other],second,other_eta))
+                for vehicle,original,revised,times in changes:
+                    original[:] = revised
+                    for i,(j,(start,end)) in enumerate(zip(revised,times)):
+                        if j.next_robot!=vehicle:
+                            self.fleet.book_next_vehicle(j,vehicle)
+                        j.plan.update(position=i,start=start,finish=end)
+                self.fleet.emit('mutable_plan_revised', robot=name, other=other, improvement_s=old-new)
+                break
+
     def allocate(self, jobs, deadline):
         ordered = sorted(jobs, key=lambda j:(self.fleet.scheduling_priority(j, self.now)[0], j.created, j.id))
         while ordered and time.perf_counter() < deadline:
@@ -229,5 +285,9 @@ def plan_jobs(fleet, jobs, now, absent, policy, budget_s=.25):
         for j in jobs:
             j.admission = dict(state='waiting', reasons={'dispatch_paused':1})
         return
-    PlanWindow(fleet, now, absent, policy).allocate(jobs, time.perf_counter()+budget_s)
+    window = PlanWindow(fleet, now, absent, policy)
+    deadline = time.perf_counter()+budget_s
+    window.allocate(jobs, deadline)
+    if policy.local_exchange or policy.cross_vehicle:
+        window.revise_suffixes(deadline)
 

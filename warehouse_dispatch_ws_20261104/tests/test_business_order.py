@@ -40,6 +40,29 @@ class BusinessOrders(unittest.TestCase):
         self.assertEqual(self.peers['v_1'].state['starts'], 2)
         self.assertEqual(self.peers['v_1'].state['orders'], {})
 
+    def test_peer_requires_station_barrier_release_on_fresh_motion(self):
+        self.service.request(dict(type='move',id='a',robot='v_1',goal='DROP_1'))
+        self.service.request(dict(type='move',id='b',robot='v_2',goal='DROP_0'))
+        self.cycle()
+        token=self.peers['v_2'].state.get('station_hold')
+        self.assertTrue(token)
+        for _ in range(30):
+            self.now+=.15
+            self.peers['v_1'].advance()
+            self.send('v_1')
+            self.peers['v_2'].advance()
+            for env in self.send('v_2',deliver=False):
+                if env['command']['op']=='segment':
+                    self.assertEqual(env['command']['release_hold'],token)
+                    altered=dict(env,command={k:v for k,v in env['command'].items() if k!='release_hold'})
+                    with self.assertRaises(ValueError):
+                        self.peers['v_2'].accept(altered)
+                    self.peers['v_2'].accept(env)
+                    self.assertIsNone(self.peers['v_2'].state['station_hold'])
+                    return
+                self.peers['v_2'].accept(env)
+        self.fail('no released segment')
+
     def test_active_pause_waits_for_clearance_before_resume(self):
         self.service.request(dict(id='carry',type='transport',robot='v_1',pickup='HOME_0',dropoff='DROP_0'))
         self.service.request(dict(operation='confirm_stock',id='carry',station='HOME_0'))

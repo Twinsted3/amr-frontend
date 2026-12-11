@@ -4,6 +4,7 @@ import multiprocessing
 import pickle
 import time
 
+from warehouse_sim import task_trace as trace
 from warehouse_sim.fleet_core import Fleet
 from warehouse_sim.rolling_plan import plan_jobs, queues
 
@@ -20,7 +21,11 @@ def calculate(snapshot, ids, now, absent):
     fleet = object.__new__(Fleet)
     fleet.__dict__.update(pickle.loads(snapshot), graph=_graph, events=[])
     started = time.perf_counter_ns()
-    plan_jobs(fleet, [fleet.jobs[k] for k in ids], now, absent, fleet.rolling_policy, .09)
+    token = trace.speculative.set(True)
+    try:
+        plan_jobs(fleet, [fleet.jobs[k] for k in ids], now, absent, fleet.rolling_policy, .09)
+    finally:
+        trace.speculative.reset(token)
     placements = {j.id:(j.next_robot,j.plan,j.admission) for j in fleet.jobs.values()
                   if j.state=='QUEUED' and (j.plan or j.id in ids)}
     return placements, time.perf_counter_ns()-started
@@ -70,15 +75,19 @@ class PlanWorker:
         for key,(name, plan, admission) in placements.items():
             j = fleet.jobs.get(key)
             current = (j.request_fingerprint,j.priority,j.state,j.next_robot) if j else None
-            valid[key] = current == self.inputs[key] and (j.kind!='transport' or key in supplied) if j else False
+            valid[key] = bool(j and current == self.inputs[key] and (j.kind!='transport' or key in supplied))
             if name and (not valid[key] or self.vehicles[name]!=vehicle_version(fleet,name,chains[name],absent)):
                 changed.add(name)
+        cross = {key for key,(name,_,_) in placements.items() if self.inputs[key][3] not in (None,name)}
+        if cross and (changed or not all(valid.values())):
+            self.rejected += len(cross)
+            return
         for key,(name, plan, admission) in placements.items():
             if name in changed or not valid[key]:
                 self.rejected += 1
                 continue
             j = fleet.jobs[key]
-            if name and not j.next_robot:
+            if name and name!=j.next_robot:
                 fleet.book_next_vehicle(j,name)
             j.plan, j.admission = plan, admission
         fleet.emit('plan_worker_finished', compute_ns=compute_ns, discarded_vehicles=sorted(changed))

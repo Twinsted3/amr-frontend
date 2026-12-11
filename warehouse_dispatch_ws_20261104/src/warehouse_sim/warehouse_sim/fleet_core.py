@@ -132,6 +132,8 @@ class Fleet:
 
     def scheduling_priority(self, job, now):
         robot = self.robots.get(job.requested_robot)
+        if self.rolling_policy and not self.rolling_policy.adaptive_priority and job.kind in ('move','standby','transport'):
+            return {100:2,0:3,-100:4}[job.priority], '固定业务优先级'
         tier, reason = priority(job, now, self.policy, robot.soc if robot else None)
         deadline = job.requirements.get('deadline_s')
         if self.rolling_policy and self.rolling_policy.adaptive_priority and tier > 2:
