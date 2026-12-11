@@ -83,7 +83,7 @@ def summarize(paths):
                     # Capture this handoff at the receipt rather than the pre-publication bookkeeping span.
                     j.update(output_ns=t,receive_ns=t,commit_ns=tx['ns'],revision=tx['revision'],
                              command=sent['command'],robot=r['robot'],output_kind='simulated_handoff')
-        if stage=='ros_send' and r.get('op') not in ('withdraw_order','hold_position','stop','renew'):
+        if stage=='ros_send' and r.get('op') in ('segment','handling','book_order'):
             tx = commits.get((r['process'],r['command']))
             if tx and 'output_ns' not in j:
                 j.update(output_ns=t, commit_ns=tx['ns'], revision=tx['revision'], command=r['command'],

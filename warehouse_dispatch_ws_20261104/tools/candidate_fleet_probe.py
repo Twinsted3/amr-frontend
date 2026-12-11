@@ -167,7 +167,7 @@ def verify_ledger(path):
     return dict(grants=checks, matched_outbox_inbox=len(commands), open_grants=len(active))
 
 
-def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False, read_load=False, rolling=False):
+def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False, read_load=False, rolling=False, restart_orders=False):
     from warehouse_sim.candidate_ros import isolated_domain, publish, qos, unpack
     import rclpy
     from rclpy.node import Node
@@ -285,7 +285,16 @@ def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False
             api(dict(operation='submit_batch',tasks=later))
             wait('withdraw_in_inbox', lambda s:s['jobs']['withdraw']['commitment']=='accepted')
             api(dict(operation='cancel',id='withdraw'))
-            wait('withdraw_confirmed',state_is('withdraw','CANCELLED'))
+            before = wait('withdraw_confirmed',state_is('withdraw','CANCELLED'))
+            if restart_orders:
+                accepted = [key for key,j in before['jobs'].items()
+                            if j['state']=='QUEUED' and j['commitment']=='accepted']
+                assert accepted, 'restart must interrupt an accepted, unstarted order'
+                crash('server')
+                launch('server')
+                wait('restored_order_inventory', lambda s: all(
+                    s['jobs'].get(key,{}).get('commitment')=='accepted' or
+                    s['jobs'].get(key,{}).get('state') in ('EXECUTING','DONE') for key in accepted))
             final=wait('all_other_orders_done',lambda s:all(j['state']=='DONE' for k,j in s['jobs'].items() if k!='withdraw'),timeout=50)
             return dict(passed=True,nodes=nodes,port=port,transitions=transitions)
         if forklift:
@@ -415,12 +424,15 @@ if __name__ == '__main__':
     parser.add_argument('--read-load', action='store_true', help='concurrent HTTP snapshot reader, 25 ms between replies')
     parser.add_argument('--forklift', action='store_true', help='two independent peers, asymmetric loaded and reverse geometry')
     parser.add_argument('--rolling', action='store_true', help='four busy vehicles, future orders, withdrawal and serial delivery')
+    parser.add_argument('--restart-orders', action='store_true', help='restart with accepted future orders during --rolling')
     args = parser.parse_args()
+    if args.restart_orders and not args.rolling:
+        parser.error('--restart-orders requires --rolling')
     path = args.new_directory.resolve()
     profile = (prepare_forklift(path) if args.forklift else prepare_traffic(path) if args.traffic
                else prepare(path, count=args.roster_smoke or (4 if args.rolling else 2)))
     if not args.prepare_only:
-        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None, traffic=args.traffic, forklift=args.forklift, read_load=args.read_load, rolling=args.rolling)
+        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None, traffic=args.traffic, forklift=args.forklift, read_load=args.read_load, rolling=args.rolling, restart_orders=args.restart_orders)
         result['ledger'] = verify_ledger(path)
         (path/'result.json').write_text(json.dumps({k:v for k,v in result.items() if k != 'transitions'}, indent=2))
         print('PASS', path, flush=True)

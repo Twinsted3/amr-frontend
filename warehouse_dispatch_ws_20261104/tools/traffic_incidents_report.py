@@ -7,7 +7,7 @@ import sqlite3
 from dispatch_response_report import dist
 
 
-def report(scene, paths):
+def report(scene, paths, cycle_origin='unknown'):
     db = scene/'console.db.ledger'
     if not db.is_file():
         db=scene/'authority.db'
@@ -19,7 +19,10 @@ def report(scene, paths):
     if (scene/'authority.db').is_file():
         for out in json.loads((scene/'result.json').read_text())['outputs']:
             tx.setdefault(out['command'],out['output_ns'])
-    received={r['command']:r['mono_ns'] for r in rows if r['stage']=='peer_accept'}
+    received={}
+    for r in sorted(rows,key=lambda e:e['mono_ns']):
+        if r['stage']=='peer_accept':
+            received.setdefault(r['command'],r['mono_ns'])
     commit={}
     for r in sorted(rows,key=lambda e:e['mono_ns']):
         if r['stage']=='commit':
@@ -38,13 +41,17 @@ def report(scene, paths):
                 if prior.get('robot') not in members:
                     continue
                 if prior['event']==('physical_wait_changed' if g3 else 'grant_wait'):
-                    edges[prior['robot']]=prior
+                    if prior.get('blockers'):
+                        edges[prior['robot']]=prior
+                    else:
+                        edges.pop(prior['robot'],None)
                 elif prior['event']=='grant_committed':
                     edges.pop(prior['robot'],None)
             closure=max((x['mono_ns'] for x in edges.values()),default=None) if members<=edges.keys() else None
             outputs=[(t,c) for t,c in issued if t>=e['mono_ns'] and c.get('recovery')==e['incident']]
             incident=dict(id=e['incident'],members=sorted(members),appeared_ns=closure,
-                          detected_ns=e['mono_ns'],kind='closed_wait_cycle',injected=True,
+                          detected_ns=e['mono_ns'],kind='closed_wait_cycle',origin=cycle_origin,
+                          injected={'injected':True,'natural':False,'unknown':None}[cycle_origin],
                           recovered=any(x['event']=='traffic_recovery_clear' and x.get('incident')==e['incident']
                                         and x.get('remaining')==0 for x in events))
             cycles.append(incident)
@@ -80,6 +87,7 @@ if __name__=='__main__':
     parser.add_argument('scene',type=Path)
     parser.add_argument('output',type=Path)
     parser.add_argument('traces',type=Path,nargs='+')
+    parser.add_argument('--cycle-origin',choices=('injected','natural','unknown'),default='unknown')
     args=parser.parse_args()
-    args.output.write_text(json.dumps(report(args.scene.resolve(),args.traces),indent=2),encoding='utf-8')
+    args.output.write_text(json.dumps(report(args.scene.resolve(),args.traces,args.cycle_origin),indent=2),encoding='utf-8')
 

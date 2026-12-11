@@ -15,7 +15,7 @@ sys.path[:0]=[str(W/'tools'),str(W/'src/warehouse_sim'),str(ROOT/'console'),str(
 from shared_fleet_acceptance import api, console, peak_rss_mib
 
 
-def run(server, impaired):
+def run(server, impaired, max_ticks=160):
     engine=server.fleet.execution
     names=list(engine.positions)
     for i,name in enumerate(names):
@@ -56,7 +56,7 @@ def run(server, impaired):
                             plans=len(reply['assignments']),admission=reply.get('admission',{})))
         if wave==0:
             server.fleet.step()
-    for _ in range(160):
+    for _ in range(max_ticks):
         if all(engine.fleet.jobs[k].state=='DONE' for k in sent_at):
             break
         server.fleet.step()
@@ -64,6 +64,14 @@ def run(server, impaired):
                          pending=sum(engine.fleet.jobs[k].state=='QUEUED' for k in sent_at)))
     jobs={k:dict(state=engine.fleet.jobs[k].state,reason=engine.fleet.jobs[k].reason,
                  vehicle=engine.fleet.jobs[k].robot,admission=engine.fleet.jobs[k].admission) for k in sent_at}
+    for key, entry in jobs.items():
+        job = engine.fleet.jobs[key]
+        if job.state != 'DONE':
+            name = job.robot
+            wait = engine.waiting.get(name, {})
+            entry.update(goals=list(job.goals), station=engine.positions.get(name),
+                         blockers=sorted(wait.get('blockers', ())), traffic_reason=wait.get('reason'),
+                         exclusions=dict(Counter(job.exclusions.values())))
     return dict(legal=len(jobs),initial_busy=initial_busy,impaired=impaired,requests=replies,ticks=engine.tick,
                 states=dict(Counter(j['state'] for j in jobs.values())),jobs=jobs,load=rows,
                 overlap_cells=engine.overlap_cells,peak_rss_mib=peak_rss_mib())
@@ -73,7 +81,10 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output',type=Path)
     parser.add_argument('--impaired',action='store_true')
+    parser.add_argument('--ticks', type=int, default=160, help='observation window after the three waves')
     opt=parser.parse_args()
+    if opt.ticks < 1:
+        parser.error('--ticks must be positive')
     with tempfile.TemporaryDirectory() as td, console(100,Path(td)) as server:
-        result=run(server,opt.impaired)
+        result=run(server,opt.impaired,opt.ticks)
     opt.output.write_text(json.dumps(result,indent=2,ensure_ascii=False),encoding='utf-8')
