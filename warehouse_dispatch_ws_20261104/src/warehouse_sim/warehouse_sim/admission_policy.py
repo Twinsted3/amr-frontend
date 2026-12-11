@@ -79,13 +79,16 @@ def parking_for_idle_workstations(fleet, positions, homes, unavailable, *, block
         if (station not in demand or name in unavailable or name in waiting_for_parking or robot.job
                 or robot.blocked or robot.dispatch_state != 'enabled' or robot.soc is None or robot.soc < fleet.low_soc):
             continue
-        forbidden = frozenset(closed) | fleet.dispatch_closed_edges
+        forbidden = frozenset(closed)
         if name in blocked_idle and blocked_route:
             forbidden = forbidden | blocked_route(name)
         reachable = []
         for bay in sorted(options):
             try:
-                _, distance = fleet.graph.bid_route(station, bay, forbidden)
+                if forbidden:
+                    _, distance = fleet.graph.bid_route(station, bay, forbidden | fleet.dispatch_closed_edges)
+                else:
+                    distance = fleet.dispatch_distance(station, bay)
             except ValueError:
                 continue
             reachable.append((distance, bay))
