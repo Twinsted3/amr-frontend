@@ -141,6 +141,7 @@ class FleetExecution:
         return self.clock() - self.last_seen.get(name, -math.inf) <= self.freshness and self.vehicles[name]['safe']
 
     def request(self, data, received_ns=None):
+        received_ns = received_ns if received_ns is not None else time.perf_counter_ns()
         with self.lock:
             now = self.clock()
             if data.get('operation') == 'renew':
@@ -180,6 +181,8 @@ class FleetExecution:
                     cargo = self.core.traffic['cargo']
                     if cargo.get(job.id) is None and job.state == 'QUEUED':
                         cargo[job.id] = job.goals[0]
+                        self.plan([job],now)
+                        self.last_plan = -math.inf
                         self.fleet.emit('stock_confirmed', task_id=job.id, station=job.goals[0])
                     elif cargo.get(job.id) != job.goals[0]:
                         raise ValueError('stock report conflicts with existing ownership or task state')
@@ -260,8 +263,6 @@ class FleetExecution:
                 keys = [item['id'] for item in items]
                 if len(keys) != len(set(keys)):
                     raise ValueError('duplicate task in batch')
-                if trace.stream:
-                    trace.record('request_validated', jobs=keys, received_ns=received_ns or time.perf_counter_ns())
                 def submit():
                     new = []
                     for item in items:
@@ -276,6 +277,8 @@ class FleetExecution:
                         self.plan(new, now)
                     return None, [], []
                 self.core.apply(submit)
+                if trace.stream:
+                    trace.record('request_validated', jobs=keys, received_ns=received_ns)
                 if batch:
                     return dict(state='accepted', tasks=[self.order_status(k) for k in keys])
                 job = self.fleet.jobs[keys[0]]
@@ -620,19 +623,58 @@ class FleetExecution:
         station, yaw = v['station'], v['pose'][2]
         active = self.fleet.jobs.get(self.fleet.robots[name].job)
         closed = self.fleet.dispatch_closed_edges
+        robot = self.fleet.robots[name]
+        _,_,empty_rate,loaded_rate,_ = self.fleet.vehicle_costs(robot)
+        soc = robot.soc
+        grant = v['grant']
+        if grant:
+            soc -= self.authority.length(grant['nodes'])*(loaded_rate if v.get('loaded') else empty_rate)
+            station, yaw = grant['end'], grant['points'][-1][2]
+
+        def certified_leg(start, heading, goal, loaded):
+            if start==goal:
+                return 0.,heading
+            for route in self.authority.routes(start,goal,heading,loaded,closed):
+                origin, angle, segment = start, heading, [start]
+                try:
+                    for node in route[1:]:
+                        segment.append(node)
+                        if node in self.stops:
+                            pose = pose_at(self.graph,origin)
+                            pose[2] = angle
+                            passage = self.authority.passage(segment,pose,loaded)
+                            origin,angle,segment = node,passage.points[-1][2],[node]
+                    if origin==goal:
+                        return self.authority.length(route),angle
+                except RouteError:
+                    continue
+            raise RouteError('no certified stop-to-stop route for the business order')
+
         for job in ([active] if active else []) + list(chain):
+            if soc < self.fleet.low_soc:
+                raise ValueError('energy')
             for i, goal in enumerate(self.fleet.remaining_stops(job)):
                 loaded = job.loaded or job.kind=='transport' and i>0
-                route = self.authority.routes(station, goal, yaw, loaded, closed)[0]
-                segment = [station]
-                for node in route[1:]:
-                    segment.append(node)
-                    if node in self.stops:
-                        pose = pose_at(self.graph, station)
-                        pose[2] = yaw
-                        passage = self.authority.passage(segment, pose, loaded)
-                        station, yaw = node, passage.points[-1][2]
-                        segment = [station]
+                distance,yaw = certified_leg(station,yaw,goal,loaded)
+                soc -= distance*(loaded_rate if loaded else empty_rate)
+                station = goal
+            if job is active:
+                continue
+            for bay in self.stops:
+                if not bay.startswith('CP_') or not self.fleet.charger_compatible(bay,robot):
+                    continue
+                profile = self.fleet.charger_profile(bay)
+                status = self.fleet.charger_observation(bay,self.clock())
+                if profile.feedback_required and (status is None or status.state=='unavailable'):
+                    continue
+                try:
+                    escape,_ = certified_leg(station,yaw,bay,False)
+                except RouteError:
+                    continue
+                if soc-escape*empty_rate >= max(self.fleet.policy['reserve_soc'],profile.min_arrival_soc):
+                    break
+            else:
+                raise ValueError('no geometry- and energy-feasible return to charger')
 
     def occupied(self, name):
         v = self.vehicles[name]

@@ -309,7 +309,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/field/fleet/tasks' and getattr(self.server, 'candidate', None):
                 try:
-                    self.reply(self.server.candidate.request(body, received_ns))
+                    result = self.server.candidate.request(body, received_ns)
+                    bridge = getattr(self.server,'candidate_bridge',None)
+                    if bridge:
+                        bridge.business_changed(result)
+                    self.reply(result)
                 except (KeyError, TypeError, AttributeError) as error:
                     raise ValueError('任务缺少有效字段') from error
                 except RuntimeError as error:

@@ -64,6 +64,14 @@ class CandidateBridge:
             if publisher.get_subscription_count():
                 self.prompt(name)
 
+    def business_changed(self, result):
+        # Wake only affected sessions. The peer must still answer a new challenge.
+        targets = {item.get('reserved') or item.get('robot')
+                   for item in result.get('tasks',[result])}
+        for name in sorted(targets - {None}):
+            if name in self.transmit:
+                self.prompt(name)
+
     def prompt(self, name):
         with self.service.lock:
             pending = self.service.challenges.get(name)

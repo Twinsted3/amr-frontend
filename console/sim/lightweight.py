@@ -407,8 +407,6 @@ class LightweightFleet:
                 if operation == 'recover_execution':
                     raise ValueError('请在原仿真会话查看故障记录')
                 tasks = request.get('tasks', [request] if operation is None else [])
-                if trace.stream and tasks:
-                    trace.record('request_validated', jobs=[item['id'] for item in tasks], received_ns=received_ns, model=engine.tick)
                 validated = [request['task']] if operation == 'update' else tasks
                 for task in validated:
                     goals = [task[key] for key in ('pickup', 'dropoff', 'goal') if key in task]
@@ -427,6 +425,7 @@ class LightweightFleet:
                                        feedback_unavailable=engine.feedback_unavailable)
                 committed_ns = time.perf_counter_ns()
                 if trace.stream and tasks:
+                    trace.record('request_validated', jobs=[item['id'] for item in tasks], received_ns=received_ns, model=engine.tick)
                     trace.record('enqueued', jobs=[item['id'] for item in tasks], model=engine.tick,
                                  admissions={item['id']: engine.fleet.jobs[item['id']].admission for item in tasks})
                 assignments = {}

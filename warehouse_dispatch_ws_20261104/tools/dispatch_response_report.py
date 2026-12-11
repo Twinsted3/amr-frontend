@@ -21,16 +21,24 @@ def summarize(paths):
     events.sort(key=lambda r:r['mono_ns'])
     jobs, commits, accepts = {}, {}, {}
     phases = defaultdict(Counter)
+    simulated = {}
+    for r in events:
+        if r['stage']=='request_validated':
+            for key in r['jobs']:
+                j=jobs.setdefault(key,dict(job=key,received_ns=r['received_ns'],received_model=r.get('model'),
+                                           reasons={},outside_window=0,submissions=0))
+                j['received_ns'] = min(j['received_ns'],r['received_ns'])
+                j['submissions'] += 1
     last = 0
     for r in events:
         if r.get('speculative'):
             continue
         stage, t = r['stage'], r['mono_ns']
         last = max(last,t)
-        if stage=='request_validated':
-            for key in r['jobs']:
-                jobs.setdefault(key, dict(job=key, received_ns=r['received_ns'], received_model=r.get('model'),
-                                          reasons={}, outside_window=0))
+        if stage in ('match','pre_match'):
+            for key in r.get('jobs',[]):
+                if key in jobs and 'output_ns' not in jobs[key]:
+                    phases[key]['shared_solve_ms'] += (t-r['start_ns'])/1e6
         if stage=='commit':
             for command in r['commands']:
                 commits.setdefault((r['process'],command),dict(ns=t,revision=r['revision']))
@@ -44,11 +52,12 @@ def summarize(paths):
             for key,a in r['admissions'].items():
                 if key in jobs:
                     jobs[key]['reasons'].update(a.get('reasons',{}))
-        j = jobs.get(r.get('job'))
+        j = jobs.get(r.get('job') or r.get('task_id'))
         if j is None:
             continue
         if stage in ('next_vehicle_reserved','assigned'):
             j.setdefault('plan_ns',t)
+            j.setdefault('planned_robot',r['robot'])
             if stage=='assigned':
                 j['active_robot'] = r['robot']
                 j.setdefault('assigned_ns',t)
@@ -63,13 +72,24 @@ def summarize(paths):
             phases[j['job']]['candidate_ms'] += (t-r['start_ns'])/1e6
             for reason,n in r['exclusions'].items():
                 j['reasons'][reason] = j['reasons'].get(reason,0)+n
-        if stage in ('sim_send','ros_send') and r.get('op') not in ('withdraw_order','hold_position','stop','renew'):
+        if stage=='sim_send':
+            simulated[(r['process'],j['job'])]=r
+        if stage=='sim_command_received':
+            sent=simulated.pop((r['process'],j['job']),None)
+            if sent and 'output_ns' not in j:
+                tx=commits.get((r['process'],sent['command']))
+                if tx:
+                    # The integrated executor has accepted the command into its real pending queue.
+                    # Capture this handoff at the receipt rather than the pre-publication bookkeeping span.
+                    j.update(output_ns=t,receive_ns=t,commit_ns=tx['ns'],revision=tx['revision'],
+                             command=sent['command'],robot=r['robot'],output_kind='simulated_handoff')
+        if stage=='ros_send' and r.get('op') not in ('withdraw_order','hold_position','stop','renew'):
             tx = commits.get((r['process'],r['command']))
             if tx and 'output_ns' not in j:
                 j.update(output_ns=t, commit_ns=tx['ns'], revision=tx['revision'], command=r['command'],
                          robot=r.get('robot') or j.get('active_robot'), output_kind=r.get('op',stage))
-        if stage=='sim_command_received' and 'output_ns' in j:
-            j.setdefault('receive_ns',t)
+        if stage=='order_committed':
+            j.setdefault('future_ticket',r.get('ticket'))
     for j in jobs.values():
         if j.get('command') in accepts:
             j['receive_ns'] = accepts[j['command']]
@@ -85,7 +105,7 @@ def summarize(paths):
              for k in ('plan','commit','output','receive','complete')}
     n = len(jobs)
     within = sum(j.get('output_ms',math.inf)<=1000 for j in jobs.values())
-    return dict(legal_tasks=n, within_1s=within, fraction_within_1s=within/n if n else None,
+    return dict(legal_tasks=n, repeat_submissions=sum(j['submissions']-1 for j in jobs.values()), within_1s=within, fraction_within_1s=within/n if n else None,
                 not_output=n-stats['output']['n'], stats_ms=stats, tasks=list(jobs.values()))
 
 
