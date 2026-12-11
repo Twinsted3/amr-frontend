@@ -51,15 +51,26 @@ def next_window(fleet, pending, positions, zones, now, *, limit=96, window_slack
     return allowed
 
 
-def parking_for_idle_workstations(fleet, positions, homes, unavailable):
+def parking_for_idle_workstations(fleet, positions, homes, unavailable, *, blocked_idle=(), closed=(), now=None):
     """Offer nearby parking to an idle truck physically blocking queued work."""
     demand = {station for job in fleet.jobs.values() if job.kind == 'transport'
               and job.state in ('QUEUED', 'EXECUTING', 'NEXT_LEG', 'HANDLING')
               for station in fleet.remaining_stops(job)}
+    if now is not None:
+        demand.update(j.goals[-1] for j in fleet.jobs.values() if j.kind in ('move','standby')
+                      and j.state=='QUEUED' and now-j.created>=10 and j.goals)
+    for name in blocked_idle:
+        demand.add(positions[name])
     reserved = set(positions.values()) | set(fleet.destinations) | demand
+    if blocked_idle:
+        reserved.update(j.goals[-1] for j in fleet.jobs.values() if j.state in ('QUEUED','EXECUTING') and j.goals)
     waiting_for_parking = {job.requested_robot for job in fleet.jobs.values()
                            if job.kind == 'return' and job.state == 'QUEUED'}
     options = {station for station in homes.values() if station.startswith(('HOME_', 'PP_'))} - reserved
+    if blocked_idle:
+        options.update(n for n in fleet.graph.stations if n.startswith(('PP_', 'RING_PARK_')) and n not in reserved)
+    if closed:
+        options.difference_update(n for n in options.copy() if not any((p,n) not in closed for p,_ in fleet.graph.incoming(n)))
     parking = {}
     for name, station in positions.items():
         robot = fleet.robots[name]
@@ -67,9 +78,9 @@ def parking_for_idle_workstations(fleet, positions, homes, unavailable):
                 or robot.blocked or robot.dispatch_state != 'enabled' or robot.soc is None or robot.soc < fleet.low_soc):
             continue
         reachable = []
-        for bay in options:
+        for bay in sorted(options):
             try:
-                distance = fleet.dispatch_distance(station, bay)
+                _, distance = fleet.graph.bid_route(station, bay, frozenset(closed) | fleet.dispatch_closed_edges)
             except ValueError:
                 continue
             reachable.append((distance, bay))

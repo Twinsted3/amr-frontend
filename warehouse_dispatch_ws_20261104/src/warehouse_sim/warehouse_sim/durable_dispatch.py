@@ -61,6 +61,7 @@ class Journal:
         return (row[0], json.loads(row[1])) if row else (0, None)
 
     def commit(self, revision, state, commands=(), events=(), acknowledgements=(), uncertain=False):
+        encode_started=time.perf_counter_ns() if trace.stream else None
         body = json.dumps(state, allow_nan=False, separators=(',', ':'))
         encoded = [(c['command_id'], c['task_id'], next((k for k in ('cancel','pause','resume') if c.get(k)),'goal'),
                     json.dumps(c, allow_nan=False), time.time(), time.time()) for c in commands]
@@ -95,7 +96,8 @@ class Journal:
             self.db.execute('ROLLBACK')
             raise
         if trace.stream:
-            trace.record('sql_commit', revision=revision+1, start_ns=sql_started)
+            trace.record('sql_commit', revision=revision+1, start_ns=sql_started,
+                         encode_ns=sql_started-encode_started,bytes=len(body.encode('utf8')))
         return revision+1
 
     def published(self, command_id):
@@ -234,26 +236,48 @@ class DurableDispatch:
                          commands=[c['command_id'] for c in commands])
         self.event_cursor = len(self.fleet.events)
 
-    def apply(self, action, *, fresh_admission=None, preserve_completed=False):
+    def apply(self, action, *, fresh_admission=None, preserve_completed=False, append_candidate=False):
         if self.failed:
             raise DurabilityError('storage fault latched; new dispatch disabled')
+        backup_started=time.perf_counter_ns() if trace.stream else None
         footprint = self.fleet.reserved_cells
         # The lightweight executor provides an immutable footprint snapshot.
         immutable = {id(footprint): footprint} if isinstance(footprint, frozenset) else {}
         if preserve_completed:
             # Tick and route feedback only read completed history. Failed jobs can still transfer.
             immutable.update((id(j), j) for j in self.fleet.jobs.values() if j.state=='DONE')
+            # These diagnostics are replaced on a new bid/assignment, never edited during feedback.
+            for job in self.fleet.jobs.values():
+                for value in (job.bids,job.exclusions,job.allocation,job.requirements):
+                    immutable[id(value)]=value
+            for vehicle in self.traffic.get('vehicles',{}).values():
+                grant=vehicle.get('grant') or {}
+                for field in ('cells','nodes','points','resources'):
+                    if field in grant:
+                        immutable[id(grant[field])]=grant[field]
         # New submissions and their provisional slots mutate only those new jobs.
         # Existing tasks and vehicle ownership are untouched by this action.
         before = (copy.deepcopy({k:v for k,v in self.fleet.__dict__.items() if k not in ('graph', 'events')}, immutable)
                   if fresh_admission is None else {})
+        if append_candidate:
+            # Candidate submission can insert into existing soft queues and add new cargo keys.
+            # It cannot change an existing vehicle, movement, road claim, or cargo location.
+            previous_plans = {k:copy.deepcopy(j) for k,j in self.fleet.jobs.items()
+                              if j.state=='QUEUED' and j.next_robot}
         previous_events = len(self.fleet.events)
-        traffic_before, fenced_before = copy.deepcopy(self.traffic), self.fenced
+        traffic_before, fenced_before = (self.traffic if append_candidate else copy.deepcopy(self.traffic,immutable)), self.fenced
+        def restore_append():
+            if append_candidate:
+                self.fleet.jobs.update(previous_plans)
+                for key in fresh_admission:
+                    self.traffic['cargo'].pop(key,None)
         identities_before=dict(self.adapter_ids)
         holds_before, edges_before = self.regional_holds, self.regional_edges
         recheck_before = self.regional_recheck
         resume_before = self.resume_hold
         try:
+            if trace.stream:
+                trace.record('owner_rollback_snapshot',start_ns=backup_started,append_candidate=append_candidate)
             result, commands, acknowledgements = action()
             for c in commands:
                 c.setdefault('command_id',uuid.uuid4().hex)
@@ -262,6 +286,7 @@ class DurableDispatch:
             # Events have become durable; ROS delivery is a separate operation.
             return result, commands
         except (ValueError, KeyError, TypeError):
+            restore_append()
             for identity in fresh_admission or ():
                 self.fleet.jobs.pop(identity, None)
             for k,v in before.items():setattr(self.fleet,k,v)
@@ -273,6 +298,7 @@ class DurableDispatch:
             self.resume_hold = resume_before
             raise
         except Exception as error:
+            restore_append()
             for identity in fresh_admission or ():
                 self.fleet.jobs.pop(identity, None)
             for k,v in before.items():setattr(self.fleet,k,v)
@@ -445,10 +471,10 @@ class DurableDispatch:
             else:
                 self.fleet.release_unused_workstations(job)
 
-    def queue_returns(self,homes,now, *, charging_only=False):
+    def queue_returns(self,homes,now, *, charging_only=False, clearance=False):
         if self.fenced:return
         available_homes = {name: station for name, station in homes.items() if name not in self.regional_holds}
-        plans=self.fleet.return_plan(available_homes, charging_only=charging_only)
+        plans=self.fleet.return_plan(available_homes, charging_only=charging_only, clearance=clearance)
         if plans:self.apply(lambda:(self.fleet.queue_returns(plans,now),[],[]))
 
     def configure_charger_profiles(self, profiles):

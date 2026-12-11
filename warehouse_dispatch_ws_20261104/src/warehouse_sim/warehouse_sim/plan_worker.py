@@ -45,6 +45,8 @@ class PlanWorker:
     def __init__(self, graph):
         self.pool = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'),
                                         initializer=initialize, initargs=(graph,))
+        # Spawn and install the immutable map during ordinary service initialization.
+        self.pool.submit(int,0)
         self.pending = None
         self.rejected = 0
 
@@ -53,17 +55,25 @@ class PlanWorker:
                j.kind in ('move','transport','standby')]
         if self.pending or not ids or fleet.dispatch_paused:
             return
+        began=time.perf_counter_ns()
         state = {k:v for k,v in vars(fleet).items() if k not in ('graph','events','jobs')}
         state['jobs'] = {k:j for k,j in fleet.jobs.items() if j.state not in ('DONE','FAILED','CANCELLED')}
         chains = queues(fleet)
         self.vehicles = {name:vehicle_version(fleet,name,chains[name],absent) for name in fleet.robots}
         self.inputs = {k:(j.request_fingerprint,j.priority,j.state,j.next_robot) for k,j in state['jobs'].items()}
         self.policy_version = fleet.policy_revision, fleet.dispatch_closed_edges
-        self.pending = self.pool.submit(calculate,pickle.dumps(state),ids,now,absent)
+        snapshot_at=time.perf_counter_ns()
+        payload=pickle.dumps(state)
+        serialized_at=time.perf_counter_ns()
+        self.pending = self.pool.submit(calculate,payload,ids,now,absent)
+        if trace.stream:
+            trace.record('worker_snapshot',start_ns=began,copy_ns=snapshot_at-began,
+                         serialize_ns=serialized_at-snapshot_at,bytes=len(payload),jobs=ids)
 
     def collect(self, fleet, absent, supplied):
         if not self.pending or not self.pending.done():
             return
+        review_at=time.perf_counter_ns()
         future, self.pending = self.pending, None
         placements, compute_ns = future.result()
         if fleet.dispatch_paused or self.policy_version != (fleet.policy_revision,fleet.dispatch_closed_edges):
@@ -90,6 +100,8 @@ class PlanWorker:
             if name and name!=j.next_robot:
                 fleet.book_next_vehicle(j,name)
             j.plan, j.admission = plan, admission
+        if trace.stream:
+            trace.record('worker_review',start_ns=review_at,compute_ns=compute_ns,discarded=len(changed))
         fleet.emit('plan_worker_finished', compute_ns=compute_ns, discarded_vehicles=sorted(changed))
 
     def close(self):

@@ -65,6 +65,23 @@ def summarize(paths):
                     j['eta_s'] = r['eta_s']
                     j['assigned_model'] = r.get('model')
                     j['seconds_per_unit'] = r.get('seconds_per_unit',1.)
+        if stage=='legal_profile':
+            j.update(priority=r['priority'],kind=r['kind'],roster_fits=r['roster_fits'])
+        if stage=='order_eligible' and r.get('at_request'):
+            j.setdefault('eligible_at_request_ns',t)
+        if stage=='plan_eta' and 'chain_forecast' not in j:
+            j['chain_forecast']=dict(raw=r['raw_finish'],adjusted=r['forecast_finish'],scale=r['scale'])
+        if stage=='assigned' and r.get('raw_eta_s') is not None:
+            j['raw_eta_s']=r['raw_eta_s']
+        if stage=='sim_order_delivery' and r['op']=='book_order' and 'output_ns' not in j:
+            tx=commits.get((r['process'],r['command']))
+            if tx and tx['ns']<=r['output_ns']<=r['receive_ns']:
+                j.update(output_ns=r['output_ns'],receive_ns=r['receive_ns'],commit_ns=tx['ns'],
+                         revision=tx['revision'],command=r['command'],robot=r['robot'],output_kind='book_order')
+        if stage=='sim_motion_grant' or stage=='ros_send' and r.get('op')=='segment':
+            j.setdefault('motion_ns',t)
+        if stage=='sim_command_received':
+            j.setdefault('active_handoff_ns',t)
         if stage=='completed':
             j.setdefault('complete_ns',t)
             j['complete_model'] = r.get('model')
@@ -93,16 +110,23 @@ def summarize(paths):
     for j in jobs.values():
         if j.get('command') in accepts:
             j['receive_ns'] = accepts[j['command']]
-        for source in ('plan','commit','output','receive','complete'):
+        for source in ('plan','commit','output','receive','complete','active_handoff','motion'):
             if source+'_ns' in j:
                 j[source+'_ms'] = (j[source+'_ns']-j['received_ns'])/1e6
         if 'output_ns' not in j:
             j['pending_ms']=(last-j['received_ns'])/1e6
         if j.get('assigned_model') is not None and j.get('complete_model') is not None and 'eta_s' in j:
-            j['eta_error_s'] = (j['complete_model']-j['assigned_model'])*j['seconds_per_unit'] - j['eta_s']
+            elapsed=(j['complete_model']-j['assigned_model'])*j['seconds_per_unit']
+            j['eta_error_s'] = elapsed - j['eta_s']
+            if 'raw_eta_s' in j:
+                j['raw_eta_error_s']=elapsed-j['raw_eta_s']
+        if j.get('complete_model') is not None and 'chain_forecast' in j:
+            forecast=j['chain_forecast']
+            for field in ('raw','adjusted'):
+                j['chain_'+field+'_error_s']=(j['complete_model']-forecast[field])*forecast['scale']
         j.update(phases[j['job']])
     stats = {k:dist([j[k+'_ms'] for j in jobs.values() if k+'_ms' in j],1000)
-             for k in ('plan','commit','output','receive','complete')}
+             for k in ('plan','commit','output','receive','complete','active_handoff','motion')}
     n = len(jobs)
     within = sum(j.get('output_ms',math.inf)<=1000 for j in jobs.values())
     return dict(legal_tasks=n, repeat_submissions=sum(j['submissions']-1 for j in jobs.values()), within_1s=within, fraction_within_1s=within/n if n else None,

@@ -18,6 +18,7 @@ from warehouse_sim.durable_dispatch import DurabilityError, DurableDispatch
 from warehouse_sim.fleet_core import Fleet, Job, Robot
 from warehouse_sim.layout import HEIGHT, WIDTH, obstacle_rectangles
 from warehouse_sim.lightweight_execution import LightweightExecution
+from warehouse_sim.sim_orders import SimOrders
 from warehouse_sim.route_graph import RouteGraph, occupied_cells
 from warehouse_sim.shared_warehouse import ScenarioConditions, shared_warehouse
 from warehouse_sim.cross_warehouse import cross_warehouse, prepare_forklifts
@@ -28,6 +29,11 @@ from sim.fleet import OPERATIONS
 
 TERMINAL = frozenset({'DONE', 'FAILED', 'CANCELLED'})
 SOURCE = 'LIVE_LIGHTWEIGHT_SIMULATION'
+
+
+def job_with_ticket(engine,key):
+    job = engine.fleet.jobs.get(key)
+    return engine.orders and job and job.state=='QUEUED' and job.promise
 
 
 class CheckpointDispatch(DurableDispatch):
@@ -118,11 +124,17 @@ class LightweightFleet:
             raise ValueError(str(error)) from error
         try:
             self.execution = LightweightExecution(service, positions, stops)
+            if size:
+                stock = {j['id']:j['pickup'] for batch in self.batches for j in batch if j['type']=='transport'}
+                self.execution.orders = SimOrders(self.execution, str(service.journal.path)+'.orders',stock,
+                                                 self.prepare_checkpoint if self.resume_db else None)
             if size and benchmark_seed is None:
                 self.conditions = ScenarioConditions(self.execution)
             checkpoint = getattr(service, 'restored_runtime', None)
             if checkpoint:
                 self.execution.restore_checkpoint(checkpoint['execution'])
+                if self.execution.orders:
+                    self.execution.orders.check_restored(checkpoint['execution'].get('inbox_identity'))
                 if self.conditions:
                     self.conditions.bay_open_at = checkpoint['bay_open_at']
             else:
@@ -131,6 +143,8 @@ class LightweightFleet:
                 for robot, station in self.execution.positions.items():
                     service.fleet.update(robot, station, self.execution.soc[robot], self.execution.tick)
         except Exception:
+            if getattr(getattr(self,'execution',None),'orders',None):
+                self.execution.orders.box.db.close()
             service.close()
             raise
         if background:
@@ -201,14 +215,16 @@ class LightweightFleet:
             if self.resume_db is not None:
                 self.save_checkpoint()
 
-    def save_checkpoint(self):
+    def prepare_checkpoint(self):
         engine = self.execution
         engine.service.traffic['clean_sim_checkpoint'] = {
             'revision': engine.service.revision + 1,
             'execution': engine.checkpoint(),
             'bay_open_at': self.conditions.bay_open_at if self.conditions else None,
         }
-        engine.service.checkpoint()
+    def save_checkpoint(self):
+        self.prepare_checkpoint()
+        self.execution.service.checkpoint()
 
     def close(self):
         self.stop.set()
@@ -220,6 +236,8 @@ class LightweightFleet:
                 if self.resume_db is not None and not (self.failure or engine.service.failed):
                     self.save_checkpoint()
             finally:
+                if engine.orders:
+                    engine.orders.box.db.close()
                 engine.service.close()
 
     def check_idle(self):
@@ -311,6 +329,9 @@ class LightweightFleet:
             # A single executor lock covers admissions, both map pointers and traffic.
             old.fleet.graph = graph
             old.fleet.reserved_cells = frozenset()
+            if old.orders:
+                candidate.orders = old.orders
+                candidate.orders.engine = candidate
             self.execution = candidate
             self.map_id = map_id
             self.session = uuid.uuid4().hex
@@ -404,6 +425,12 @@ class LightweightFleet:
                     job = engine.fleet.jobs.get(request.get('id'))
                     if job and job.robot and job.state not in {'CHARGING', *TERMINAL}:
                         raise ValueError('轻量仿真中请等待该任务到站完成后再操作')
+                if operation in ('cancel','update','pause') and job_with_ticket(engine,request.get('id')):
+                    job = engine.fleet.jobs[request['id']]
+                    if operation!='cancel':
+                        raise ValueError('请先撤回已承诺的后续任务')
+                    engine.orders.withdraw(job, cancel=True)
+                    return 200,{'event':'request_accepted','task_ids':[job.id],'state':job.state,'assignments':{}}
                 if operation == 'recover_execution':
                     raise ValueError('请在原仿真会话查看故障记录')
                 tasks = request.get('tasks', [request] if operation is None else [])
@@ -428,6 +455,13 @@ class LightweightFleet:
                     trace.record('request_validated', jobs=[item['id'] for item in tasks], received_ns=received_ns, model=engine.tick)
                     trace.record('enqueued', jobs=[item['id'] for item in tasks], model=engine.tick,
                                  admissions={item['id']: engine.fleet.jobs[item['id']].admission for item in tasks})
+                if engine.orders and new_ids:
+                    engine.orders.refresh(new_ids)
+                if trace.stream and tasks:
+                    for item in tasks:
+                        j=engine.fleet.jobs[item['id']]
+                        trace.record('legal_profile',job=j.id,priority=j.priority,kind=j.kind,model=engine.tick,
+                                     roster_fits=any(engine.fleet.vehicle_fits(j,r) for r in engine.fleet.robots.values()))
                 assignments = {}
                 admission = {}
                 for task in tasks if operation is None or engine.rolling_admission else ():

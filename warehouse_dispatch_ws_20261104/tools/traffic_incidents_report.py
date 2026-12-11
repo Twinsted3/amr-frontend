@@ -23,6 +23,10 @@ def report(scene, paths, cycle_origin='unknown'):
     for r in sorted(rows,key=lambda e:e['mono_ns']):
         if r['stage']=='peer_accept':
             received.setdefault(r['command'],r['mono_ns'])
+    if (scene/'authority.db').is_file():
+        for out in json.loads((scene/'result.json').read_text())['outputs']:
+            if out.get('receive_ns'):
+                received.setdefault(out['command'],out['receive_ns'])
     commit={}
     for r in sorted(rows,key=lambda e:e['mono_ns']):
         if r['stage']=='commit':

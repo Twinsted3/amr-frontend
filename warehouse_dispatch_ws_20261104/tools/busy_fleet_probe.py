@@ -15,7 +15,7 @@ sys.path[:0]=[str(W/'tools'),str(W/'src/warehouse_sim'),str(ROOT/'console'),str(
 from shared_fleet_acceptance import api, console, peak_rss_mib
 
 
-def run(server, impaired, max_ticks=160):
+def run(server, impaired, max_ticks=160, drain_ticks=0):
     engine=server.fleet.execution
     names=list(engine.positions)
     for i,name in enumerate(names):
@@ -56,7 +56,10 @@ def run(server, impaired, max_ticks=160):
                             plans=len(reply['assignments']),admission=reply.get('admission',{})))
         if wave==0:
             server.fleet.step()
-    for _ in range(max_ticks):
+    window_states = None
+    for step in range(max_ticks+drain_ticks):
+        if step==max_ticks:
+            window_states=dict(Counter(engine.fleet.jobs[k].state for k in sent_at))
         if all(engine.fleet.jobs[k].state=='DONE' for k in sent_at):
             break
         server.fleet.step()
@@ -71,8 +74,14 @@ def run(server, impaired, max_ticks=160):
             wait = engine.waiting.get(name, {})
             entry.update(goals=list(job.goals), station=engine.positions.get(name),
                          blockers=sorted(wait.get('blockers', ())), traffic_reason=wait.get('reason'),
-                         exclusions=dict(Counter(job.exclusions.values())))
-    return dict(legal=len(jobs),initial_busy=initial_busy,impaired=impaired,requests=replies,ticks=engine.tick,
+                         exclusions=dict(Counter(job.exclusions.values())),planned_vehicle=job.next_robot,
+                         promise=job.promise.get('state'),priority=job.priority,
+                         destination_owner=engine.fleet.destinations.get(job.goals[-1]),
+                         occupants=[n for n,p in engine.positions.items() if p==job.goals[-1]])
+    vehicles={n:dict(station=r.station,soc=r.soc,dispatch=r.dispatch_state,job=r.job,blocked=r.blocked,
+                     waiting=engine.waiting.get(n)) for n,r in engine.fleet.robots.items()}
+    return dict(window_states=window_states or dict(Counter(j['state'] for j in jobs.values())),
+                vehicles=vehicles,legal=len(jobs),initial_busy=initial_busy,impaired=impaired,requests=replies,ticks=engine.tick,
                 states=dict(Counter(j['state'] for j in jobs.values())),jobs=jobs,load=rows,
                 overlap_cells=engine.overlap_cells,peak_rss_mib=peak_rss_mib())
 
@@ -82,9 +91,10 @@ if __name__=='__main__':
     parser.add_argument('output',type=Path)
     parser.add_argument('--impaired',action='store_true')
     parser.add_argument('--ticks', type=int, default=160, help='observation window after the three waves')
+    parser.add_argument('--drain-ticks', type=int, default=0, help='additional ticks after recording the original window')
     opt=parser.parse_args()
-    if opt.ticks < 1:
+    if opt.ticks < 1 or opt.drain_ticks < 0:
         parser.error('--ticks must be positive')
     with tempfile.TemporaryDirectory() as td, console(100,Path(td)) as server:
-        result=run(server,opt.impaired,opt.ticks)
+        result=run(server,opt.impaired,opt.ticks,opt.drain_ticks)
     opt.output.write_text(json.dumps(result,indent=2,ensure_ascii=False),encoding='utf-8')

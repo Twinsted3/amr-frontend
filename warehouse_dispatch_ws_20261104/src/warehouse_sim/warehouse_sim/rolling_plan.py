@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import math
 import time
 
+from warehouse_sim import task_trace as trace
 from warehouse_sim.assignment import match_jobs
 
 
@@ -160,6 +161,9 @@ class PlanWindow:
                              region=distance/fleet.vehicle_costs(fleet.robots[name])[0] + min(30.,float(demand)))
                 cost = (weights['travel']*dt + weights['congestion']*dw + weights['energy']*parts['energy']
                         + dl + parts['balance'] + parts['switch'] + .05*parts['region'])
+                if self.fleet.eta_profile=='freight-20s':
+                    # A cheap insertion behind a long busy prefix still delays this order.
+                    cost += .20*max(0.,(eta[index][0]-self.now)*self.scale)
                 if not self.policy.incremental_cost:
                     cost = (eta[index][1] - self.now)*self.scale
                 # Prefer a smaller urgent completion time among viable insertion points.
@@ -183,7 +187,8 @@ class PlanWindow:
             pos = self.fleet.graph.stations[anchor]['pos']
             return math.hypot(point['x']-pos['x'], point['y']-pos['y']) / self.fleet.vehicle_costs(robot)[0]
         return sorted((name for name, robot in self.fleet.robots.items() if
-                       job.requested_robot in (None, name) and self.fleet.vehicle_fits(job, robot)),
+                       job.requested_robot in (None, name) and self.fleet.vehicle_fits(job, robot) and
+                       self.fleet.graph.component.get(robot.station)==self.fleet.graph.component.get(self.fleet.remaining_stops(job)[0])),
                       key=lambda n: (lower(n), n))
 
     def revise_suffixes(self, deadline):
@@ -269,8 +274,19 @@ class PlanWindow:
                 self.fleet.book_next_vehicle(j, name)
                 j.admission = dict(state='planned', mode='rolling', reasons=dict(reasons[j.id]))
                 j.plan = dict(components_s=bid['parts'], cost=bid['cost'])
+                residual = 0.
+                current = self.fleet.jobs.get(self.fleet.robots[name].job)
+                if current:
+                    base_s=self.origin(name)[2]
+                    residual=self.fleet.calibrated_eta(current,base_s)-base_s
                 for i, (member, (start, end)) in enumerate(zip(chain, bid['eta'])):
-                    member.plan.update(position=i, start=start, finish=end)
+                    leg_s = (end-start)*self.scale
+                    residual += self.fleet.calibrated_eta(member,leg_s)-leg_s
+                    forecast = end + residual/self.scale
+                    member.plan.update(position=i,start=start,finish=end,forecast_finish=forecast)
+                    if trace.stream:
+                        trace.record('plan_eta',job=member.id,robot=name,model=self.now,
+                                     raw_finish=end,forecast_finish=forecast,scale=self.scale)
                 self.baselines.pop(name, None)
             ordered = retry + ordered
         for job in ordered:

@@ -6,6 +6,7 @@ import time
 import uuid
 
 from warehouse_sim import task_trace as trace
+from warehouse_sim.business_orders import inventory_after
 from warehouse_sim.execution_store import ExecutionStore
 from warehouse_sim.fleet_execution import candidate_graph, pose_at
 from warehouse_sim.vehicle_contract import AuthorizedMotion, ExecutionRef, VehicleIdentity
@@ -130,25 +131,9 @@ class VirtualPeer:
 
     def accept_order(self, command):
         state = self.state
-        ticket, job = command['ticket'], command['job']
-        if not all(isinstance(value, str) and value for value in (ticket, job)):
-            raise ValueError('invalid business order identity')
-        orders = dict(state.get('orders', {}))
-        retired = set(state.get('withdrawn_orders', ()))
-        if command['op'] == 'book_order':
-            if (ticket in retired or orders.get(ticket, job) != job or
-                    any(t != ticket and other == job for t, other in orders.items()) or
-                    len(orders) >= 5 and ticket not in orders or
-                    not command.get('stops') or command['kind'] not in ('move','standby','transport')):
-                raise ValueError('conflicting, obsolete or invalid future business order')
-            orders[ticket] = job
-        else:
-            if state.get('current_order') == [ticket, job] or orders.get(ticket, job) != job:
-                raise ValueError('cannot withdraw an activated or foreign order')
-            orders.pop(ticket, None)
-            retired.add(ticket)
+        changes = inventory_after(state, command)
         self.store.accept(command)
-        state.update(orders=orders, withdrawn_orders=sorted(retired), order_receipt=command['command_id'])
+        state.update(changes)
         self.store.transition(command['command_id'], 'SUCCEEDED', metadata={'model': state})
         return True
 

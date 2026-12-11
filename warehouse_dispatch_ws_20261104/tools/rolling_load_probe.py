@@ -39,30 +39,53 @@ def profile_at(path):
     return p
 
 
-def exercise(path, intensity):
+def exercise(path, intensity, event_delivery=False):
     profile = profile_at(path)
     service = FleetExecution(profile,path/'authority.db')
     peers = {n:VirtualPeer(n, profile,path/(n+'.db')) for n in service.homes}
     callbacks, outputs, failures = [], [], []
+    # Same post-commit notifications as the ROS bridge; round-robin work is still serviced.
+    wake_lock=threading.Lock()
+    ready_traffic,ready_orders={},{}
+    def notify(queue,names):
+        with wake_lock:
+            for name in sorted(names):
+                queue[name]=None
+    def priority_peer():
+        with wake_lock:
+            for queue in (ready_traffic,ready_orders):
+                if queue:
+                    first=next(iter(queue))
+                    del queue[first]
+                    return first
     def exchange(n):
         peer = peers[n]
         peer.advance()
         started = time.perf_counter_ns()
         msg = peer.query(service.query(n))
+        before=service.recovery_heads() if event_delivery else set()
         envelopes = service.observe(n, msg, started)
+        if event_delivery:
+            notify(ready_traffic,{name for _,name,_ in service.recovery_heads()-before})
         for e in envelopes:
             c = e['command']
             sent = time.perf_counter_ns()
-            peer.accept(e)
+            accepted=peer.accept(e)
+            received=time.perf_counter_ns()
+            if event_delivery and accepted and c['op']=='hold_position':
+                notify(ready_traffic,[n])
             with service.lock:
                 service.core.published(c)
-            outputs.append(dict(job=c['job'], robot=n, op=c['op'], command=c['command_id'], output_ns=sent))
+            outputs.append(dict(job=c['job'], robot=n, op=c['op'], command=c['command_id'], output_ns=sent,receive_ns=received if accepted else None))
         callbacks.append(dict(robot=n, begin_ns=started, end_ns=time.perf_counter_ns()))
     def order(key, n, goal):
         body = dict(id=key,type='move',goal=goal)
         if n:
             body['robot'] = n
-        return service.request(body,time.perf_counter_ns())
+        result=service.request(body,time.perf_counter_ns())
+        if event_delivery:
+            notify(ready_orders,service.business_targets(result))
+        return result
     def submit():
         try:
             for i in range(5,101):
@@ -90,6 +113,10 @@ def exercise(path, intensity):
                 if peer.state['active']:
                     peer.advance()
             for n in ('v_1','v_2',*(f'v_{5+(index-5+j)%96}' for j in range(8))):
+                if event_delivery:
+                    priority=priority_peer()
+                    if priority and priority!=n:
+                        exchange(priority)
                 exchange(n)
             index = 5 + (index-5+8)%96
             if not thread.is_alive() and all(service.fleet.jobs[k].state=='DONE' for k in ('swap-a','swap-b')):
@@ -100,7 +127,7 @@ def exercise(path, intensity):
         thread.join()
         events = [e for e in service.fleet.events if e['event'] in ('traffic_cycle','physical_wait_changed','grant_wait','grant_committed','traffic_recovery_plan')]
         jobs = {k:dict(state=j.state,robot=j.robot,reason=j.reason or j.admission) for k,j in service.fleet.jobs.items()}
-        result = dict(vehicles=len(peers),dds_sessions=0, interval_s=intensity,
+        result = dict(vehicles=len(peers),dds_sessions=0, interval_s=intensity, event_delivery=event_delivery,
                       swaps_done=all(jobs[k]['state']=='DONE' for k in ('swap-a','swap-b')),
                       worker_errors=failures,callbacks=callbacks, outputs=outputs,events=events,jobs=jobs)
         (path/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
@@ -117,6 +144,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory',type=Path)
     parser.add_argument('--interval',type=float,default=0.)
+    parser.add_argument('--event-delivery',action='store_true',help='also service real committed-order and traffic wakeups, with ordinary callbacks interleaved')
     opts = parser.parse_args()
-    raise SystemExit(not exercise(opts.directory, opts.interval))
+    raise SystemExit(not exercise(opts.directory, opts.interval, opts.event_delivery))
 

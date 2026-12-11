@@ -150,6 +150,7 @@ def configure_forklift_profiles(fleet):
 def prepare_forklifts(execution, *, optimized=True):
     configure_forklift_profiles(execution.fleet)
     execution.rolling_admission = True
+    execution.fleet.eta_profile = 'freight-20s'
     initial_soc = {f'SIM-{number:03d}': (.12, .15, .18, .23)[step % 4]
                    for step, number in enumerate(INITIAL_LOW)}
     # The preceding shift has already brought eight depleted trucks to the

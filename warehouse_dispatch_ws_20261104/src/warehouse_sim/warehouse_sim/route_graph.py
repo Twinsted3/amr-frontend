@@ -188,6 +188,23 @@ class RouteGraph:
                     self.reverse_edges.add(key)
             self.adj[a].append((b, length))
             self._reverse[b].append((a, length))
+        self.component = {}
+        self.component_chargers = {}
+        for start in self.stations:
+            if start in self.component:
+                continue
+            stack = [start]
+            self.component[start] = start
+            chargers = []
+            while stack:
+                node = stack.pop()
+                if node.startswith('CP_'):
+                    chargers.append(node)
+                for other, _ in self.adj[node] + self._reverse[node]:
+                    if other not in self.component:
+                        self.component[other] = start
+                        stack.append(other)
+            self.component_chargers[start] = tuple(sorted(chargers))
 
     @staticmethod
     def positive_length(number):

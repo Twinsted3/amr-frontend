@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 
+from warehouse_sim.business_orders import order_command
 from warehouse_sim.durable_dispatch import DurableDispatch
 from warehouse_sim.fleet_core import Fleet
 from warehouse_sim.rolling_plan import PlanWindow, RollingPolicy, queues
@@ -119,6 +120,7 @@ class FleetExecution:
         self.rejections = {}
         self.decision_serial = 0
         self.renew_until = {}
+        self.occupancy_cache = {}
 
     @property
     def vehicles(self):
@@ -142,7 +144,10 @@ class FleetExecution:
 
     def request(self, data, received_ns=None):
         received_ns = received_ns if received_ns is not None else time.perf_counter_ns()
+        queued = time.perf_counter_ns()
         with self.lock:
+            if trace.stream:
+                trace.record('request_lock',start_ns=queued,jobs=[item.get('id') for item in data.get('tasks',[data])])
             now = self.clock()
             if data.get('operation') == 'renew':
                 name = data.get('robot')
@@ -276,7 +281,7 @@ class FleetExecution:
                     if new:
                         self.plan(new, now)
                     return None, [], []
-                self.core.apply(submit)
+                self.core.apply(submit, fresh_admission=set(keys)-self.fleet.jobs.keys(), append_candidate=True)
                 if trace.stream:
                     trace.record('request_validated', jobs=keys, received_ns=received_ns)
                 if batch:
@@ -285,6 +290,15 @@ class FleetExecution:
             else:
                 raise ValueError('unknown candidate operation')
             return self.order_status(job.id)
+
+    def recovery_heads(self):
+        with self.lock:
+            return {(r['id'],r['steps'][0]['robot'],len(r['steps']))
+                    for r in self.core.traffic.get('recoveries',{}).values() if r['steps']}
+
+    @staticmethod
+    def business_targets(result):
+        return {item.get('reserved') or item.get('robot') for item in result.get('tasks',[result])} - {None}
 
     def order_status(self, key):
         j = self.fleet.jobs[key]
@@ -309,6 +323,11 @@ class FleetExecution:
         # A small batch pinned to known vehicles has no fleet-wide candidate search.
         # It can progress while a large speculative match is pending or starting up.
         pinned = len(jobs)<=12 and all(j.requested_robot for j in jobs)
+        if self.plan_worker and not pinned and len(jobs)==1:
+            j=jobs[0]
+            component=self.graph.component[self.fleet.remaining_stops(j)[0]]
+            # A disconnected region with a single possible vehicle needs no global CPU round trip.
+            pinned=sum(self.graph.component.get(r.station)==component for r in self.fleet.robots.values())==1
         if self.plan_worker and not pinned:
             self.plan_worker.start(self.fleet, jobs, now, absent)
         else:
@@ -371,9 +390,16 @@ class FleetExecution:
                         self.core.fenced = False
                         self.fleet.dispatch_paused = self.core.resume_hold
                         self.event('server_reconciled', name)
-                    if not self.core.fenced:
+                    urgent_traffic = v.get('blockers') or self.core.traffic.get('recoveries')
+                    due = now - getattr(self,'last_activation',-math.inf) >= .1
+                    ready_here = not self.fleet.robots[name].job and any(
+                        j.next_robot==name and j.state=='QUEUED' for j in self.fleet.jobs.values())
+                    activation_due = (not self.plan_worker or ready_here
+                                      or now-getattr(self,'last_activation',-math.inf)>=.025)
+                    if not self.core.fenced and activation_due and (not urgent_traffic or not v.get('intent') or due):
+                        self.last_activation = now
                         began = time.perf_counter_ns()
-                        self.schedule(now)
+                        self.schedule(now, preferred=name)
                         self.schedule_ns = time.perf_counter_ns() - began
                 commands = []
                 if self.fresh(name) and not self.core.fenced:
@@ -519,7 +545,7 @@ class FleetExecution:
         self.fleet.fail(job, job.cancel_reason, cancelled=True)
         v.update(cancel=False, intent=None, blockers=[], waiting_for=None, forecast=None)
 
-    def schedule(self, now):
+    def schedule(self, now, preferred=None):
         absent = {name for name in self.homes if not self.fresh(name)}
         positions = {n: v['pose'] for n, v in self.vehicles.items() if n not in absent and not v['grant']}
         self.fleet.clear_departed_workstations(positions)
@@ -542,8 +568,11 @@ class FleetExecution:
                             key=lambda j:(self.fleet.scheduling_priority(j, now)[0],j.created,j.id))
             # Rotate equal-priority blocked heads so independent vehicles keep receiving work.
             cursor = getattr(self,'slice_cursor',0) % len(ranked)
-            eligible = {j.id for j in (ranked+ranked)[cursor:cursor+4]}
-            self.slice_cursor = cursor+4
+            rotated=(ranked+ranked)[cursor:cursor+len(ranked)]
+            here = next((j for j in ranked if j.next_robot==preferred),None)
+            batch=([here] if here else [])+[j for j in rotated if j is not here]
+            eligible={j.id for j in batch[:4]}
+            self.slice_cursor=cursor+(3 if here else 4)
         for intent in self.fleet.tick(now, feedback_unavailable=absent, supplied=supplied, eligible=eligible):
             self.vehicles[intent['robot']].update(intent=intent,intent_ns=time.perf_counter_ns())
 
@@ -611,10 +640,8 @@ class FleetExecution:
             op = 'withdraw_order' if p['state']=='withdrawing' else 'book_order'
             old = p.get('command', {})
             if old.get('boot') != self.vehicles[name]['boot'] or old.get('op') != op:
-                identity = uid()
-                p['command'] = dict(op=op, command_id=identity, task_id=identity, job=job.id,
-                                    robot=name, boot=self.vehicles[name]['boot'], map_version=self.version,
-                                    ticket=p['ticket'], kind=job.kind, stops=list(self.fleet.remaining_stops(job)))
+                p['command'] = order_command(job, name, self.vehicles[name]['boot'], self.version,
+                                             op, self.fleet.remaining_stops(job))
             return p['command']
         return None
 
@@ -661,7 +688,8 @@ class FleetExecution:
             if job is active:
                 continue
             for bay in self.stops:
-                if not bay.startswith('CP_') or not self.fleet.charger_compatible(bay,robot):
+                if (not bay.startswith('CP_') or self.graph.component.get(bay)!=self.graph.component.get(station)
+                        or not self.fleet.charger_compatible(bay,robot)):
                     continue
                 profile = self.fleet.charger_profile(bay)
                 status = self.fleet.charger_observation(bay,self.clock())
@@ -679,12 +707,21 @@ class FleetExecution:
     def occupied(self, name):
         v = self.vehicles[name]
         grant = v['grant']
+        loaded = v.get('loaded',False) or not self.fresh(name)
+        pose_key = None if grant else (v['station'],tuple(v['pose']),loaded)
+        cached = self.occupancy_cache.get(name)
+        if cached and cached[0] is grant and cached[1]==pose_key:
+            return cached[2]
         if grant:
-            return set(map(tuple, grant['cells'])), frozenset(grant.get('resources', self.authority.claims(tuple(grant['nodes']))))
-        resources = self.authority.claims((v['station'],))
-        parked = self.authority.parked(v['pose'], v.get('loaded', False) or not self.fresh(name))
-        resources |= self.authority.spatial_claims(parked)
-        return self.authority.guard(parked, resources), resources
+            cells=frozenset(map(tuple,grant['cells']))
+            resources=(frozenset(grant['resources']) if 'resources' in grant else self.authority.claims(tuple(grant['nodes'])))
+        else:
+            parked=self.authority.parked(v['pose'],loaded)
+            resources=self.authority.claims((v['station'],)) | self.authority.spatial_claims(parked)
+            cells=self.authority.guard(parked,resources)
+        result=frozenset(cells),frozenset(resources)
+        self.occupancy_cache[name]=(grant,pose_key,result)
+        return result
 
     def queue_rank(self, key, direction, name, now):
         since = self.vehicles[name].get('wait_since', now)

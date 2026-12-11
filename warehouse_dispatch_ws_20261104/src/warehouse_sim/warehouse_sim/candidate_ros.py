@@ -69,8 +69,7 @@ class CandidateBridge:
 
     def business_changed(self, result):
         # Wake only affected sessions. The peer must still answer a new challenge.
-        targets = {item.get('reserved') or item.get('robot')
-                   for item in result.get('tasks',[result])}
+        targets = self.service.business_targets(result)
         with self.business_lock:
             self.business_targets.update(name for name in targets if name in self.transmit)
         self.business_guard.trigger()
@@ -98,10 +97,10 @@ class CandidateBridge:
                     self.prompt(name)
                 return
             with self.service.lock:
-                previously_ready = self.recovery_heads()
+                previously_ready = self.service.recovery_heads()
             envelopes = self.service.observe(name, body, received_ns)
             with self.service.lock:
-                wake = self.recovery_heads() - previously_ready
+                wake = self.service.recovery_heads() - previously_ready
                 waiters = [n for n, v in self.service.vehicles.items() if name in v.get('blockers', ())]
             for envelope in envelopes:
                 command = envelope['command']
@@ -120,10 +119,6 @@ class CandidateBridge:
         except (ValueError, TypeError, KeyError, OverflowError, RuntimeError) as error:
             self.service.rejected(name, error)
             self.node.get_logger().warning(f'{name}: {error}', throttle_duration_sec=1)
-
-    def recovery_heads(self):
-        return {(r['id'], r['steps'][0]['robot'], len(r['steps']))
-                for r in self.service.core.traffic.get('recoveries', {}).values() if r['steps']}
 
     def close(self):
         self.executor.shutdown()

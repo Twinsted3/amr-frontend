@@ -7,6 +7,7 @@ import time
 import uuid
 
 from warehouse_sim.cycle_recovery import CycleMove, CycleVehicle, PARKING_RADIUS, plan_cycle
+from warehouse_sim import task_trace as trace
 from warehouse_sim.route_graph import FORKLIFT_MODEL, RouteError, forklift_footprint, occupied_cells
 from warehouse_sim.admission_policy import next_window, parking_for_idle_workstations
 from warehouse_sim.traffic_policy import capacity_blockers, next_segment, passage_blockers, traffic_order, wait_cycles
@@ -37,6 +38,7 @@ class LightweightExecution:
     """Own physical occupancy and apply the shared graph and traffic policies."""
 
     def __init__(self, service, positions, stops, *, graph=None):
+        self.orders = None
         self.service = service
         self.fleet = service.fleet
         self.graph = graph if graph is not None else self.fleet.graph
@@ -88,9 +90,10 @@ class LightweightExecution:
 
     def checkpoint(self):
         return {
+            'inbox_identity': self.orders.box.identity if self.orders else None,
             'tick': self.tick, 'positions': self.positions, 'soc': self.soc, 'traffic_strategy': self.traffic_strategy,
             'charge_gain_per_tick': self.charge_gain_per_tick,
-            'modeled_tick_seconds': self.modeled_tick_seconds,
+            'modeled_tick_seconds': self.modeled_tick_seconds, 'eta_profile':self.fleet.eta_profile,
             'pending_handling': self.pending_handling,
             'pending': self.pending, 'waiting': self.waiting, 'wait_since': self.wait_since,
             'closed_edges': sorted(self.closed_edges), 'cargo': self.cargo,
@@ -125,6 +128,7 @@ class LightweightExecution:
         self.charge_gain_per_tick = saved.get('charge_gain_per_tick', {})
         self.modeled_tick_seconds = saved.get('modeled_tick_seconds')
         self.fleet.plan_seconds_per_unit = self.modeled_tick_seconds or 1.
+        self.fleet.eta_profile = saved.get('eta_profile',self.fleet.eta_profile)
         self.pending_handling = saved.get('pending_handling', {})
         self.tick = saved['tick']
         self.traffic_strategy = saved.get('traffic_strategy', 'baseline')
@@ -567,6 +571,9 @@ class LightweightExecution:
                 self.stats['safe_retreats'] += 1
                 self.fleet.emit('traffic_retreat_confirmed', robot=robot, station=self.positions[robot])
                 continue
+            if trace.stream:
+                trace.record('sim_segment_finished',job=job.id,robot=robot,model=self.tick,start_model=segment.start_tick,
+                             distance_m=segment.length,loaded=job.loaded)
             self.positions[robot] = segment.nodes[-1]
             self.headings[robot] = segment.points[-1][2]
             self.soc[robot] = max(0., self.soc[robot] - segment.length * consumption)
@@ -670,6 +677,10 @@ class LightweightExecution:
                                      self.tick + max(1, math.ceil(length / meters_per_tick)), yielding,
                                      grant_id=grant.grant_id, grant_sequence=grant.grant_sequence,
                                      blocked_edges=blocked, drive_reverse=reverse)
+        if trace.stream:
+            trace.record('sim_motion_grant',job=job.id,robot=robot,model=self.tick,grant=grant.grant_id,
+                         command=self.pending[robot]['command_id'],wait_ticks=self.tick-self.wait_since.get(robot,self.tick),
+                         planned_ticks=self.active[robot].end_tick-self.tick)
         self.last_routes.setdefault(self.pending[robot]['task_id'], []).append(list(nodes))
         self.stats['segments'] += 1
         self.waiting.pop(robot, None)
@@ -1144,6 +1155,12 @@ class LightweightExecution:
             if trace.stream and eligible is not None:
                 trace.record('outside_window', model=self.tick, jobs=[j.id for j in self.fleet.jobs.values()
                              if j.state == 'QUEUED' and j.id not in eligible])
+            if self.orders:
+                if self.tick%5==1:
+                    self.orders.refresh()
+                else:
+                    self.orders.settle()
+                self.fleet.ticket_heads = self.orders.heads()
             commands = self.service.tick(self.tick, positions=positions,
                                          eligible=eligible,
                                          feedback_unavailable=self.feedback_unavailable)
@@ -1151,10 +1168,19 @@ class LightweightExecution:
                 homes = {name: home for name, home in self.homes.items() if name not in self.feedback_unavailable}
                 self.service.queue_returns(homes, self.tick, charging_only=True)
             if self.rolling_admission and not self.fleet.dispatch_paused:
+                blocked_idle = {peer for name,wait in self.waiting.items()
+                                if self.tick-self.wait_since.get(name,self.tick)>=5
+                                for peer in wait['blockers'] if not self.fleet.robots[peer].job}
+                closed=set(self.closed_edges)
+                for name,r in self.fleet.robots.items():
+                    if r.dispatch_state!='enabled' or r.blocked or name in self.feedback_unavailable or (
+                            not r.job and r.soc is not None and r.soc<self.fleet.low_soc):
+                        closed.update(self.parking_blocks(name,self.positions[name]))
                 parking = parking_for_idle_workstations(self.fleet, self.positions, self.homes,
-                                                         self.feedback_unavailable)
+                                                        self.feedback_unavailable,blocked_idle=blocked_idle,
+                                                        closed=closed,now=self.tick)
                 if parking:
-                    self.service.queue_returns(parking, self.tick)
+                    self.service.queue_returns(parking, self.tick,clearance=True)
         else:
             commands = ()
         feedback = []
@@ -1163,8 +1189,19 @@ class LightweightExecution:
                 trace.record('sim_send', job=self.fleet.robots[command['robot']].job, model=self.tick, command=command['command_id'])
             self.service.published(command)
             robot = command['robot']
+            job = self.fleet.jobs[self.fleet.robots[robot].job]
+            if self.orders and not job.promise:
+                inventory = self.orders.box.states.get(robot,{})
+                if inventory.get('current_order') or job.id in inventory.get('orders',{}).values():
+                    raise ValueError('active command conflicts with vehicle order inventory')
+            if self.orders and job.promise:
+                if job.promise.get('state')!='accepted' or command.get('ticket')!=job.promise['ticket']:
+                    raise ValueError('motion does not match an accepted ticket')
+                self.orders.box.activate(robot,command['ticket'],job.id)
             if command.get('action'):
                 handling_seconds = self.fleet.vehicle_costs(self.fleet.robots[robot])[4]
+                if trace.stream:
+                    trace.record('sim_service',job=job.id,robot=robot,model=self.tick,action=command['action'],seconds=handling_seconds)
                 if self.modeled_tick_seconds is not None and handling_seconds > 0:
                     delay = math.ceil(handling_seconds / self.modeled_tick_seconds)
                     self.pending_handling[robot] = {'command': command, 'due': self.tick + delay}
