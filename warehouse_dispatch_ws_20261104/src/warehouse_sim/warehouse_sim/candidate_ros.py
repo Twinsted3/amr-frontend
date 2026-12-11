@@ -125,7 +125,6 @@ class CandidateBridge:
                 targets.update(waiters)
             for robot in sorted(targets):
                 self.prompt(robot)
-            self.queue_business(self.service.activated_peers(received_ns,name))
         except (ValueError, TypeError, KeyError, OverflowError, RuntimeError) as error:
             self.service.rejected(name, error)
             self.node.get_logger().warning(f'{name}: {error}', throttle_duration_sec=1)
