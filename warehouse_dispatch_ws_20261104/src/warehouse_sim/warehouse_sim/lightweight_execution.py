@@ -1168,19 +1168,23 @@ class LightweightExecution:
                 homes = {name: home for name, home in self.homes.items() if name not in self.feedback_unavailable}
                 self.service.queue_returns(homes, self.tick, charging_only=True)
             if self.rolling_admission and not self.fleet.dispatch_paused:
-                blocked_idle = {peer for name,wait in self.waiting.items()
+                # A forklift needs heading-aware swept geometry at its parking approach.
+                # Keep its established workstation clearance policy until a full parking approach is certified.
+                extended = not self.forklift_indexed
+                blocked_idle = {peer for name,wait in self.waiting.items() if extended
                                 if self.tick-self.wait_since.get(name,self.tick)>=5
                                 for peer in wait['blockers'] if not self.fleet.robots[peer].job}
                 closed=set(self.closed_edges)
-                for name,r in self.fleet.robots.items():
+                for name,r in (self.fleet.robots.items() if extended else ()):
                     if r.dispatch_state!='enabled' or r.blocked or name in self.feedback_unavailable or (
                             not r.job and r.soc is not None and r.soc<self.fleet.low_soc):
                         closed.update(self.parking_blocks(name,self.positions[name]))
                 parking = parking_for_idle_workstations(self.fleet, self.positions, self.homes,
                                                         self.feedback_unavailable,blocked_idle=blocked_idle,
-                                                        closed=closed,now=self.tick)
+                                                        closed=closed,now=self.tick if extended else None,
+                                                        blocked_route=lambda n: self.resources(n)[2])
                 if parking:
-                    self.service.queue_returns(parking, self.tick,clearance=True)
+                    self.service.queue_returns(parking, self.tick,clearance=extended)
         else:
             commands = ()
         feedback = []

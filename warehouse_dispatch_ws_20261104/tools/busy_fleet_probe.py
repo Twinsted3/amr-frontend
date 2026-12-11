@@ -86,15 +86,48 @@ def run(server, impaired, max_ticks=160, drain_ticks=0):
                 overlap_cells=engine.overlap_cells,peak_rss_mib=peak_rss_mib())
 
 
+def priority_stream(server):
+    """Offer each class one job per tick while all three compete for the same stations."""
+    app = server.fleet
+    engine = app.execution
+    goals = sorted(n for n in engine.fleet.graph.stations if n.startswith('DROP_'))[:6]
+    if len(goals) < 3:
+        raise ValueError('priority stream needs three distinct business goals')
+    state = api(server,'/api/fleet/state')
+    def send(request):
+        return api(server,'/api/fleet/commands',dict(session=state['session'],connection=state['connection'],request=request))
+    send(dict(operation='set_rolling_admission',enabled=True))
+    admitted = {}
+    for step in range(500):
+        if step < 36:
+            batch = []
+            for rank, priority in enumerate((100,0,-100)):
+                key = f'service-{step}-{rank}'
+                batch.append(dict(id=key,type='move',priority=priority,goal=goals[(step+2*rank)%len(goals)]))
+                admitted[key] = dict(priority=priority,arrival=engine.tick)
+            send(dict(operation='submit_batch',tasks=batch))
+        app.step()
+        for key, row in admitted.items():
+            job=engine.fleet.jobs[key]
+            if job.robot and 'activated' not in row:
+                row.update(activated=engine.tick,robot=job.robot)
+            if job.state=='DONE':
+                row.setdefault('completed',engine.tick)
+        if step >= 35 and all('completed' in row for row in admitted.values()):
+            break
+    return dict(legal=len(admitted),arrival_steps=36,ticks=engine.tick,overlap_cells=engine.overlap_cells,jobs=admitted)
+
+
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output',type=Path)
     parser.add_argument('--impaired',action='store_true')
     parser.add_argument('--ticks', type=int, default=160, help='observation window after the three waves')
     parser.add_argument('--drain-ticks', type=int, default=0, help='additional ticks after recording the original window')
+    parser.add_argument('--priority-stream', action='store_true',help='36 successive mixed-priority arrivals on a ten-vehicle warehouse')
     opt=parser.parse_args()
     if opt.ticks < 1 or opt.drain_ticks < 0:
         parser.error('--ticks must be positive')
-    with tempfile.TemporaryDirectory() as td, console(100,Path(td)) as server:
-        result=run(server,opt.impaired,opt.ticks,opt.drain_ticks)
+    with tempfile.TemporaryDirectory() as td, console(10 if opt.priority_stream else 100,Path(td)) as server:
+        result=priority_stream(server) if opt.priority_stream else run(server,opt.impaired,opt.ticks,opt.drain_ticks)
     opt.output.write_text(json.dumps(result,indent=2,ensure_ascii=False),encoding='utf-8')

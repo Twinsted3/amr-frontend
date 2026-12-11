@@ -88,13 +88,15 @@ class SimOrders:
             self.deliver(retries)
             chains=queues(e.fleet)
         window=PlanWindow(e.fleet,e.tick,e.feedback_unavailable,e.fleet.rolling_policy)
-        # A loss of eligibility is handled by withdrawing the same ticket before replanning.
+        # Reconcile already accepted orders before considering another vehicle.
         for name,chain in chains.items():
             for index,j in enumerate(chain):
                 if j.promise.get('state')!='accepted' or name in e.feedback_unavailable:
                     continue
                 try:
                     window.project(name,chain[:index+1])
+                    if not e.fleet.can_book_workstations(j,name):
+                        raise ValueError('workstation now held by another vehicle')
                 except ValueError:
                     self.withdraw(j,cancel=False)
                     return
@@ -126,7 +128,7 @@ class SimOrders:
                 if e.modeled_tick_seconds and not j.requested_robot:
                     # Limit advance bookings to nearby pickup work on the calibrated freight model.
                     origin=window.origin(name)[0] if i==0 else chain[i-1].goals[-1]
-                    if (j.plan['start']-e.tick)*e.modeled_tick_seconds>120 or e.fleet.dispatch_distance(origin,stops[0])>12:
+                    if (j.plan['start']-e.tick)*e.modeled_tick_seconds>120 or e.fleet.dispatch_distance(origin,stops[0])>30:
                         break
                 if trace.stream:
                     trace.record('order_eligible',job=j.id,robot=name,model=e.tick,at_request=j.id in request_ids)

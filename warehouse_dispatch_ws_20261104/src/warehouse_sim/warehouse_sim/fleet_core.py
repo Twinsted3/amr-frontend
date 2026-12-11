@@ -925,7 +925,7 @@ class Fleet:
                     resources.extend(j.goals[j.index:])
                 bids = j.bids
                 if j.next_robot and not self.binding_required(j):
-                    credit = min(8., .035*min(b['cost'] for b in bids)) if self.eta_profile else .001
+                    credit = min(20., .10*min(b['cost'] for b in bids)) if self.eta_profile else .001
                     bids = [{**bid, 'cost': max(0., bid['cost'] - credit)}
                             if bid['robot'] == j.next_robot else bid for bid in bids]
                 if critical and any(bid['robot'] not in critical for bid in bids):
