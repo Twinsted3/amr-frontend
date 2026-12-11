@@ -102,6 +102,12 @@ class SimOrders:
                     return
         proposals=[]
         occupied=set()
+        idle = [robot for name,robot in e.fleet.robots.items()
+                if not robot.job and name not in e.feedback_unavailable and not robot.blocked
+                and robot.dispatch_state=='enabled' and robot.soc is not None and robot.soc>=e.fleet.low_soc
+                and e.tick-robot.seen<=e.fleet.freshness]
+        competing = sum(j.state not in ('DONE','FAILED','CANCELLED') and j.kind in ('move','standby','transport')
+                        for j in e.fleet.jobs.values()) > 1
         for chain in chains.values():
             for j in chain:
                 if j.promise:
@@ -110,6 +116,9 @@ class SimOrders:
             for i,j in enumerate(chain[:2]):
                 if j.promise:
                     continue
+                # Leave an unpinned choice to the live matcher while idle capacity can serve competing work.
+                if competing and not j.requested_robot and any(e.fleet.vehicle_fits(j,r) for r in idle):
+                    break
                 if (not e.rolling_admission and e.dispatch_batches and j.id not in e.dispatch_batches[0]
                         and not e.fleet.robots[name].job):
                     break

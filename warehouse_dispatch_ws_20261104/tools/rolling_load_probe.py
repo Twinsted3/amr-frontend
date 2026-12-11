@@ -39,7 +39,7 @@ def profile_at(path):
     return p
 
 
-def exercise(path, intensity, event_delivery=False):
+def exercise(path, intensity, event_delivery=False, activation_wake=False):
     profile = profile_at(path)
     service = FleetExecution(profile,path/'authority.db')
     peers = {n:VirtualPeer(n, profile,path/(n+'.db')) for n in service.homes}
@@ -67,6 +67,8 @@ def exercise(path, intensity, event_delivery=False):
         envelopes = service.observe(n, msg, started)
         if event_delivery:
             notify(ready_traffic,{name for _,name,_ in service.recovery_heads()-before})
+            if activation_wake:
+                notify(ready_orders,service.activated_peers(started,n))
         for e in envelopes:
             c = e['command']
             sent = time.perf_counter_ns()
@@ -127,7 +129,7 @@ def exercise(path, intensity, event_delivery=False):
         thread.join()
         events = [e for e in service.fleet.events if e['event'] in ('traffic_cycle','physical_wait_changed','grant_wait','grant_committed','traffic_recovery_plan')]
         jobs = {k:dict(state=j.state,robot=j.robot,reason=j.reason or j.admission) for k,j in service.fleet.jobs.items()}
-        result = dict(vehicles=len(peers),dds_sessions=0, interval_s=intensity, event_delivery=event_delivery,
+        result = dict(vehicles=len(peers),dds_sessions=0, interval_s=intensity, event_delivery=event_delivery,activation_wake=activation_wake,
                       swaps_done=all(jobs[k]['state']=='DONE' for k in ('swap-a','swap-b')),
                       worker_errors=failures,callbacks=callbacks, outputs=outputs,events=events,jobs=jobs)
         (path/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
@@ -145,6 +147,9 @@ if __name__ == '__main__':
     parser.add_argument('directory',type=Path)
     parser.add_argument('--interval',type=float,default=0.)
     parser.add_argument('--event-delivery',action='store_true',help='also service real committed-order and traffic wakeups, with ordinary callbacks interleaved')
+    parser.add_argument('--activation-wake',action='store_true',help='also prompt peers activated on another callback')
     opts = parser.parse_args()
-    raise SystemExit(not exercise(opts.directory, opts.interval, opts.event_delivery))
+    if opts.activation_wake and not opts.event_delivery:
+        parser.error('--activation-wake requires --event-delivery')
+    raise SystemExit(not exercise(opts.directory, opts.interval, opts.event_delivery, opts.activation_wake))
 

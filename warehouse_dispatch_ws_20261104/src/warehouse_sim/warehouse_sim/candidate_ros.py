@@ -55,7 +55,7 @@ class CandidateBridge:
             self.transmit[name] = self.node.create_publisher(String, prefix + '/request', qos())
             self.node.create_subscription(String, prefix + '/state',
                                           lambda msg, n=name: self.receive(n, msg), qos())
-        self.business_targets = set()
+        self.business_targets = {}
         self.business_lock = threading.Lock()
         self.business_guard = self.node.create_guard_condition(self.flush_business)
         self.node.create_timer(.2, self.poll)
@@ -69,17 +69,26 @@ class CandidateBridge:
 
     def business_changed(self, result):
         # Wake only affected sessions. The peer must still answer a new challenge.
-        targets = self.service.business_targets(result)
+        self.queue_business(self.service.business_targets(result))
+
+    def queue_business(self, targets):
+        if not targets:
+            return
         with self.business_lock:
-            self.business_targets.update(name for name in targets if name in self.transmit)
+            self.business_targets.update((name,None) for name in sorted(targets) if name in self.transmit)
         self.business_guard.trigger()
 
     def flush_business(self):
         # Serialize challenges with command publication on the ROS executor.
         with self.business_lock:
-            targets, self.business_targets = self.business_targets, set()
-        for name in sorted(targets):
+            targets = list(self.business_targets)[:4]
+            for name in targets:
+                del self.business_targets[name]
+            remaining = bool(self.business_targets)
+        for name in targets:
             self.prompt(name)
+        if remaining:
+            self.business_guard.trigger()
 
     def prompt(self, name):
         with self.service.lock:
@@ -116,6 +125,7 @@ class CandidateBridge:
                 targets.update(waiters)
             for robot in sorted(targets):
                 self.prompt(robot)
+            self.queue_business(self.service.activated_peers(received_ns,name))
         except (ValueError, TypeError, KeyError, OverflowError, RuntimeError) as error:
             self.service.rejected(name, error)
             self.node.get_logger().warning(f'{name}: {error}', throttle_duration_sec=1)

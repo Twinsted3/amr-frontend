@@ -300,6 +300,12 @@ class FleetExecution:
     def business_targets(result):
         return {item.get('reserved') or item.get('robot') for item in result.get('tasks',[result])} - {None}
 
+    def activated_peers(self, since_ns, reporter):
+        """Ordinary peers with a newly committed intent still awaiting a challenge."""
+        with self.lock:
+            return {name for name,v in self.vehicles.items() if name != reporter and v.get('intent')
+                    and not v['grant'] and v.get('intent_ns',0) >= since_ns}
+
     def order_status(self, key):
         j = self.fleet.jobs[key]
         return dict(id=key, state=j.state, reserved=j.next_robot, robot=j.robot,

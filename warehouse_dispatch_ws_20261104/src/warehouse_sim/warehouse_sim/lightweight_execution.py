@@ -827,6 +827,10 @@ class LightweightExecution:
             except RouteError:
                 self.wait(robot, (), reason='forklift_geometry' if geometry else 'closed_topology')
                 continue
+            if trace.stream and self.closed_edges:
+                crossings = self.closed_edges.intersection(zip(nominal,nominal[1:]))
+                trace.record('closure_nominal',robot=robot,model=self.tick,start=start,goal=goal,
+                             intersections=sorted(crossings))
             blocked = {edge for edge in edge_usage if edge_usage[edge] > (edge in own_blocks)}
             blocked.update(self.closed_edges)
             full_entries = self.full_zone_entries(robot, zones)
