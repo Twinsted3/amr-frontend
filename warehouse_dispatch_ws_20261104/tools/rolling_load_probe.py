@@ -6,7 +6,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import statistics
 import sys
 import threading
 import time
@@ -60,11 +59,14 @@ def exercise(path, intensity):
             outputs.append(dict(job=c['job'], robot=n, op=c['op'], command=c['command_id'], output_ns=sent))
         callbacks.append(dict(robot=n, begin_ns=started, end_ns=time.perf_counter_ns()))
     def order(key, n, goal):
-        return service.request(dict(id=key,robot=n,type='move',goal=goal),time.perf_counter_ns())
+        body = dict(id=key,type='move',goal=goal)
+        if n:
+            body['robot'] = n
+        return service.request(body,time.perf_counter_ns())
     def submit():
         try:
             for i in range(5,101):
-                order(f'background-{i}', f'v_{i}', f'DROP_{i}')
+                order(f'background-{i}', None, f'DROP_{i}')
                 if intensity:
                     time.sleep(intensity)
         except Exception as exc:
@@ -82,12 +84,18 @@ def exercise(path, intensity):
         order('swap-b','v_2','A')
         until = time.monotonic()+30
         index = 5
+        cycle_finished = None
         while time.monotonic() < until:
-            for n in ('v_1','v_2',f'v_{index}'):
+            for peer in peers.values():
+                if peer.state['active']:
+                    peer.advance()
+            for n in ('v_1','v_2',*(f'v_{5+(index-5+j)%96}' for j in range(8))):
                 exchange(n)
-            index = 5 if index==100 else index+1
+            index = 5 + (index-5+8)%96
             if not thread.is_alive() and all(service.fleet.jobs[k].state=='DONE' for k in ('swap-a','swap-b')):
-                break
+                cycle_finished = cycle_finished or time.monotonic()
+                if time.monotonic()-cycle_finished >= 6.:
+                    break
             time.sleep(.012)
         thread.join()
         events = [e for e in service.fleet.events if e['event'] in ('traffic_cycle','physical_wait_changed','grant_wait','grant_committed','traffic_recovery_plan')]

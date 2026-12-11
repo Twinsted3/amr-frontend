@@ -234,12 +234,15 @@ class DurableDispatch:
                          commands=[c['command_id'] for c in commands])
         self.event_cursor = len(self.fleet.events)
 
-    def apply(self, action, *, fresh_admission=None):
+    def apply(self, action, *, fresh_admission=None, preserve_completed=False):
         if self.failed:
             raise DurabilityError('storage fault latched; new dispatch disabled')
         footprint = self.fleet.reserved_cells
         # The lightweight executor provides an immutable footprint snapshot.
         immutable = {id(footprint): footprint} if isinstance(footprint, frozenset) else {}
+        if preserve_completed:
+            # Tick and route feedback only read completed history. Failed jobs can still transfer.
+            immutable.update((id(j), j) for j in self.fleet.jobs.values() if j.state=='DONE')
         # New submissions and their provisional slots mutate only those new jobs.
         # Existing tasks and vehicle ownership are untouched by this action.
         before = (copy.deepcopy({k:v for k,v in self.fleet.__dict__.items() if k not in ('graph', 'events')}, immutable)
@@ -477,7 +480,7 @@ class DurableDispatch:
                     self.checked_transfers(executor,actions,stopped or {})
             return None, [c for c in self.fleet.tick(now, supplied=supplied, eligible=eligible,
                                                     feedback_unavailable=set(feedback_unavailable) | self.regional_holds.keys()) if c], []
-        return self.apply(action)[1]
+        return self.apply(action, preserve_completed=True)[1]
 
     def verified_regional_holds(self, executor):
         """Accept containment only from the bound executor with its boundary already locked."""
@@ -681,7 +684,7 @@ class DurableDispatch:
                     acknowledgements.append((execution, kind))
             return None, [], acknowledgements
 
-        return self.apply(action)
+        return self.apply(action, preserve_completed=True)
 
     def synchronize(self,executor,actions,now):
         """Recover lost ROS deliveries/results from the authoritative inboxes."""

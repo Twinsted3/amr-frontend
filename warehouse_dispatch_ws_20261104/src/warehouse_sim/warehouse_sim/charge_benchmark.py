@@ -43,6 +43,7 @@ def configure_charge_benchmark(execution, *, optimized, initial_soc, station_gro
     fleet.release_soc = NOMINAL_PACK['documented_soc_end']
     execution.soc.update(initial_soc)
     execution.modeled_tick_seconds = tick_seconds
+    fleet.plan_seconds_per_unit = tick_seconds
     execution.charge_gain_per_tick = {name: fleet.charger_rate(name) * tick_seconds for name in profiles}
     return FleetChargeMetrics(execution, tick_seconds=tick_seconds)
 

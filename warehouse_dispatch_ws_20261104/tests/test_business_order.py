@@ -40,6 +40,31 @@ class BusinessOrders(unittest.TestCase):
         self.assertEqual(self.peers['v_1'].state['starts'], 2)
         self.assertEqual(self.peers['v_1'].state['orders'], {})
 
+    def test_active_pause_waits_for_clearance_before_resume(self):
+        self.service.request(dict(id='carry',type='transport',robot='v_1',pickup='HOME_0',dropoff='DROP_0'))
+        self.service.request(dict(operation='confirm_stock',id='carry',station='HOME_0'))
+        for _ in range(8):
+            self.now += .15
+            self.cycle()
+            if self.service.vehicles['v_1']['grant']:
+                break
+        grant = self.service.vehicles['v_1']['grant']
+        self.assertIsNotNone(grant)
+        self.service.request(dict(operation='pause',id='carry'))
+        with self.assertRaises(ValueError):
+            self.service.request(dict(operation='resume',id='carry'))
+        for _ in range(20):
+            self.now += .15
+            self.cycle()
+        self.assertTrue(self.service.vehicles['v_1']['paused_at_stop'])
+        self.assertIsNone(self.service.vehicles['v_1']['grant'])
+        self.service.request(dict(operation='resume',id='carry'))
+        for _ in range(70):
+            self.now += .15
+            self.cycle()
+        self.assertEqual(self.service.fleet.jobs['carry'].state,'DONE')
+        self.assertEqual(self.service.core.traffic['cargo']['carry'],'DROP_0')
+
     def test_paused_and_replaced_plan_revalidates_batch_atomically(self):
         self.submit('a','DROP_0')
         self.service.request(dict(operation='pause', id='a'))

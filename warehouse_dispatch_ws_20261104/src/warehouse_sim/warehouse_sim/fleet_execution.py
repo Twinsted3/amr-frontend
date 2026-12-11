@@ -126,7 +126,8 @@ class FleetExecution:
 
     def event(self, event, name, **details):
         self.fleet.emit(event, robot=name, wall_ns=time.time_ns(), mono_ns=time.perf_counter_ns(), **details)
-        if trace.stream and event in ('physical_wait_changed', 'traffic_cycle', 'traffic_recovery_plan', 'grant_committed'):
+        if trace.stream and event in ('physical_wait_changed', 'traffic_cycle', 'traffic_recovery_plan', 'grant_committed',
+                                      'order_committed', 'order_received'):
             trace.record(event, robot=name, **details)
 
     def query(self, name):
@@ -198,6 +199,13 @@ class FleetExecution:
                         raise ValueError('reconcile vehicle before changing execution')
                     if self.group_for(job.robot):
                         self.discard_recovery('member cancelled', job.robot)
+                    if job.state=='NEXT_LEG' and job.robot:
+                        v = self.vehicles[job.robot]
+                        if v['grant'] or not self.fresh(job.robot) or v['phase']!='idle':
+                            raise ValueError('await confirmed stop and retired prefix')
+                        job.cancel_reason = 'operator requested cancellation'
+                        self.finish_cancel(job.robot, job)
+                        return None, [], []
                     command = self.fleet.cancel(job.id, now=now)
                     if command:
                         v = self.vehicles[job.robot]
@@ -205,6 +213,25 @@ class FleetExecution:
                         self.event('stop_required', job.robot, task_id=job.id)
                     return None, [], []
                 self.core.apply(cancel)
+            elif data.get('operation') in ('pause','resume') and (
+                    (active := self.fleet.jobs.get(data.get('id'))) and active.robot and
+                    self.fleet.robots[active.robot].job == active.id):
+                job = active
+                name, op = job.robot, data['operation']
+                v = self.vehicles[name]
+                if self.core.fenced or not self.fresh(name) or v.get('cancel') or self.group_for(name):
+                    raise ValueError('active adjustment requires reconciled feedback outside joint recovery')
+                def boundary():
+                    if op=='pause':
+                        v['pause_job'] = job.id
+                    elif v.get('pause_job')==job.id and v.get('paused_at_stop') and not v['grant'] and v['phase']=='idle':
+                        v.pop('pause_job', None)
+                        v.pop('paused_at_stop', None)
+                    else:
+                        raise ValueError('resume requires a verified idle stop and retired prefix')
+                    self.event('boundary_'+op, name, task_id=job.id)
+                    return None, [], []
+                self.core.apply(boundary)
             elif data.get('operation') in ('priority', 'pause', 'resume', 'update'):
                 job = self.fleet.jobs.get(data.get('id'))
                 if not job or job.state not in ('PAUSED','QUEUED') or job.promise:
@@ -273,10 +300,16 @@ class FleetExecution:
 
     def plan(self, jobs, now):
         absent = {n for n in self.homes if not self.fresh(n)}
-        if self.plan_worker:
+        jobs = [j for j in jobs if j.state=='QUEUED' and not j.next_robot and j.kind in ('transport','move','standby')]
+        if not jobs:
+            return
+        # A small batch pinned to known vehicles has no fleet-wide candidate search.
+        # It can progress while a large speculative match is pending or starting up.
+        pinned = len(jobs)<=12 and all(j.requested_robot for j in jobs)
+        if self.plan_worker and not pinned:
             self.plan_worker.start(self.fleet, jobs, now, absent)
         else:
-            self.fleet.reserve_batch_next(jobs, now, absent, budget_s=.1)
+            self.fleet.reserve_batch_next(jobs, now, absent, budget_s=.025 if self.plan_worker else .1)
 
     def observe(self, name, msg, received_ns=None):
         queued_ns = time.perf_counter_ns()
@@ -354,7 +387,7 @@ class FleetExecution:
                 result = transaction()
                 decision_ns.append(time.perf_counter_ns())
                 return result
-            _, commands = self.core.apply(timed_transaction)
+            _, commands = self.core.apply(timed_transaction, preserve_completed=True)
             if trace.stream:
                 trace.record('traffic_commit', robot=name, boot=msg.get('boot'), seq=msg.get('seq'),
                              arbitration=self.decision_serial != prior_serial, schedule_ns=self.schedule_ns,
@@ -416,7 +449,12 @@ class FleetExecution:
             job.state = job.reconcile_state
             self.fleet.robots[name].blocked = False
             self.event('execution_reconciled', name, task_id=job.id, boot=v['boot'])
+        if v.get('pause_job') and (not job or v['pause_job']!=job.id):
+            v.pop('pause_job',None)
+            v.pop('paused_at_stop',None)
         if not grant:
+            if v.get('pause_job') and phase=='idle' and sample.stopped:
+                v['paused_at_stop'] = True
             return
         if grant.get('last_phase') != phase:
             self.event('vehicle_feedback', name, task_id=job.id, grant_id=grant['grant_id'], phase=phase,
@@ -535,7 +573,8 @@ class FleetExecution:
             if p.get('state') == 'accepted':
                 continue
             if not p:
-                if not self.fleet.robots[name].job or index >= 2 or self.vehicles[name].get('cancel'):
+                if (not self.fleet.robots[name].job or index >= 2 or self.vehicles[name].get('cancel')
+                        or self.vehicles[name].get('pause_job')):
                     return
                 # Recheck the complete chain under the authority lock on fresh data.
                 try:
@@ -827,6 +866,8 @@ class FleetExecution:
             return
         if v.get('cancel'):
             self.finish_cancel(name, job)
+            return
+        if v.get('pause_job') == job.id:
             return
         intent = v['intent']
         if not intent or v['phase'] != 'idle':

@@ -44,6 +44,7 @@ class PlanWindow:
         self.charging = fleet.reservation_vehicle_sets()[1]
         self.origins, self.legs, self.escapes = {}, {}, {}
         self.baselines = {}
+        self.scale = getattr(fleet, 'plan_seconds_per_unit', 1.)
         self.demand = Counter(fleet.remaining_stops(j)[0] for j in fleet.jobs.values()
                               if j.state=='QUEUED' and j.kind in ('transport','move','standby'))
 
@@ -112,8 +113,8 @@ class PlanWindow:
                 raise ValueError('time_horizon')
             deadline = job.requirements.get('deadline_s')
             if deadline is not None:
-                late += max(0., self.now + clock - job.created - deadline)
-            times.append((self.now + start, self.now + clock))
+                late += max(0., (self.now-job.created)*self.scale + clock - deadline)
+            times.append((self.now + start/self.scale, self.now + clock/self.scale))
         return (travel, wait, energy, late, empty), times
 
     def options(self, job, names, rejected):
@@ -132,7 +133,7 @@ class PlanWindow:
                 rejected[str(exc)] += 1
                 continue
             fixed = max((i+1 for i,j in enumerate(chain) if j.promise or
-                         j.plan.get('start', math.inf) <= self.now + self.policy.freeze_s), default=0)
+                         j.plan.get('start', math.inf) <= self.now + self.policy.freeze_s/self.scale), default=0)
             start = len(chain) if self.policy.append_only else fixed
             best = None
             for index in range(start, len(chain)+1):
@@ -152,10 +153,10 @@ class PlanWindow:
                 cost = (weights['travel']*dt + weights['congestion']*dw + weights['energy']*parts['energy']
                         + dl + parts['balance'] + parts['switch'] + .05*parts['region'])
                 if not self.policy.incremental_cost:
-                    cost = eta[index][1] - self.now
+                    cost = (eta[index][1] - self.now)*self.scale
                 # Prefer a smaller urgent completion time among viable insertion points.
                 if fleet.scheduling_priority(job, self.now)[0] <= 2:
-                    cost += eta[index][1] - self.now
+                    cost += (eta[index][1] - self.now)*self.scale
                 bid = dict(robot=name, cost=min(1e9,max(0.,cost)), position=index, eta=eta, parts=parts)
                 if best is None or (bid['cost'], -index) < (best['cost'], -best['position']):
                     best = bid

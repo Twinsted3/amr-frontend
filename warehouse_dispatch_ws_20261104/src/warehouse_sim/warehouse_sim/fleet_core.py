@@ -135,7 +135,8 @@ class Fleet:
         tier, reason = priority(job, now, self.policy, robot.soc if robot else None)
         deadline = job.requirements.get('deadline_s')
         if self.rolling_policy and self.rolling_policy.adaptive_priority and tier > 2:
-            if deadline is not None and job.plan.get('finish', now) > job.created + deadline:
+            if (deadline is not None and job.plan and
+                    (job.plan['finish']-job.created)*getattr(self,'plan_seconds_per_unit',1.) > deadline):
                 return 2, '预计完成时刻超过任务时限'
             # Only promote long-waiting work that actually lost a contested window.
             reasons = job.admission.get('reasons', {})
@@ -196,7 +197,8 @@ class Fleet:
             j = self.jobs.get(key)
             chosen = j.allocation.get('chosen', {}) if j else {}
             trace.record(event, job=key, robot=fields.get('robot'), model=getattr(self,'model_now',None),
-                         eta_s=chosen.get('estimated_trip_s') if event=='assigned' else None)
+                         eta_s=chosen.get('estimated_trip_s') if event=='assigned' else None,
+                         seconds_per_unit=getattr(self,'plan_seconds_per_unit',1.))
         self.events.append(dict(event=event, **fields))
 
     def update(self, name, station, soc, now):

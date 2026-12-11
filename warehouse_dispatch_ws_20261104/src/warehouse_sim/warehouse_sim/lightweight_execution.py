@@ -124,6 +124,7 @@ class LightweightExecution:
         self.soc = saved['soc']
         self.charge_gain_per_tick = saved.get('charge_gain_per_tick', {})
         self.modeled_tick_seconds = saved.get('modeled_tick_seconds')
+        self.fleet.plan_seconds_per_unit = self.modeled_tick_seconds or 1.
         self.pending_handling = saved.get('pending_handling', {})
         self.tick = saved['tick']
         self.traffic_strategy = saved.get('traffic_strategy', 'baseline')

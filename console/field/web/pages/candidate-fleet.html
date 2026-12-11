@@ -14,7 +14,11 @@
       <label>车辆<select name="robot"></select></label>
       <label id="source-label" hidden>取货点<select name="pickup"></select></label>
       <label>目的站<select name="destination" required></select></label>
+      <label>业务优先级<select name="priority"><option value="0">普通</option><option value="100">紧急</option><option value="-100">低</option></select></label>
       <button class="primary" type="submit">提交任务</button>
+      <button type="button" id="stage-task">加入本批</button>
+      <div id="batch-items"></div>
+      <button type="button" id="send-batch" disabled>提交本批</button>
     </form>
     <p class="panel-body" id="result" role="status"></p>
   </article>
