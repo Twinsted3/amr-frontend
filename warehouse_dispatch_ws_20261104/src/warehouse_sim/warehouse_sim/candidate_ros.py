@@ -55,6 +55,9 @@ class CandidateBridge:
             self.transmit[name] = self.node.create_publisher(String, prefix + '/request', qos())
             self.node.create_subscription(String, prefix + '/state',
                                           lambda msg, n=name: self.receive(n, msg), qos())
+        self.business_targets = set()
+        self.business_lock = threading.Lock()
+        self.business_guard = self.node.create_guard_condition(self.flush_business)
         self.node.create_timer(.2, self.poll)
         self.thread = threading.Thread(target=self.executor.spin, daemon=True)
         self.thread.start()
@@ -68,9 +71,16 @@ class CandidateBridge:
         # Wake only affected sessions. The peer must still answer a new challenge.
         targets = {item.get('reserved') or item.get('robot')
                    for item in result.get('tasks',[result])}
-        for name in sorted(targets - {None}):
-            if name in self.transmit:
-                self.prompt(name)
+        with self.business_lock:
+            self.business_targets.update(name for name in targets if name in self.transmit)
+        self.business_guard.trigger()
+
+    def flush_business(self):
+        # Serialize challenges with command publication on the ROS executor.
+        with self.business_lock:
+            targets, self.business_targets = self.business_targets, set()
+        for name in sorted(targets):
+            self.prompt(name)
 
     def prompt(self, name):
         with self.service.lock:
