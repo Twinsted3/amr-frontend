@@ -469,7 +469,8 @@ class LightweightFleet:
                     admission[job.id] = job.admission
                     vehicle = job.robot or job.next_robot
                     if vehicle:
-                        assignments[job.id] = {'robot': vehicle, 'pending_execution': job.next_robot is not None}
+                        assignments[job.id] = {'robot': vehicle, 'pending_execution': job.next_robot is not None,
+                                                   'commitment': job.promise.get('state')}
                         if job.id in new_ids:
                             assignments[job.id]['submission_to_assignment_ms'] = (committed_ns - received_ns) / 1e6
                 if self.size and not engine.rolling_admission and operation == 'submit_batch' and new_ids:

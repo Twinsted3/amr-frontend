@@ -19,7 +19,8 @@ class SimOrderTests(unittest.TestCase):
                 return result
             send(dict(operation='set_rolling_admission',enabled=True))
             request=dict(id='future',type='move',goal='DROP_1')
-            send(request)
+            reply=send(request)
+            self.assertEqual(reply['assignments']['future']['commitment'],'accepted')
             app=server.fleet
             job=app.execution.fleet.jobs['future']
             self.assertEqual(job.promise['state'],'accepted')
@@ -69,6 +70,26 @@ class SimOrderTests(unittest.TestCase):
                 self.assertEqual(job.state,'DONE')
                 engine.orders.settle()
                 self.assertIsNone(engine.orders.box.states[job.robot]['current_order'])
+
+    def test_active_checkpoint_rejects_missing_vehicle_ticket(self):
+        with tempfile.TemporaryDirectory() as td, console(10,Path(td),restart=True) as server:
+            app=server.fleet
+            engine=app.execution
+            code,result=app.command(dict(session=app.session,connection=app.connection_id,
+                                         request=dict(id='active-proof',type='move',goal='DROP_1')))
+            self.assertEqual(code,200,result)
+            app.step()
+            job=engine.fleet.jobs['active-proof']
+            self.assertEqual(job.state,'EXECUTING')
+            box=engine.orders.box
+            vehicle=box.states[job.robot]
+            active=vehicle.pop('current_order')
+            try:
+                with self.assertRaisesRegex(ValueError,'active order missing'):
+                    engine.orders.check_restored(box.identity)
+            finally:
+                vehicle['current_order']=active
+            engine.orders.check_restored(box.identity)
 
     def test_foreign_epoch_and_map_cannot_book(self):
         with tempfile.TemporaryDirectory() as td, console(10,Path(td)) as server:

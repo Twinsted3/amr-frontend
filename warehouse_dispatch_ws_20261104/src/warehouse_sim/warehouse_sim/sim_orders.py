@@ -171,3 +171,7 @@ class SimOrders:
                 inventory=self.box.states.get(j.next_robot,{}).get('orders',{})
                 if inventory.get(j.promise['ticket'])!=j.id:
                     raise ValueError('accepted order missing during restart reconciliation')
+            elif j.promise and j.state not in ('QUEUED','DONE','FAILED','CANCELLED'):
+                current=self.box.states.get(j.robot,{}).get('current_order')
+                if current!=[j.promise['ticket'],j.id]:
+                    raise ValueError('active order missing during restart reconciliation')

@@ -147,7 +147,7 @@ class FleetExecution:
         queued = time.perf_counter_ns()
         with self.lock:
             if trace.stream:
-                trace.record('request_lock',start_ns=queued,jobs=[item.get('id') for item in data.get('tasks',[data])])
+                trace.record('request_lock',start_ns=queued)
             now = self.clock()
             if data.get('operation') == 'renew':
                 name = data.get('robot')
