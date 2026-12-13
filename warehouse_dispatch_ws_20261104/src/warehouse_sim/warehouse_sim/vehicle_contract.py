@@ -91,6 +91,7 @@ class HandlingCommand:
     kind: str
     station: str
     cargo_id: str
+    target_height_m: float | None = None
 
     def __post_init__(self):
         if self.kind not in ('pickup', 'dropoff'):
@@ -101,7 +102,7 @@ class HandlingCommand:
     @classmethod
     def from_dispatch(cls, command, epoch):
         return cls(ExecutionRef.from_dispatch(command, epoch), command['action'],
-                   command['goal'], command['cargo_id'])
+                   command['goal'], command['cargo_id'], command.get('target_height_m'))
 
 
 @dataclass(frozen=True)
@@ -173,6 +174,10 @@ class VehicleFeedback:
     loaded: bool | None = None
     cargo_id: str | None = None
     reason: str | None = None
+    joint_position: float | None = None
+    recognized: bool | None = None
+    docked: bool | None = None
+    clearance_pose: tuple | None = None
 
     events = frozenset({'arrived', 'handling_done', 'failed', 'rejected', 'handling_failed',
                         'cancelled', 'queued', 'dispatched', 'paused', 'resumed',
@@ -195,7 +200,8 @@ class VehicleFeedback:
     @classmethod
     def from_event(cls, event):
         return cls(ExecutionRef.from_dispatch(event, event['vehicle_epoch']), event['event'],
-                   event.get('station'), event.get('loaded'), event.get('cargo_id'), event.get('reason'))
+                   event.get('station'), event.get('loaded'), event.get('cargo_id'), event.get('reason'),
+                   event.get('joint_position'), event.get('recognized'), event.get('docked'), event.get('clearance_pose'))
 
     def matches(self, command, expected_epoch):
         if self.ref != ExecutionRef.from_dispatch(command, expected_epoch):
@@ -215,7 +221,7 @@ class VehicleFeedback:
         event = dict(robot=self.ref.vehicle.robot, map_name=self.ref.vehicle.map_name,
                      vehicle_epoch=self.ref.vehicle.epoch, task_id=self.ref.execution_id,
                      command_id=self.ref.command_id, event=self.event)
-        event.update({key: getattr(self, key) for key in ('station', 'loaded', 'cargo_id', 'reason')
+        event.update({key: getattr(self, key) for key in ('station', 'loaded', 'cargo_id', 'reason', 'joint_position', 'recognized', 'docked', 'clearance_pose')
                       if getattr(self, key) is not None})
         return event
 

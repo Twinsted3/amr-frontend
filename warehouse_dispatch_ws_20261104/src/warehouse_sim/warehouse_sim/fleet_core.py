@@ -18,6 +18,7 @@ from warehouse_sim.scheduling_policy import (
 from warehouse_sim.layout import exclusive_destination
 from warehouse_sim.route_graph import forklift_footprint
 from warehouse_sim.traffic_policy import STOP_FOOTPRINT_RADIUS, STOP_TOLERANCE
+from warehouse_sim.workcell import FORK_TOLERANCE_M
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -79,6 +80,7 @@ class Job:
     admission: dict = field(default_factory=dict)
     plan: dict = field(default_factory=dict)
     promise: dict = field(default_factory=dict)
+    workcell: dict = field(default_factory=dict)
 
 
 class Fleet:
@@ -175,6 +177,10 @@ class Fleet:
 
     @trace.route
     def charger_escape(self, station, *, robot=None, now=None):
+        cell = getattr(self.graph, 'workcells', {}).get(station)
+        if cell:
+            station = cell.clearance
+        closed = self.dispatch_closed_edges | getattr(self.graph, 'workcell_edges', frozenset())
         candidates = []
         reserve = self.policy['reserve_soc']
         energy = self.vehicle_costs(robot)[2] if robot is not None else self.policy['energy_per_m']
@@ -190,9 +196,9 @@ class Fleet:
                 shape = forklift_footprint(robot.model) if robot is not None else None
                 if shape:
                     _, distance = self.graph.vehicle_bid_route(
-                        station, cp, shape, self.dispatch_closed_edges, no_stop_stations=self.route_no_stop_stations)
+                        station, cp, shape, closed, no_stop_stations=self.route_no_stop_stations)
                 else:
-                    distance = self.dispatch_distance(station, cp)
+                    distance = self.graph.bid_distance(station, cp, closed)
             except ValueError:
                 continue
             floor = max(reserve, profile.min_arrival_soc) if robot is not None else reserve
@@ -244,6 +250,12 @@ class Fleet:
             raise ValueError('unknown robot')
         if any(not isinstance(g, str) or g not in self.graph.stations for g in goals):
             raise ValueError('unknown station')
+        profiled_goals = self.graph.workcells.keys() & set(goals)
+        for i, stop in enumerate(goals):
+            if stop in profiled_goals and self.graph.workcells[stop].kind not in ('transfer', 'pickup' if i==0 else 'dropoff'):
+                raise ValueError('Workcell type mismatch')
+        if profiled_goals and (kind != 'transport' or not self.feedback_handling):
+            raise ValueError('Configured workcells require a transport with handling feedback')
         if kind == 'charge' and (robot is None or (goals and not goals[0].startswith('CP_'))):
             raise ValueError('charge requires robot and CP station')
         if kind == 'transport':
@@ -291,7 +303,7 @@ class Fleet:
         via = value.get('via', [])
         if not isinstance(via, list) or len(via) > 16 or any(
                 not isinstance(station, str) or station not in self.graph.stations
-                or station.startswith(('CP_', 'PP_', 'HP_')) for station in via):
+                or station in self.graph.workcells or station.startswith(('CP_', 'PP_', 'HP_')) for station in via):
             raise ValueError('必经点须为当前地图的普通可停站点，最多 16 项')
         if via:
             if len(set(via)) != len(via) or set(via).intersection(goals):
@@ -302,8 +314,14 @@ class Fleet:
             result['via'] = list(via)
         return result
 
-    @staticmethod
-    def vehicle_fits(job, robot):
+    def vehicle_fits(self, job, robot):
+        if self.graph.workcells and job.kind == 'transport':
+            for station in job.goals:
+                profile = self.graph.workcells.get(station)
+                if profile and ((robot.model or 'SFL-CDD20-Y') not in profile.models
+                        or job.requirements.get('pallet', profile.pallet) != profile.pallet
+                        or job.requirements.get('payload_kg', 0) > profile.payload_kg):
+                    return False
         models = job.requirements.get('models')
         payload = job.requirements.get('payload_kg')
         return ((not models or robot.model in models)
@@ -360,6 +378,8 @@ class Fleet:
 
     @trace.route
     def dispatch_trip(self, start, stops, *, transport, loaded=False, robot=None, pallet=None, yaw=None):
+        if transport and self.graph.workcells.keys() & set(stops):
+            return self.workcell_trip(start, stops, robot, pallet, yaw, loaded=loaded)[:2]
         if robot is not None and forklift_footprint(robot.model):
             empty, carrying, _ = self.forklift_trip(start, stops, robot, pallet, yaw,
                                                     transport=transport, loaded=loaded)
@@ -370,8 +390,41 @@ class Fleet:
             return 0., approach + onward
         return (approach, onward) if transport else (approach + onward, 0.)
 
+    def workcell_trip(self, start, stops, robot, pallet, yaw, *, loaded):
+        empty, carrying, route = 0., 0., [start]
+        closed = self.dispatch_closed_edges | self.graph.workcell_edges
+        for index, destination in enumerate(stops):
+            profile = self.graph.workcells.get(destination)
+            approaching = profile.approach if profile else destination
+            has_load = loaded or index > 0
+            shape = forklift_footprint(robot.model, loaded=has_load, pallet=pallet) if robot else None
+            leg, length = self.graph.vehicle_bid_route(
+                route[-1], approaching, shape, closed, start_yaw=yaw,
+                no_stop_stations=self.route_no_stop_stations)
+            route.extend(leg[1:])
+            if has_load:
+                carrying += length
+            else:
+                empty += length
+            if profile:
+                for nodes in profile.paths:
+                    edges = tuple(zip(nodes, nodes[1:]))
+                    if not self.dispatch_closed_edges.isdisjoint(edges):
+                        raise ValueError('精细作业的必经路段关闭')
+                    length = sum(self.graph.edges[edge][1] for edge in edges)
+                    if has_load == (nodes != profile.egress):
+                        carrying += length
+                    else:
+                        empty += length
+                    route.extend(nodes[1:])
+            if len(route) > 1:
+                yaw = self.graph.stations[route[-1]].get('dir', self.graph.vehicle_edge_points(tuple(route[-2:]))[-1][2])
+        return empty, carrying, route
+
     @trace.route
     def forklift_trip(self, start, stops, robot, pallet, yaw, *, transport, loaded=False):
+        if transport and self.graph.workcells.keys() & set(stops):
+            return self.workcell_trip(start, stops, robot, pallet, yaw, loaded=loaded)
         empty, carrying, route = 0., 0., [start]
         blocked_chargers = {bay for bay, name in self.chargers.items() if (
             (charge := self.jobs.get(self.robots[name].job)) and charge.state == 'CHARGING')}
@@ -416,7 +469,7 @@ class Fleet:
     def clear_departed_workstations(self, positions):
         for station, booking in list(self.workstations.items()):
             pose = positions.get(booking['robot'])
-            if booking['phase'] != 'departing' or pose is None:
+            if station in self.graph.workcells or booking['phase'] != 'departing' or pose is None:
                 continue
             target = self.graph.stations[station]['pos']
             if math.hypot(pose[0]-target['x'], pose[1]-target['y']) > STOP_FOOTPRINT_RADIUS + STOP_TOLERANCE:
@@ -781,6 +834,12 @@ class Fleet:
         j.execution_id = f'{j.id}:{self.serial}'
         j.state = 'EXECUTING'
         j.started_at = j.started_at or utc_now()
+        if j.kind == 'transport' and not j.workcell and j.handoff.get('phase') not in ('to_bay', 'clearing'):
+            candidate = self.remaining_stops(j)[0]
+            if candidate in self.graph.workcells:
+                j.workcell = dict(station=candidate, phase='approach', goal=self.graph.workcells[candidate].approach,
+                                  parent=j.execution_id, started=self.model_now)
+                self.emit('workcell_phase', task_id=j.id, robot=j.robot, station=candidate, phase='approach')
         goal = self.execution_goal(j)
         self.emit('leg_sent', task_id=j.id, robot=j.robot,
                   execution_id=j.execution_id, goal=goal)
@@ -788,10 +847,19 @@ class Fleet:
         command = dict(robot=j.robot, goal=goal, task_id=j.execution_id, priority=traffic_priority)
         if j.promise:
             command['ticket']=j.promise['ticket']
+        if j.workcell:
+            command['workcell'] = dict(station=j.workcell['station'], phase=j.workcell['phase'], cargo_id=j.id)
         return command
+
+    def set_workcell_phase(self, job, phase):
+        station = job.workcell['station']
+        job.workcell.update(phase=phase, goal=self.graph.workcells[station].goal(phase))
+        self.emit('workcell_phase', task_id=job.id, robot=job.robot, station=station, phase=phase)
 
     @staticmethod
     def execution_goal(job):
+        if job.workcell:
+            return job.workcell['goal']
         if job.handoff.get('phase') == 'to_bay':
             return job.handoff['bay']
         if job.handoff.get('phase') == 'clearing':
@@ -838,6 +906,9 @@ class Fleet:
                 continue
             if r.job:
                 j = self.jobs[r.job]
+                if j.workcell and (now-j.workcell['started'])*getattr(self, 'plan_seconds_per_unit', 1.) > self.graph.workcells[j.workcell['station']].timeout_s:
+                    self.fail(j, 'workcell timed out, retain physical footprint')
+                    continue
                 # Validate health BEFORE producing the next motion/action.
                 # Paused and transition states still own physical resources.
                 if j.state in ('NEXT_LEG','EXECUTING','CHARGING','HANDLING','PAUSING','PAUSED_ACTIVE','RESUMING') and now-r.seen>self.freshness:
@@ -856,9 +927,14 @@ class Fleet:
                         self.finish(j)
                 if j.state == 'HANDLING' and self.feedback_handling and not j.action_sent:
                     j.action_sent = True
-                    commands.append(dict(robot=name, action='pickup' if j.index == 0 else 'dropoff',
-                                         goal=self.execution_goal(j), cargo_id=j.id, task_id=j.execution_id,
-                                         **({'ticket':j.promise['ticket']} if j.promise else {})))
+                    handling = dict(robot=name, action='pickup' if j.index == 0 else 'dropoff',
+                                    goal=self.execution_goal(j), cargo_id=j.id, task_id=j.execution_id)
+                    if j.workcell:
+                        handling['workcell'] = dict(station=j.workcell['station'], cargo_id=j.id)
+                        handling['target_height_m'] = self.graph.workcells[handling['goal']].fork_height(handling['action'])
+                    if j.promise:
+                        handling['ticket'] = j.promise['ticket']
+                    commands.append(handling)
                 if j.state == 'HANDLING' and not self.feedback_handling and now >= j.ready_at:
                     if j.index == 0:
                         j.loaded = True
@@ -1023,16 +1099,29 @@ class Fleet:
             goal = self.execution_goal(j)
             if event.get('loaded') is not expected or event.get('station') != goal or event.get('cargo_id') != j.id:
                 self.fail(j, 'handling feedback mismatch'); return
+            if j.workcell:
+                measured = event.get('joint_position')
+                target = self.graph.workcells[goal].fork_height('pickup' if expected else 'dropoff')
+                if not self.graph.workcells[goal].confirmed(event, 'pickup' if expected else 'dropoff'):
+                    # A receipt with unknown fork height still may reflect a real cargo change.
+                    j.loaded = expected
+                    self.fail(j, 'workcell fork position feedback mismatch')
+                    return
             j.loaded = expected
             if j.handoff.get('phase') == 'to_bay':
                 j.handoff['phase'] = 'clearing'
                 j.state = 'NEXT_LEG'
                 self.emit('loaded_handoff_unloaded', task_id=j.id, robot=name, bay=goal)
                 return
+            self.emit('pickup_confirmed' if expected else 'dropoff_confirmed', task_id=j.id, robot=name, cargo_id=j.id)
             booking = self.workstations.get(goal)
+            if j.workcell:
+                booking['phase'] = 'egressing'
+                self.set_workcell_phase(j, 'egress')
+                j.state = 'NEXT_LEG'
+                return
             if booking and booking['job'] == j.id:
                 booking['phase'] = 'departing'
-            self.emit('pickup_confirmed' if expected else 'dropoff_confirmed', task_id=j.id, robot=name, cargo_id=j.id)
             if expected:
                 j.index = 1
                 j.state = 'NEXT_LEG'
@@ -1046,6 +1135,12 @@ class Fleet:
                 self.fail(j, 'arrival station mismatch')
                 return
             self.robots[name].station = event['station']
+            if j.workcell and not self.graph.workcells[j.workcell['station']].matches(
+                    self.graph, event['station'], event.get('clearance_pose', event.get('pose'))):
+                self.fail(j, 'workcell pose not confirmed')
+                return
+            if j.workcell and self.advance_workcell_motion(j, event):
+                return
             if j.handoff.get('phase') == 'clearing':
                 self.finish_handoff_clearance(j)
                 return
@@ -1077,6 +1172,42 @@ class Fleet:
             else:
                 self.finish(j)
 
+    def advance_workcell_motion(self, job, event):
+        station, phase = job.workcell['station'], job.workcell['phase']
+        booking = self.workstations.get(station)
+        if not booking or booking['job'] != job.id or booking['robot'] != job.robot:
+            self.fail(job, 'workcell ownership mismatch')
+            return True
+        profile = self.graph.workcells[station]
+        if phase == 'approach' and profile.maneuver:
+            booking['phase'] = 'maneuvering'
+            self.set_workcell_phase(job, 'maneuver')
+            job.state = 'NEXT_LEG'
+            return True
+        if phase in ('approach', 'maneuver'):
+            booking['phase'] = 'ingressing'
+            self.set_workcell_phase(job, 'ingress')
+            job.state = 'NEXT_LEG'
+            return True
+        if phase == 'ingress':
+            self.set_workcell_phase(job, 'handling')
+            return False
+        if phase == 'egress':
+            if not profile.cleared(self.graph, event.get('clearance_pose', event.get('pose'))):
+                self.fail(job, 'workcell clearance not proven')
+                return True
+            self.workstations.pop(station)
+            self.emit('workstation_released', task_id=job.id, robot=job.robot, station=station)
+            job.workcell = {}
+            if job.index == 0:
+                job.index = 1
+                job.state = 'NEXT_LEG'
+            else:
+                self.finish(job)
+            return True
+        self.fail(job, 'unexpected workcell arrival phase')
+        return True
+
     def finish(self, j):
         j.state = 'DONE'
         j.finished_at = utc_now()
@@ -1097,7 +1228,7 @@ class Fleet:
         r = self.robots[j.robot]
         r.blocked, r.job = True, None
         for booking in self.workstations.values():
-            if booking['job'] == j.id and booking['phase'] == 'handling':
+            if booking['job'] == j.id and booking['phase'] in ('maneuvering', 'ingressing', 'handling', 'egressing'):
                 booking['phase'] = 'uncertain'
         # Charger ownership is retained on uncertainty. No automatic transfer
         # of a possibly loaded job or release of an occupied resource.
@@ -1848,7 +1979,7 @@ class Fleet:
 
     def recover_execution(self,job_id):
         j=self.jobs[job_id]
-        if j.state not in ('FAILED','CANCELLED') or not j.robot or not self.robots[j.robot].blocked or ':pickup' in (j.execution_id or '') or ':dropoff' in (j.execution_id or ''):
+        if j.state not in ('FAILED','CANCELLED') or j.workcell or not j.robot or not self.robots[j.robot].blocked or ':pickup' in (j.execution_id or '') or ':dropoff' in (j.execution_id or ''):
             raise ValueError('only isolated navigation execution can be recovered')
         previous=j.execution_id
         r=self.robots[j.robot]
@@ -1873,6 +2004,7 @@ class Fleet:
         previous_robot, previous_execution = job.robot, job.execution_id
         self.release_unused_workstations(job)
         job.state, job.robot, job.execution_id = 'QUEUED', None, None
+        job.workcell = {}
         job.requested_robot = None
         job.transfer_from = previous_robot
         job.reason, job.cancel_reason, job.finished_at = '已确认货物在原取货点，等待改派','', ''

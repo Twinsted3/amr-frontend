@@ -27,7 +27,9 @@ class Dashboard(Node):
         share = Path(get_package_share_directory('warehouse_sim'))
         self.page = (share/'web/dashboard.html').read_bytes()
         self.route_display = (share/'web/route-display.js').read_bytes()
-        self.map_switch = GazeboMapSwitch.from_environment(share/'maps/warehouse.smap')
+        from warehouse_sim.ap13_scene import selected_scene
+        fixture = selected_scene() or {}
+        self.map_switch = GazeboMapSwitch.from_environment(fixture.get('dispatch_smap', share/'maps/warehouse.smap'))
         self.map = {}
         self.map_for(self.map_switch.state()['active'])
         self.latest, self.updated, self.scenario = {}, 0., {}
@@ -123,7 +125,7 @@ class Dashboard(Node):
                 self.wfile.write(body)
             def log_message(self, *args):
                 pass
-        self.server = ThreadingHTTPServer(('0.0.0.0', int(self.get_parameter('port').value)), Handler)
+        self.server = ThreadingHTTPServer(('127.0.0.1' if fixture else '0.0.0.0', int(self.get_parameter('port').value)), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.get_logger().info('Interactive simulation dashboard on http://0.0.0.0:8866')

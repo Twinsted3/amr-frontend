@@ -7,6 +7,8 @@ import time
 import uuid
 
 from warehouse_sim.cycle_recovery import CycleMove, CycleVehicle, PARKING_RADIUS, plan_cycle
+from warehouse_sim.workcell import MAX_DOCK_SPEED_MPS, POSITION_TOLERANCE_M, station_pose_matches
+from warehouse_sim.traffic_policy import STOP_FOOTPRINT_RADIUS
 from warehouse_sim import task_trace as trace
 from warehouse_sim.route_graph import FORKLIFT_MODEL, RouteError, forklift_footprint, occupied_cells
 from warehouse_sim.admission_policy import next_window, parking_for_idle_workstations
@@ -49,6 +51,7 @@ class LightweightExecution:
         self.charge_gain_per_tick = {}
         self.modeled_tick_seconds = None
         self.pending_handling = {}
+        self.workcell_holds = {}
         self.tick = 0
         self.pending = {}
         self.active = {}
@@ -94,6 +97,7 @@ class LightweightExecution:
             'tick': self.tick, 'positions': self.positions, 'soc': self.soc, 'traffic_strategy': self.traffic_strategy,
             'charge_gain_per_tick': self.charge_gain_per_tick,
             'modeled_tick_seconds': self.modeled_tick_seconds, 'eta_profile':self.fleet.eta_profile,
+            'workcell_holds': self.workcell_holds,
             'pending_handling': self.pending_handling,
             'pending': self.pending, 'waiting': self.waiting, 'wait_since': self.wait_since,
             'closed_edges': sorted(self.closed_edges), 'cargo': self.cargo,
@@ -129,6 +133,10 @@ class LightweightExecution:
         self.modeled_tick_seconds = saved.get('modeled_tick_seconds')
         self.fleet.plan_seconds_per_unit = self.modeled_tick_seconds or 1.
         self.fleet.eta_profile = saved.get('eta_profile',self.fleet.eta_profile)
+        self.workcell_holds = saved.get('workcell_holds', {})
+        if any(robot not in self.positions or hold['station'] not in self.graph.workcells
+               for robot, hold in self.workcell_holds.items()):
+            raise ValueError('Workcell checkpoint does not match map or roster')
         self.pending_handling = saved.get('pending_handling', {})
         self.tick = saved['tick']
         self.traffic_strategy = saved.get('traffic_strategy', 'baseline')
@@ -340,6 +348,17 @@ class LightweightExecution:
             self.forklift_station_blocks[cells] = self.blocked_by(cells)
         return self.forklift_station_blocks[cells]
 
+    def workcell_claim(self, profile):
+        nodes = {*profile.maneuver, *profile.ingress, *profile.egress}
+        edges = {edge for path in profile.paths for edge in zip(path, path[1:])}
+        cells = set().union(*(occupied_cells(self.graph.path_points(path),
+                                             radius=STOP_FOOTPRINT_RADIUS + POSITION_TOLERANCE_M)
+                              for path in profile.paths))
+        for path in profile.paths:
+            for edge in zip(path, path[1:]):
+                cells.update(self.graph.vehicle_edge_cells(edge, forklift_footprint(FORKLIFT_MODEL, loaded=True, pallet=profile.pallet)))
+        return nodes, edges, cells
+
     def resources(self, robot, exclude=()):
         self.prepare_forklift_geometry()
         nodes, cells, blocked = set(), set(), set(self.closed_edges)
@@ -357,6 +376,12 @@ class LightweightExecution:
                 footprint = self.parked_for(peer, station)
                 cells.update(footprint)
                 blocked.update(self.parking_blocks(peer, station, footprint))
+            if peer in self.workcell_holds:
+                profile = self.graph.workcells[self.workcell_holds[peer]['station']]
+                claimed, _, corridor = self.workcell_claim(profile)
+                nodes.update(claimed)
+                cells.update(corridor)
+                blocked.update(self.blocked_by(corridor))
         return nodes, cells, blocked
 
     def wait(self, robot, nominal, *, reason='resource_conflict', extra_blockers=()):
@@ -435,6 +460,9 @@ class LightweightExecution:
         speed = loaded_speed if job.loaded else empty_speed
         if reversing or job.handoff.get('phase') in ('to_bay', 'clearing'):
             speed *= .5
+        motion = self.pending[robot].get('workcell')
+        if motion and motion['phase'] != 'approach':
+            speed = min(speed, MAX_DOCK_SPEED_MPS)
         sequence = self.motion_sequences[robot] + 1
         grant = AuthorizedMotion(ExecutionRef.from_dispatch(self.pending[robot], self.vehicle_epoch),
                                  uuid.uuid4().hex, sequence, tuple(points),
@@ -508,6 +536,8 @@ class LightweightExecution:
                 if not lost:
                     pose = segment.points[self.sample_index(segment, self.tick)]
                     self.confirm_stop(self.stationary_sample(robot, pose), request_id)
+            if blocked and robot in self.workcell_holds:
+                continue
             if blocked and not lost and segment.backing_from is None and segment.stopped_tick > segment.start_tick:
                 self.start_retreat(robot, segment)
                 continue
@@ -587,7 +617,13 @@ class LightweightExecution:
                     del self.recovery_plans[group]
                     self.stats['resolved_cycles'] += 1
             if segment.nodes[-1] == command['goal']:
-                feedback.append(self.acknowledge(command, 'arrived', station=command['goal']))
+                motion = command.get('workcell')
+                if motion and motion['phase'] == 'ingress':
+                    self.workcell_holds[robot]['phase'] = 'docked'
+                elif motion and motion['phase'] == 'egress':
+                    del self.workcell_holds[robot]
+                feedback.append(self.acknowledge(command, 'arrived', station=command['goal'],
+                                                 clearance_pose=segment.points[-1] if motion else None))
                 del self.pending[robot]
             else:
                 self.fleet.emit('segment_released', robot=robot, task_id=command['task_id'],
@@ -665,7 +701,7 @@ class LightweightExecution:
 
     def launch(self, robot, nodes, cells, yielding=False):
         points, _, length, blocked = self.robot_segment(robot, nodes)
-        reverse = bool(self.shape_for(robot) and nodes[:2] in self.graph.reverse_edges)
+        reverse = bool((self.shape_for(robot) or self.graph.workcells) and nodes[:2] in self.graph.reverse_edges)
         grant = self.motion_grant(robot, points, length, reversing=reverse)
         job = self.fleet.jobs[self.fleet.robots[robot].job]
         if self.shape_for(robot) and job.kind == 'transport' and job.index == 0 and nodes[-1] == job.goals[0]:
@@ -692,10 +728,18 @@ class LightweightExecution:
         for robot, station in self.positions.items():
             active = self.active.get(robot)
             footprint = active.cells if active else self.parked_for(robot, station)
+            claimed = active.nodes if active else (station,)
+            restricted = self.segment_blocks(active) if active else self.parking_blocks(robot, station, footprint)
+            if robot in self.workcell_holds:
+                workcell = self.graph.workcells[self.workcell_holds[robot]['station']]
+                corridor_nodes, _, corridor = self.workcell_claim(workcell)
+                claimed = set(claimed) | corridor_nodes
+                footprint = footprint | corridor
+                restricted = restricted | self.blocked_by(corridor)
             self.overlap_cells += len(cells.intersection(footprint))
             cells.update(footprint)
-            nodes.update(active.nodes if active else (station,))
-            blocks.update(self.segment_blocks(active) if active else self.parking_blocks(robot, station, footprint))
+            nodes.update(claimed)
+            blocks.update(restricted)
         if self.overlap_cells:
             raise RuntimeError('轻量仿真检测到车辆通行占位重叠')
         return nodes, cells, blocks
@@ -782,6 +826,42 @@ class LightweightExecution:
         return {edge for _, entries, users, capacity in zones.values()
                 if capacity_blockers(users, capacity, robot) for edge in entries}
 
+    def authorize_workcell(self, robot, command, zones, protected):
+        motion = command['workcell']
+        profile = self.graph.workcell_motion(motion, command['goal'])
+        phase = motion['phase']
+        path = profile.nodes(phase)
+        hold = self.workcell_holds.get(robot)
+        start = self.positions[robot]
+        if (start != path[0] or not station_pose_matches(self.graph, start, (*self.xy(start), self.yaw_at(robot, start)))):
+            self.wait(robot, path, reason='workcell_start_pose_unconfirmed')
+            return False
+        if phase == 'egress' and (not hold or hold['phase'] != 'docked'
+                                  or any(hold[key] != motion[key] for key in ('station', 'cargo_id'))):
+            self.wait(robot, path, reason='workcell_handling_unconfirmed')
+            return False
+        claimed, edges, corridor = self.workcell_claim(profile)
+        if not (self.closed_edges | self.full_zone_entries(robot, zones)).isdisjoint(edges):
+            self.wait(robot, path, reason='workcell_corridor_closed')
+            return False
+        nodes, occupied, _ = self.resources(robot)
+        if not claimed.isdisjoint(nodes) or not corridor.isdisjoint(occupied | protected):
+            self.wait(robot, path, reason='workcell_corridor_reserved')
+            return False
+        _, footprint, _, _ = self.robot_segment(robot, path)
+        if not footprint.isdisjoint(occupied | protected):
+            self.wait(robot, path, reason='workcell_corridor_reserved')
+            return False
+        if phase in ('maneuver','ingress'):
+            self.workcell_holds[robot] = {**motion, 'ingress_execution_id': command['task_id']}
+        else:
+            hold['phase'] = 'egressing'
+        self.launch(robot, path, footprint)
+        for stations, _, users, _ in zones.values():
+            if stations.intersection(path):
+                users.add(robot)
+        return True
+
     def authorize(self, *, zones=None, penalties=None):
         feedback = []
         if zones is None:
@@ -801,9 +881,17 @@ class LightweightExecution:
             if step and step.robot != robot:
                 continue
             start, goal = self.positions[robot], command['goal']
+            motion = command.get('workcell')
+            if motion and motion['phase'] != 'approach':
+                if self.authorize_workcell(robot, command, zones, corridors[group][0]):
+                    node_usage, occupied, edge_usage = self.claims()
+                continue
             own_cells = self.parked_for(robot, start)
             own_blocks = self.parking_blocks(robot, start, own_cells)
             if start == goal:
+                if motion and not station_pose_matches(self.graph, start, (*self.xy(start), self.yaw_at(robot, start))):
+                    self.wait(robot, (), reason='workcell_approach_pose_unconfirmed')
+                    continue
                 job = self.fleet.jobs[self.fleet.robots[robot].job]
                 if self.shape_for(robot) and job.kind == 'transport' and job.index == 0 and goal == job.goals[0]:
                     loaded = own_cells | self._parked_geometry(
@@ -818,7 +906,8 @@ class LightweightExecution:
                     occupied.update(loaded)
                     edge_usage.subtract(own_blocks)
                     edge_usage.update(self.parking_blocks(robot, start, loaded))
-                feedback.append(self.acknowledge(command, 'arrived', station=goal))
+                feedback.append(self.acknowledge(command, 'arrived', station=goal,
+                                                 clearance_pose=(*self.xy(start), self.yaw_at(robot,start)) if motion else None))
                 continue
             geometry = self.geometry_options(robot, goal)
             try:
@@ -833,6 +922,7 @@ class LightweightExecution:
                              intersections=sorted(crossings))
             blocked = {edge for edge in edge_usage if edge_usage[edge] > (edge in own_blocks)}
             blocked.update(self.closed_edges)
+            blocked.update(self.graph.workcell_edges)
             full_entries = self.full_zone_entries(robot, zones)
             blocked.update(full_entries)
             protected, protected_edges = corridors[group]
@@ -1006,6 +1096,15 @@ class LightweightExecution:
                 or resource['location'] != (goal if pickup else robot)):
             return self.acknowledge(command, 'handling_failed', reason='未核对到作业位置或指定货物')
         job = self.fleet.jobs[self.fleet.robots[robot].job]
+        profile = self.graph.workcells.get(goal)
+        if profile:
+            hold = self.workcell_holds.get(robot, {})
+            if (hold.get('station') != goal or hold.get('cargo_id') != cargo_id or hold.get('phase') != 'docked'
+                    or action.target_height_m != profile.fork_height(action.kind)
+                    or command['task_id'] != hold['ingress_execution_id'] + ':' + action.kind
+                    or robot in self.active or not station_pose_matches(
+                        self.graph, goal, (*self.xy(goal), self.yaw_at(robot, goal)))):
+                return self.acknowledge(command, 'handling_failed', reason='精细作业未确认车辆停稳和路权')
         if pickup and self.shape_for(robot):
             loaded = self._parked_geometry(goal, self.shape_for(robot, force_loaded=True), self.yaw_at(robot, goal))
             if not loaded.isdisjoint(self.resources(robot)[1]):
@@ -1016,7 +1115,9 @@ class LightweightExecution:
         self.pickup_guards.pop(robot, None)
         if not pickup and job.handoff.get('phase') == 'to_bay':
             resource['origin'] = goal
-        return self.acknowledge(command, 'handling_done', station=goal, loaded=pickup, cargo_id=cargo_id)
+        return self.acknowledge(command, 'handling_done', station=goal, loaded=pickup, cargo_id=cargo_id,
+                                joint_position=profile.fork_height(action.kind) if profile else None,
+                                recognized=True if profile else None, docked=True if profile else None)
 
     def ready_handling_feedback(self):
         feedback = []

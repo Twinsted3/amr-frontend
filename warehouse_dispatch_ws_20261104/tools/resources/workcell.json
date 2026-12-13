@@ -1,0 +1,27 @@
+{
+  "vehicles": {
+    "v_1": "WAIT",
+    "v_2": "H2"
+  },
+  "smap": "workcell.smap",
+  "map_version": 1,
+  "geometry": "SFL-CDD20-Y",
+  "virtual_free_space_m": [
+    -8,
+    0,
+    40,
+    30
+  ],
+  "stops": [
+    "H2",
+    "WAIT",
+    "PICK",
+    "ARC",
+    "TURN",
+    "DROP",
+    "CLEAR",
+    "CP_A",
+    "PP_A",
+    "PP_B"
+  ]
+}

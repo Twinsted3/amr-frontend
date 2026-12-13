@@ -1,0 +1,432 @@
+{
+  "header": {
+    "mapName": "dual-dock-lab",
+    "version": "1",
+    "minPos": {
+      "x": -8,
+      "y": 0
+    },
+    "maxPos": {
+      "x": 40,
+      "y": 30
+    },
+    "resolution": 0.05
+  },
+  "advancedPointList": [
+    {
+      "instanceName": "H2",
+      "className": "LocationMark",
+      "pos": {
+        "x": 3,
+        "y": 8
+      },
+      "dir": 0
+    },
+    {
+      "instanceName": "WAIT",
+      "className": "LocationMark",
+      "pos": {
+        "x": 17,
+        "y": 8
+      },
+      "dir": 0
+    },
+    {
+      "instanceName": "PICK",
+      "className": "ActionPoint",
+      "pos": {
+        "x": 11,
+        "y": 8
+      },
+      "dir": 0,
+      "workcell": {
+        "kind": "pickup",
+        "map_version": "1",
+        "ingress": [
+          "WAIT",
+          "PICK"
+        ],
+        "egress": [
+          "PICK",
+          "ARC"
+        ],
+        "pickup_height_m": 0.24,
+        "dropoff_height_m": 0.01
+      }
+    },
+    {
+      "instanceName": "ARC",
+      "className": "LocationMark",
+      "pos": {
+        "x": 23,
+        "y": 8
+      },
+      "dir": 0
+    },
+    {
+      "instanceName": "MID",
+      "className": "LocationMark",
+      "pos": {
+        "x": 29,
+        "y": 14
+      },
+      "dir": 1.5707963267948966
+    },
+    {
+      "instanceName": "TURN",
+      "className": "LocationMark",
+      "pos": {
+        "x": 23,
+        "y": 20
+      },
+      "dir": 3.141592653589793
+    },
+    {
+      "instanceName": "DROP",
+      "className": "ActionPoint",
+      "pos": {
+        "x": 29,
+        "y": 20
+      },
+      "dir": 3.141592653589793,
+      "workcell": {
+        "kind": "dropoff",
+        "map_version": "1",
+        "maneuver": [
+          "ARC",
+          "MID",
+          "TURN"
+        ],
+        "ingress": [
+          "TURN",
+          "DROP"
+        ],
+        "egress": [
+          "DROP",
+          "CLEAR"
+        ],
+        "pickup_height_m": 0.31,
+        "dropoff_height_m": 0.045,
+        "adapter": "action"
+      }
+    },
+    {
+      "instanceName": "CLEAR",
+      "className": "LocationMark",
+      "pos": {
+        "x": 17,
+        "y": 20
+      },
+      "dir": 3.141592653589793
+    },
+    {
+      "instanceName": "CP_A",
+      "className": "ChargePoint",
+      "pos": {
+        "x": 11,
+        "y": 20
+      },
+      "dir": 3.141592653589793
+    },
+    {
+      "instanceName": "PP_A",
+      "className": "LocationMark",
+      "pos": {
+        "x": 5,
+        "y": 20
+      },
+      "dir": 3.141592653589793
+    },
+    {
+      "instanceName": "PP_B",
+      "className": "LocationMark",
+      "pos": {
+        "x": 0,
+        "y": 20
+      },
+      "dir": 3.141592653589793
+    }
+  ],
+  "advancedCurveList": [
+    {
+      "instanceName": "H2-WAIT",
+      "startPos": {
+        "instanceName": "H2",
+        "pos": {
+          "x": 3,
+          "y": 8
+        }
+      },
+      "endPos": {
+        "instanceName": "WAIT",
+        "pos": {
+          "x": 17,
+          "y": 8
+        }
+      },
+      "controlPos1": {
+        "x": 7.666666666666667,
+        "y": 8.0
+      },
+      "controlPos2": {
+        "x": 12.333333333333334,
+        "y": 8.0
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": false,
+      "className": "BezierPath"
+    },
+    {
+      "instanceName": "WAIT-PICK",
+      "startPos": {
+        "instanceName": "WAIT",
+        "pos": {
+          "x": 17,
+          "y": 8
+        }
+      },
+      "endPos": {
+        "instanceName": "PICK",
+        "pos": {
+          "x": 11,
+          "y": 8
+        }
+      },
+      "controlPos1": {
+        "x": 15.0,
+        "y": 8.0
+      },
+      "controlPos2": {
+        "x": 13.0,
+        "y": 8.0
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": true,
+      "className": "BezierPath"
+    },
+    {
+      "instanceName": "PICK-ARC",
+      "startPos": {
+        "instanceName": "PICK",
+        "pos": {
+          "x": 11,
+          "y": 8
+        }
+      },
+      "endPos": {
+        "instanceName": "ARC",
+        "pos": {
+          "x": 23,
+          "y": 8
+        }
+      },
+      "controlPos1": {
+        "x": 15.0,
+        "y": 8.0
+      },
+      "controlPos2": {
+        "x": 19.0,
+        "y": 8.0
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": false,
+      "className": "BezierPath"
+    },
+    {
+      "instanceName": "ARC-MID",
+      "startPos": {
+        "instanceName": "ARC",
+        "pos": {
+          "x": 23,
+          "y": 8
+        }
+      },
+      "endPos": {
+        "instanceName": "MID",
+        "pos": {
+          "x": 29,
+          "y": 14
+        }
+      },
+      "controlPos1": {
+        "x": 26.3137,
+        "y": 8
+      },
+      "controlPos2": {
+        "x": 29,
+        "y": 10.6863
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": false,
+      "className": "BezierPath"
+    },
+    {
+      "instanceName": "MID-TURN",
+      "startPos": {
+        "instanceName": "MID",
+        "pos": {
+          "x": 29,
+          "y": 14
+        }
+      },
+      "endPos": {
+        "instanceName": "TURN",
+        "pos": {
+          "x": 23,
+          "y": 20
+        }
+      },
+      "controlPos1": {
+        "x": 29,
+        "y": 17.3137
+      },
+      "controlPos2": {
+        "x": 26.3137,
+        "y": 20
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": false,
+      "className": "BezierPath"
+    },
+    {
+      "instanceName": "TURN-DROP",
+      "startPos": {
+        "instanceName": "TURN",
+        "pos": {
+          "x": 23,
+          "y": 20
+        }
+      },
+      "endPos": {
+        "instanceName": "DROP",
+        "pos": {
+          "x": 29,
+          "y": 20
+        }
+      },
+      "controlPos1": {
+        "x": 25.0,
+        "y": 20.0
+      },
+      "controlPos2": {
+        "x": 27.0,
+        "y": 20.0
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": true,
+      "className": "BezierPath"
+    },
+    {
+      "instanceName": "DROP-CLEAR",
+      "startPos": {
+        "instanceName": "DROP",
+        "pos": {
+          "x": 29,
+          "y": 20
+        }
+      },
+      "endPos": {
+        "instanceName": "CLEAR",
+        "pos": {
+          "x": 17,
+          "y": 20
+        }
+      },
+      "controlPos1": {
+        "x": 25.0,
+        "y": 20.0
+      },
+      "controlPos2": {
+        "x": 21.0,
+        "y": 20.0
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": false,
+      "className": "BezierPath"
+    },
+    {
+      "instanceName": "CLEAR-CP_A",
+      "startPos": {
+        "instanceName": "CLEAR",
+        "pos": {
+          "x": 17,
+          "y": 20
+        }
+      },
+      "endPos": {
+        "instanceName": "CP_A",
+        "pos": {
+          "x": 11,
+          "y": 20
+        }
+      },
+      "controlPos1": {
+        "x": 15.0,
+        "y": 20.0
+      },
+      "controlPos2": {
+        "x": 13.0,
+        "y": 20.0
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": false,
+      "className": "BezierPath"
+    },
+    {
+      "instanceName": "CP_A-PP_A",
+      "startPos": {
+        "instanceName": "CP_A",
+        "pos": {
+          "x": 11,
+          "y": 20
+        }
+      },
+      "endPos": {
+        "instanceName": "PP_A",
+        "pos": {
+          "x": 5,
+          "y": 20
+        }
+      },
+      "controlPos1": {
+        "x": 9.0,
+        "y": 20.0
+      },
+      "controlPos2": {
+        "x": 7.0,
+        "y": 20.0
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": false,
+      "className": "BezierPath"
+    },
+    {
+      "instanceName": "PP_A-PP_B",
+      "startPos": {
+        "instanceName": "PP_A",
+        "pos": {
+          "x": 5,
+          "y": 20
+        }
+      },
+      "endPos": {
+        "instanceName": "PP_B",
+        "pos": {
+          "x": 0,
+          "y": 20
+        }
+      },
+      "controlPos1": {
+        "x": 3.3333333333333335,
+        "y": 20.0
+      },
+      "controlPos2": {
+        "x": 1.6666666666666667,
+        "y": 20.0
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": false,
+      "className": "BezierPath"
+    }
+  ]
+}

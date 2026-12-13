@@ -23,6 +23,10 @@ from warehouse_sim.pose_tracker import PoseTracker
 from warehouse_sim.domain_owner import DomainOwner
 from warehouse_sim.gazebo_map_switch import GazeboMapSwitch, MapSwitchPeer
 from warehouse_sim.ap13_scene import selected_scene
+from warehouse_sim.workcell import FORK_TOLERANCE_M, station_pose_matches
+
+
+FORK_JOINT_LIMIT_M = 1.6
 
 
 class SimActions(Node):
@@ -37,10 +41,11 @@ class SimActions(Node):
         self.path = (Path(fixture['dispatch_smap']) if fixture else
                      Path(get_package_share_directory('warehouse_sim')) / 'maps/warehouse.smap')
         self.map_peer=MapSwitchPeer(GazeboMapSwitch.from_environment(self.path))
-        self.graph=self.map_peer.switch.graph(self.map_peer.version)
+        self.install_map(self.map_peer.switch.graph(self.map_peer.version), None, startup=True)
         self.session=uuid.uuid4().hex
         self.tracker=PoseTracker(self,self.names)
         self.joints,self.speeds,self.active={},{},{}
+        self.executor_state, self.executor_at = {}, -math.inf
         self.loads=self.store.metadata('loads',{})
         self.cargo=self.store.metadata('cargo',{})
         self.targets={n:None for n in self.names}
@@ -49,6 +54,7 @@ class SimActions(Node):
         qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL,reliability=ReliabilityPolicy.RELIABLE)
         self.state=self.create_publisher(String,'/warehouse/actions_state',qos)
         self.create_subscription(String,'/warehouse/actions',self.request,20)
+        self.create_subscription(String, '/warehouse/executor_state', self.on_executor_state, qos)
         self.subs=[]
         for n in self.names:
             self.subs += [self.create_subscription(JointState,f'/{n}/joint_states',lambda m,n=n:self.joint(n,m),10),
@@ -71,10 +77,25 @@ class SimActions(Node):
         self.status.publish(String(data=json.dumps(value)))
         return value
 
-    def ready(self,name,station):
-        now=time.monotonic();reading=self.tracker.read(name);speed=self.speeds.get(name)
-        target=self.graph.stations[station]['pos']
-        return bool(reading and speed and now-speed[0]<1. and speed[1]<.04 and speed[2]<.08 and math.hypot(reading[0][0]-target['x'],reading[0][1]-target['y'])<=.65)
+    def on_executor_state(self, message):
+        self.executor_state = json.loads(message.data)
+        self.executor_at = time.monotonic()
+
+    def ready(self, name, command):
+        now = time.monotonic()
+        reading, speed = self.tracker.read(name), self.speeds.get(name)
+        if not (reading and speed and now-speed[0] < 1. and speed[1] < .04 and speed[2] < .08):
+            return False
+        station = command['goal']
+        if station not in self.graph.workcells:
+            pos = self.graph.stations[station]['pos']
+            return math.hypot(reading[0][0]-pos['x'], reading[0][1]-pos['y']) <= .65
+        hold = self.executor_state.get('workcell_holds', {}).get(name, {})
+        return (now-self.executor_at < 1. and self.executor_state.get('map_name') == self.map_peer.version
+                and hold.get('station') == station and hold.get('cargo_id') == command['cargo_id']
+                and hold.get('phase') == 'docked'
+                and command['task_id'] == hold['ingress_execution_id'] + ':' + command['action']
+                and station_pose_matches(self.graph, station, reading[0]))
 
     def request(self,msg):
         c={}
@@ -108,6 +129,13 @@ class SimActions(Node):
                 self.store.transition(c['command_id'],'SUCCEEDED',event)
                 self.status.publish(String(data=json.dumps(event)))
                 return
+            profile = self.graph.workcells.get(station)
+            if profile and (c.get('workcell') != dict(station=station, cargo_id=cargo)
+                    or type(c.get('target_height_m')) not in (int, float)
+                    or c['target_height_m'] != profile.fork_height(action)):
+                raise ValueError('workcell handling requires an authorized docked transport at the configured fork height')
+            if not profile and 'workcell' in c:
+                raise ValueError('workcell handling does not match the active map')
             if n in self.active:raise ValueError('handling already active')
             if action=='pickup' and self.loads.get(n):raise ValueError('robot already loaded')
             if action=='dropoff' and self.loads.get(n)!=cargo:raise ValueError('cargo ownership mismatch')
@@ -150,9 +178,11 @@ class SimActions(Node):
         if self.active or self.loads:
             raise ValueError('仍有装卸动作或载货车辆')
 
-    def install_map(self, graph, stops):
+    def install_map(self, graph, stops, *, startup=False):
         root = self.map_peer.switch.root
-        if os.environ.get('SIM_MAP_SWITCH_TEST') == 'true' and root and (root / 'fail-actions-once').is_file():
+        if any(profile.pickup_height_m > FORK_JOINT_LIMIT_M for profile in graph.workcells.values()):
+            raise ValueError('workcell pickup height exceeds the simulated fork joint limit')
+        if not startup and os.environ.get('SIM_MAP_SWITCH_TEST') == 'true' and root and (root / 'fail-actions-once').is_file():
             (root / 'fail-actions-once').unlink()
             raise ValueError('验收注入：装卸执行端拒绝加载')
         self.graph = graph
@@ -162,7 +192,7 @@ class SimActions(Node):
         now=time.monotonic()
         for n,a in list(self.active.items()):
             c=a['command'];joint=self.joints.get(n)
-            good=self.ready(n,c['goal']) and joint and now-joint[0]<1.
+            good=self.ready(n,c) and joint and now-joint[0]<1.
             if now-a['started']>25 or (not good and now-a['started']>3):
                 reading=self.tracker.read(n);speed=self.speeds.get(n)
                 event=dict(event='handling_failed',robot=n,task_id=c['task_id'],command_id=c['command_id'],reason='station/stopped/joint feedback timeout',diagnostics=dict(joint=joint,pose=reading,speed=speed,age=now-a['started'],target=self.targets[n]))
@@ -170,17 +200,22 @@ class SimActions(Node):
                 self.status.publish(String(data=json.dumps(event)));self.active.pop(n)
                 if joint:self.targets[n]=joint[1]
                 continue
-            if not good:continue
-            target=.22 if c['action']=='pickup' else .0
+            if not good:
+                a['settled'] = None
+                if joint and now-joint[0] < 1.:
+                    self.targets[n] = joint[1]
+                continue
+            profile = self.graph.workcells.get(c['goal'])
+            target = profile.fork_height(c['action']) if profile else (.22 if c['action'] == 'pickup' else .0)
             self.targets[n]=target
-            if abs(joint[1]-target)<.015:
+            if abs(joint[1]-target)<FORK_TOLERANCE_M:
                 a['settled']=a['settled'] or now
                 if now-a['settled']>.3:
                     loaded=c['action']=='pickup'
                     loads=dict(self.loads);cargo=dict(self.cargo)
                     if loaded:loads[n]=c['cargo_id'];cargo[c['cargo_id']]=dict(location=n,origin=c['goal'])
                     else:loads.pop(n,None);cargo[c['cargo_id']]=dict(location=c['goal'],delivered=True)
-                    event=dict(event='handling_done',robot=n,task_id=c['task_id'],command_id=c['command_id'],station=c['goal'],cargo_id=c['cargo_id'],loaded=loaded,joint_position=joint[1])
+                    event=dict(event='handling_done',robot=n,task_id=c['task_id'],command_id=c['command_id'],station=c['goal'],cargo_id=c['cargo_id'],loaded=loaded,joint_position=joint[1],recognized=True,docked=True,feedback_source='gazebo_joint_and_virtual_pallet')
                     self.store.transition(c['command_id'],'SUCCEEDED',event,dict(loads=loads,cargo=cargo))
                     self.loads,self.cargo=loads,cargo
                     self.status.publish(String(data=json.dumps(event)));self.active.pop(n)

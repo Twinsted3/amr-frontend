@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from warehouse_sim.layout import FOOTPRINT, HEIGHT, WIDTH, obstacle_rectangles
+from warehouse_sim.workcell import load_workcell_profiles
 
 
 class RouteError(ValueError):
@@ -205,6 +206,21 @@ class RouteGraph:
                         self.component[other] = start
                         stack.append(other)
             self.component_chargers[start] = tuple(sorted(chargers))
+        header = data.get('header', {})
+        self.map_version = str(header.get('version', header.get('mapName', 'unversioned')))
+        self.workcells = load_workcell_profiles(self, RouteError, _FORKLIFT_PALLETS['1000x1200'])
+        self.workcell_edges = frozenset(edge for edge in self.edges if self.workcells.keys() & set(edge))
+
+    def workcell_motion(self, motion, goal):
+        if not isinstance(motion, dict) or not isinstance(motion.get('station'), str):
+            raise RouteError('Invalid workcell motion reference')
+        profile = self.workcells.get(motion['station'])
+        phase = motion.get('phase')
+        cargo = motion.get('cargo_id')
+        if (not profile or phase not in ('approach', 'maneuver', 'ingress', 'egress')
+                or profile.goal(phase) != goal or not isinstance(cargo, str) or not cargo):
+            raise RouteError('Workcell motion does not match the active map')
+        return profile
 
     @staticmethod
     def positive_length(number):

@@ -28,6 +28,7 @@ from warehouse_sim.cycle_recovery import CycleVehicle, move_envelope, plan_cycle
 from rclpy.clock import Clock, ClockType
 from warehouse_sim.traffic_policy import (STOP_FOOTPRINT_RADIUS, STOP_TOLERANCE, TrafficStops, next_segment,
                                           passage_blockers, wait_cycles, traffic_order)
+from warehouse_sim.workcell import POSITION_TOLERANCE_M, station_pose_matches
 from warehouse_sim.domain_owner import DomainOwner
 from warehouse_sim.navigation_recovery import remaining_route,restore_reservation,latest_executions
 from warehouse_sim.gazebo_map_switch import GazeboMapSwitch, MapSwitchPeer
@@ -58,6 +59,7 @@ class RouteDispatcher(Node):
         self.task_ids = {}
         self.active = {}
         self.failed = {}
+        self.workcell_holds = {}
         self.waits = {}
         self.cycle_plan = None
         self.deadlock_reports = {}
@@ -91,6 +93,10 @@ class RouteDispatcher(Node):
         if self.store:
             latest=latest_executions(self.store.records())
             saved_routes=self.store.metadata('reservations',{})
+            self.workcell_holds = self.store.metadata('workcell_holds', {})
+            for hold in self.workcell_holds.values():
+                if hold.get('station') not in self.graph.workcells:
+                    raise ValueError('saved workcell hold is absent from the active map')
             for record in latest.values():
                 c=record['body'];robot=c['robot']
                 if c.get('cancel'):continue
@@ -98,6 +104,9 @@ class RouteDispatcher(Node):
                 if record['state']=='ACCEPTED':
                     goals=c.get('goals',[c.get('goal')])
                     task=dict(robot=robot,goal=goals[0],goals=goals,index=0,priority=c.get('priority',0))
+                    if 'workcell' in c:
+                        self.graph.workcell_motion(c['workcell'], goals[0])
+                        task['workcell'] = c['workcell']
                     if c.get('recovery_from'):
                         saved=saved_routes.get(robot,{})
                         if saved.get('task_id') not in (c['recovery_from'],c['task_id']) or not saved.get('nodes'):
@@ -295,6 +304,17 @@ class RouteDispatcher(Node):
             if (not isinstance(goals, list) or not goals or
                     any(not isinstance(goal, str) or not goal.strip() for goal in goals)):
                 raise ValueError('goals must be a nonempty list of station names')
+            workcell = task.get('workcell')
+            if workcell is not None:
+                if len(goals) != 1:
+                    raise ValueError('Workcell motion must have one goal')
+                self.graph.workcell_motion(workcell, goals[0])
+            elif self.graph.workcells.keys() & set(goals):
+                raise ValueError('Workcell docking requires an authorized transport phase')
+            hold = self.workcell_holds.get(robot)
+            if hold and (workcell is None or workcell['phase'] != ('ingress' if hold['phase'] == 'maneuver' else 'egress')
+                         or any(hold[key] != workcell[key] for key in ('station', 'cargo_id'))):
+                raise ValueError('Vehicle is waiting for confirmed workcell clearance')
             self.traffic_stops.validate_destinations(goals)
             if robot in self.failed:
                 raise ValueError('robot requires recovery after its previous failed task')
@@ -302,8 +322,11 @@ class RouteDispatcher(Node):
                 raise ValueError('robot already has a task')
             self.task_ids[robot] = task.get('task_id')
             if store:self.command_ids[robot]=task['command_id']
-            self.pending.append({'robot': robot, 'goal': goals[0],
-                                 'goals': goals, 'index': 0, 'priority': task.get('priority', 0)})
+            queued = {'robot': robot, 'goal': goals[0], 'goals': goals,
+                      'index': 0, 'priority': task.get('priority', 0)}
+            if workcell is not None:
+                queued['workcell'] = workcell
+            self.pending.append(queued)
             fields = {'robot': robot, 'goal': goals[0]}
             if len(goals) > 1:
                 fields['goals'] = goals
@@ -324,11 +347,11 @@ class RouteDispatcher(Node):
                  and self.refresh_pose(n)]
         self.lease_pub.publish(String(data=json.dumps(dict(robots=allowed))))
         self.executor_state.publish(String(data=json.dumps(dict(session=self.session,map_name=self.map_peer.version,map_change_requires_restart=self.map_change_requires_restart,
-            map_ack=self.map_peer.ack,
+            map_ack=self.map_peer.ack, workcell_holds=self.workcell_holds,
             database_id=self.store.database_id if self.store else None,records=self.store.records() if self.store else [],active=list(self.active),pending=[t['robot'] for t in self.pending],failed=list(self.failed)))))
 
     def map_switch_idle(self):
-        if (self.map_change_requires_restart or self.reservations() or self.pending or self.cycle_plan
+        if (self.map_change_requires_restart or self.reservations() or self.pending or self.cycle_plan or self.workcell_holds
                 or not all(self.refresh_pose(robot) and self.stopped(robot) for robot in self.robot_ids)):
             raise ValueError('路线执行端尚未确认无在途授权且所有车辆停稳')
 
@@ -396,7 +419,7 @@ class RouteDispatcher(Node):
                 self.report_cycle(cycle,'cargo_unconfirmed')
                 continue
             tasks = {task['robot']:task for task in self.pending if task['robot'] in cycle}
-            if any(name not in tasks or tasks[name].get('paused') or tasks[name].get('recovery_points')
+            if any(name not in tasks or tasks[name].get('paused') or tasks[name].get('recovery_points') or tasks[name].get('workcell')
                    or name in self.failed or not self.stopped(name) or not self.refresh_pose(name)
                    or self.nearest_station(name) is None for name in cycle):
                 self.report_cycle(cycle,'vehicle_unconfirmed')
@@ -412,7 +435,7 @@ class RouteDispatcher(Node):
                                              loads.get(name),frozenset(cells),pose))
             external = self.reserved(None, exclude=cycle)
             moves,status = plan_cycle(self.graph, vehicles, self.traffic_stops, *external, waits=self.waits,
-                                      closed_edges=self.traffic_stops.closed_edges)
+                                      closed_edges=self.traffic_stops.closed_edges | self.graph.workcell_edges)
             self.report_cycle(cycle,status)
             if moves:
                 self.cycle_plan = dict(robots=cycle, moves=list(moves), moving=None,
@@ -458,7 +481,7 @@ class RouteDispatcher(Node):
         for cycle in cycles:
             candidates=sorted((t for t in self.pending if t['robot'] in cycle
                                and not t.get('paused') and not t.get('recovery_points')
-                               and not t.get('restore_recovery')),key=lambda t:(t.get('priority',0),t['robot']))
+                               and not t.get('restore_recovery') and not t.get('workcell')),key=lambda t:(t.get('priority',0),t['robot']))
             for task in candidates:
                 robot=task['robot']
                 if robot in self.io_state.get('loads',{}) or task.get('yielding'):continue
@@ -473,7 +496,7 @@ class RouteDispatcher(Node):
                     if cp==start or cp in nodes:continue
                     try:
                         path=self.graph.route(start,cp,nodes,forbidden,
-                                              forbidden_directed_edges=self.traffic_stops.closed_edges)
+                                              forbidden_directed_edges=self.traffic_stops.closed_edges | self.graph.workcell_edges)
                         points=self.graph.path_points(path)
                         if not occupied_cells(points).isdisjoint(cells):continue
                         length=sum(self.graph.edges[a,b][1] for a,b in zip(path,path[1:]))
@@ -518,7 +541,8 @@ class RouteDispatcher(Node):
         if 'start_footprint' in task:
             cells.update(occupied_cells([task['start_footprint']]))
         if 'end_footprint' in task:
-            cells.update(occupied_cells([task['end_footprint']], radius=STOP_FOOTPRINT_RADIUS + STOP_TOLERANCE))
+            tolerance = POSITION_TOLERANCE_M if task.get('workcell') else STOP_TOLERANCE
+            cells.update(occupied_cells([task['end_footprint']], radius=STOP_FOOTPRINT_RADIUS + tolerance))
         return cells
 
     def reservation_metadata(self):
@@ -526,7 +550,7 @@ class RouteDispatcher(Node):
         return {'reservations': {
             name: {**{key: task[key] for key in fields if key in task}, 'task_id': self.task_ids.get(name)}
             for name, task in self.reservations().items()
-        }}
+        }, 'workcell_holds': self.workcell_holds}
 
     def reserved(self, requesting_robot, *, exclude=()):
         omitted = {*exclude, requesting_robot}
@@ -537,6 +561,14 @@ class RouteDispatcher(Node):
             nodes.update(task['nodes'])
             cells.update(task['cells'])
             edges.update(frozenset((a, b)) for a, b in zip(task['nodes'], task['nodes'][1:]))
+        for robot, hold in self.workcell_holds.items():
+            if robot in omitted:
+                continue
+            profile = self.graph.workcells[hold['station']]
+            for segment in profile.paths:
+                nodes.update(segment)
+                cells.update(self.workcell_cells(segment))
+                edges.update(frozenset(edge) for edge in zip(segment, segment[1:]))
         for robot, station in self.positions.items():
             if robot not in omitted and robot not in self.active:
                 if station is not None:
@@ -572,6 +604,8 @@ class RouteDispatcher(Node):
                          next_goal=next_goal)
         else:
             fields = {'robot': robot, 'station': goal}
+            if task.get('workcell'):
+                fields.update(workcell_phase=task['workcell']['phase'], pose=list(self.poses[robot]), stopped=True)
             if len(task['goals']) > 1:
                 fields['goals'] = task['goals']
             self.publish('arrived', **fields)
@@ -587,7 +621,10 @@ class RouteDispatcher(Node):
         target = self.graph.stations.get(task.get('segment_goal', task['goal'])) if self.graph else None
         if not pose or not target or math.hypot(pose[0]-target['pos']['x'], pose[1]-target['pos']['y']) > STOP_TOLERANCE:
             return False
-        if 'segment_goal' not in task:
+        if task.get('workcell') and task.get('segment_goal', task['goal']) == task['goal']:
+            if not station_pose_matches(self.graph, task['goal'], pose):
+                return False
+        elif 'segment_goal' not in task:
             return True
         stopped_cells = occupied_cells([pose[:2]], radius=STOP_FOOTPRINT_RADIUS)
         return self.stopped(robot) and stopped_cells <= task['cells']
@@ -598,7 +635,7 @@ class RouteDispatcher(Node):
         checkpoint = dict(nodes=[station], points=[self.poses[robot]], goal=task['goal'],
                           segment_goal=station, at_checkpoint=True)
         checkpoint['cells'] = self.reservation_cells(checkpoint)
-        pending = {key: task[key] for key in ('robot','goal','goals','index','priority','yielding') if key in task}
+        pending = {key: task[key] for key in ('robot','goal','goals','index','priority','yielding','workcell') if key in task}
         self.pending.append({**pending, 'checkpoint': checkpoint})
         if self.store:
             self.store.save_metadata(self.reservation_metadata())
@@ -710,6 +747,10 @@ class RouteDispatcher(Node):
             # Let the initial AMCL transform settle before the first dispatch.
             if time.monotonic() - self.pose_first_seen.get(robot, time.monotonic()) < 2.0:
                 continue
+            workcell = task.get('workcell')
+            if workcell and workcell['phase'] != 'approach':
+                self.process_workcell_motion(robot, task, closed, guard)
+                continue
             # Validate the remaining ordered stops before starting the next leg.
             try:
                 station = start
@@ -717,15 +758,19 @@ class RouteDispatcher(Node):
                 business_goals = remaining[1:] if task.get('yielding') and task['index'] == 0 else remaining
                 self.traffic_stops.validate_destinations(business_goals)
                 for destination in ([] if recovering else remaining):
-                    self.graph.route(station, destination)
+                    self.graph.route(station, destination, forbidden_directed_edges=self.graph.workcell_edges)
                     station = destination
             except (RouteError, ValueError) as error:
                 self.pending.remove(task)
                 self.publish('rejected', robot=robot, reason=str(error))
                 continue
-            if start == goal and not recovering:
+            if start == goal and not recovering and (not workcell or
+                    (self.stopped(robot) and station_pose_matches(self.graph, goal, self.poses[robot]))):
                 self.pending.remove(task)
                 self.complete_leg(robot, task)
+                continue
+            if start == goal and workcell:
+                self.wait(robot, 'workcell_approach_pose_unconfirmed')
                 continue
             if not self.action_clients[robot].server_is_ready():
                 continue
@@ -753,7 +798,7 @@ class RouteDispatcher(Node):
                 else:
                     self.start_action(robot,points)
                 continue
-            directed_blocked=set(closed)
+            directed_blocked = set(closed | self.graph.workcell_edges)
             for edge, cells in self.graph.edge_cells.items():
                 if not cells.isdisjoint(reserved_cells):
                     directed_blocked.add(edge)
@@ -786,7 +831,7 @@ class RouteDispatcher(Node):
                 continue
             active = {**task, 'nodes': nodes, 'points': points}
             active.pop('checkpoint',None)
-            if self.segmented:
+            if self.segmented or workcell:
                 station = self.graph.stations[nodes[-1]]['pos']
                 active.update(segment_goal=nodes[-1], start_footprint=self.poses[robot][:2],
                               end_footprint=(station['x'],station['y']))
@@ -811,7 +856,74 @@ class RouteDispatcher(Node):
                          segment_goal=active.get('segment_goal'), poses=len(points))
             self.start_action(robot,points)
 
+    def workcell_cells(self, nodes):
+        return occupied_cells(self.graph.path_points(nodes), radius=STOP_FOOTPRINT_RADIUS + POSITION_TOLERANCE_M)
+
+    def process_workcell_motion(self, robot, task, closed, guard):
+        motion = task['workcell']
+        profile = self.graph.workcell_motion(motion, task['goal'])
+        phase = motion['phase']
+        nodes = profile.nodes(phase)
+        hold = self.workcell_holds.get(robot)
+        if not self.stopped(robot) or not station_pose_matches(self.graph, nodes[0], self.poses[robot]):
+            self.wait(robot, 'workcell_start_pose_unconfirmed')
+            return
+        if phase == 'egress' and (not hold or hold['phase'] != 'docked'
+                                  or not self.workcell_handling_confirmed(robot, hold)):
+            self.wait(robot, 'workcell_handling_unconfirmed')
+            return
+        approaches = profile.paths
+        required_edges = {edge for leg in approaches for edge in zip(leg, leg[1:])}
+        if not closed.isdisjoint(required_edges):
+            self.wait(robot, 'workcell_corridor_closed')
+            return
+        reserved_nodes, reserved_edges, reserved_cells = self.reserved(robot)
+        corridor = set().union(*(self.workcell_cells(leg) for leg in approaches))
+        if (reserved_nodes.intersection((*profile.ingress, *profile.egress))
+                or reserved_edges.intersection(frozenset(edge) for edge in required_edges)
+                or not corridor.isdisjoint(reserved_cells | guard)):
+            self.wait(robot, 'workcell_corridor_reserved')
+            return
+        if not self.action_clients[robot].server_is_ready():
+            return
+        if phase in ('maneuver', 'ingress'):
+            self.workcell_holds[robot] = {**motion, 'ingress_execution_id': self.task_ids[robot]}
+        else:
+            hold['phase'] = 'egressing'
+        points = self.graph.path_points(nodes)
+        station = self.graph.stations[nodes[-1]]['pos']
+        active = {**task, 'nodes': nodes, 'points': points, 'segment_goal': nodes[-1],
+                  'start_footprint': self.poses[robot][:2], 'end_footprint': (station['x'], station['y'])}
+        active['cells'] = self.reservation_cells(active) | self.workcell_cells(nodes)
+        self.pending.remove(task)
+        self.waits.pop(robot, None)
+        self.active[robot] = active
+        self.publish('dispatched', robot=robot, goal=task['goal'], route=nodes, segment_goal=nodes[-1],
+                     poses=len(points), workcell_phase=phase, drive_reverse=phase == 'ingress')
+        self.start_action(robot, points)
+
+    def workcell_handling_confirmed(self, robot, hold):
+        if time.monotonic()-self.io_at > 1:
+            return False
+        for record in self.io_state.get('records', ()):
+            result = record.get('result') or {}
+            if (record['state'] != 'SUCCEEDED' or result.get('event') != 'handling_done'
+                    or result.get('robot') != robot or result.get('station') != hold['station']
+                    or result.get('cargo_id') != hold['cargo_id']):
+                continue
+            carried = self.io_state.get('loads', {}).get(robot)
+            suffix = ':pickup' if result.get('loaded') is True else ':dropoff'
+            if (result.get('task_id') == hold['ingress_execution_id'] + suffix
+                    and carried == (hold['cargo_id'] if suffix == ':pickup' else None)):
+                return True
+        return False
+
     def finish_navigation(self, robot, task):
+        motion = task.get('workcell')
+        if motion and motion['phase'] == 'ingress':
+            self.workcell_holds[robot]['phase'] = 'docked'
+        elif motion and motion['phase'] == 'egress':
+            del self.workcell_holds[robot]
         if task.get('segment_goal', task['goal']) != task['goal']:
             self.complete_segment(robot,task)
         else:
@@ -847,7 +959,10 @@ class RouteDispatcher(Node):
 
     def start_action(self,robot,points):
         action_goal=FollowPath.Goal();action_goal.path=self.make_path(points)
-        action_goal.controller_id='FollowPath';action_goal.goal_checker_id='general_goal_checker';action_goal.progress_checker_id='progress_checker'
+        motion = self.active[robot].get('workcell')
+        action_goal.controller_id = 'DockPath' if motion and motion['phase'] != 'approach' else 'FollowPath'
+        action_goal.goal_checker_id = 'general_goal_checker'
+        action_goal.progress_checker_id = 'progress_checker'
         future=self.action_clients[robot].send_goal_async(action_goal)
         future.add_done_callback(lambda finished,robot=robot:self.goal_response(robot,finished))
 

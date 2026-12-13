@@ -66,7 +66,7 @@ class LightweightFleet:
     lightweight = True
     address = None
 
-    def __init__(self, storage, session_dir, size=None, *, background=True, resume_db=None, benchmark_seed=None):
+    def __init__(self, storage, session_dir, size=None, *, background=True, resume_db=None, benchmark_seed=None, workcell_demo=None):
         self.lock = threading.RLock()
         self.storage = storage
         self.connection_id = uuid.uuid4().hex
@@ -80,7 +80,13 @@ class LightweightFleet:
         self.batches = None
         self.configured_stops = None
         self.conditions = None
-        if benchmark_seed is not None:
+        self.demo = None
+        if workcell_demo:
+            self.demo = json.loads(workcell_demo.read_text(encoding='utf8'))
+            base = json.loads((workcell_demo.parent / self.demo['smap']).read_text(encoding='utf8'))
+            positions = self.demo['vehicles']
+            self.configured_stops = TrafficStops.load([p['instanceName'] for p in base['advancedPointList']])
+        elif benchmark_seed is not None:
             if size != 100:
                 raise ValueError('跨区叉车联测仅使用百台规模')
             base, positions, self.configured_stops, self.batches = cross_warehouse(benchmark_seed)
@@ -96,6 +102,8 @@ class LightweightFleet:
         self.bounds = tuple(max(p['pos'][axis] for p in base['advancedPointList']) + 8 for axis in ('x', 'y'))
         scenario = (f'forklift-cross-100-{benchmark_seed}' if benchmark_seed is not None
                     else f'shared-{size}' if size else 'warehouse_v2')
+        if self.demo:
+            scenario = 'workcell-' + base['header']['mapName']
         with storage.db:
             state = storage.state()
             if state.get('lightweight_scenario', scenario) != scenario:
@@ -115,6 +123,10 @@ class LightweightFleet:
         try:
             from warehouse_sim.rolling_plan import RollingPolicy
             fleet = Fleet(graph, positions, feedback_handling=True, diagnostic_bids=8)
+            if self.demo:
+                for robot in fleet.robots.values():
+                    robot.model = self.demo['geometry']
+                    robot.payload_kg = 2000
             if size:
                 fleet.rolling_policy = RollingPolicy()
             service = service_type(fleet,
@@ -156,7 +168,7 @@ class LightweightFleet:
         return f'map-{map_id}'
 
     def prepare(self, document):
-        if self.size:
+        if self.size or self.demo:
             width, height = self.bounds
             graph = RouteGraph(document=document, clearance=lambda x, y: 0 <= x <= width and 0 <= y <= height)
             stops = self.configured_stops

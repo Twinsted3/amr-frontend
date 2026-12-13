@@ -470,6 +470,7 @@ def main():
     parser.add_argument('--ros-status-target', nargs=2, action='append', metavar=('VEHICLE_ID', 'LOCAL_PORT'),
                         default=[], help='仅接收该车号的 ROS 2 车况，可重复指定')
     parser.add_argument('--gazebo-url', help='已运行的 ROS/Gazebo 调度接口，例如 http://127.0.0.1:8866')
+    parser.add_argument('--workcell-demo', type=Path, help='仅轻量隔离测试使用的工位场景 JSON')
     parser.add_argument('--lightweight', action='store_true', help='启用控制台内置轻量仿真执行端')
     parser.add_argument('--resume-sim', action='store_true', help='从一致的轻量仿真检查点接续')
     parser.add_argument('--shared-vehicles', type=int, choices=(10, 100), help='启用共享路网的规模场景')
@@ -516,6 +517,8 @@ def main():
             parser.error(f'无法读取 ROS 2 接口配置：{error}')
     if args.mode == 'field' and args.gazebo_url is not None:
         parser.error('实车部署不接受仿真服务地址，请明确选择 --mode sim')
+    if args.workcell_demo and (not args.lightweight or args.shared_vehicles):
+        parser.error('--workcell-demo 仅用于独立轻量场景')
     if args.lightweight and (args.mode != 'sim' or args.gazebo_url is not None):
         parser.error('--lightweight 需搭配 --mode sim 且独立于 Gazebo')
     if (args.shared_vehicles or args.resume_sim) and not args.lightweight:
@@ -596,7 +599,7 @@ def main():
                 simulation_db = db_path.with_suffix('.execution.sqlite3') if args.resume_sim else None
                 server.fleet = LightweightFleet(server.dispatch, db_path.parent / 'sessions',
                                                args.shared_vehicles, resume_db=simulation_db,
-                                               benchmark_seed=args.fleet_benchmark_seed)
+                                               benchmark_seed=args.fleet_benchmark_seed, workcell_demo=args.workcell_demo)
             else:
                 server.fleet = Fleet(args.gazebo_url, server.dispatch)
             server.telemetry = Telemetry(SAMPLE_DIR, identity_prefix=SAMPLE_PREFIX)

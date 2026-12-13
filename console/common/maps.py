@@ -74,6 +74,17 @@ def parse_map(document, *, allow_empty=False):
         edge['length'] = sum(math.dist(a, b) for a, b in zip(edge['points'], edge['points'][1:]))
         if edge['from'] == edge['to'] or edge['length'] <= 0:
             raise ValueError('存在零长度路径')
+    if any('workcell' in point for point in document.get('advancedPointList', ())):
+        from pathlib import Path
+        import sys
+        source = str(Path(__file__).resolve().parents[2] / 'warehouse_dispatch_ws_20261104/src/warehouse_sim')
+        if source not in sys.path:
+            sys.path.insert(0, source)
+        from warehouse_sim.route_graph import RouteGraph
+        try:
+            RouteGraph(document=document, clearance=lambda x, y: True)
+        except (KeyError, TypeError, ValueError, ArithmeticError) as error:
+            raise ValueError(f'工位或有向轨迹校验失败 {error}') from error
     return {'name': name.strip(), 'stations': stations, 'background': background, 'edges': edges}
 
 
