@@ -1,11 +1,10 @@
 import copy
-import json
-from pathlib import Path
 from test_reliability import Rig
 
 
 class StationFaults(Rig):
     def profile(self):
+        from pathlib import Path
         return Path(__file__).parents[1]/'tools/resources/workcell.json'
 
     def retained(self,mutations):
@@ -102,6 +101,20 @@ class StationFaults(Rig):
         self.assertEqual(set(stages),{'dock','start','supply','stop','unlock','depart'})
         self.assertFalse(self.s.fleet.chargers)
         self.assertEqual(self.s.fleet.jobs['c'].state,'DONE')
+
+    def test_contact_loss_during_approach(self):
+        self.s.request(dict(type='charge',robot='v_1',goal='CP_A',id='c'))
+        self.until(lambda:self.s.vehicles['v_1']['grant'])
+        g=self.s.vehicles['v_1']['grant']
+        self.assertNotIn('charge_step',g)
+        self.now+=1.4
+        self.p['v_1'].advance()
+        self.now+=30
+        self.step(skip=['v_1'])
+        self.assertFalse(self.s.fresh('v_1'))
+        self.assertEqual(self.s.vehicles['v_1']['grant'],g)
+        self.assertEqual(self.s.fleet.chargers,{'CP_A':'v_1'})
+        self.until(lambda:self.s.fleet.jobs['c'].state=='DONE')
 
     def test_late_receipt_requires_fresh_recheck(self):
         self.s.request(dict(type='charge',robot='v_1',goal='CP_A',id='c'))

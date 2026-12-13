@@ -21,7 +21,7 @@ def audit_fields(data):
 def retired(s, name):
     v = s.vehicles[name]
     return (s.fresh(name) and v.get('phase') == 'idle' and not v['grant']
-            and not any(v.get(k) for k in ('charge','cell_hold','cancel','station_hold','switch'))
+            and not any(v.get(k) for k in ('charge','cell_hold','cancel','station_hold','switch','ticket_inventory'))
             and not s.group_for(name))
 
 
@@ -37,9 +37,10 @@ def act(s, data):
     if op == 'recheck':
         # Reopen the observation interval only. Never change physical facts or reissue an action.
         g = v.get('grant')
-        if (not g or g['grant_id'] != data.get('grant_id') or not j or j.id != r.job
+        if (not j or j.id != r.job or not (j.workcell or v.get('charge'))
+                or (g or {}).get('grant_id') != data.get('grant_id')
                 or s.clock()-s.heard.get(name,-math.inf) > s.freshness):
-            raise ValueError('current grant and responding peer required')
+            raise ValueError('current station operation and responding peer required')
         if j.workcell:
             j.workcell['started'] = s.clock()
         if v.get('charge'):

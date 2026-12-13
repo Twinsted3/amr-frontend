@@ -14,6 +14,7 @@ colcon --log-base "$run/build-log" build --base-paths "$W/src" --build-base "$ru
 source "$run/install/setup.bash"
 export ROS_DOMAIN_ID=92 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST GZ_IP=127.0.0.1
 unset ROS_STATIC_PEERS ROS_DISCOVERY_SERVER ROS_LOCALHOST_ONLY
+failed=0
 for scenario in four five; do
  sub="$run/verified-gz-$scenario"
  mkdir -p "$sub/maps"; cd "$sub"
@@ -28,8 +29,10 @@ for scenario in four five; do
    if python3 "$W/tools/g5_gazebo.py" "$sub/cutover.json" $count "$W/src/warehouse_sim/maps/warehouse.smap" >map.log 2>&1; then
      case "$scenario" in four) python3 "$W/tools/segment_traffic_probe.py" segmented >probe.log 2>&1 || tail -3 probe.log;; five) python3 "$W/tools/five_short_probe.py" --second-goal AP_PICK_01 >probe.log 2>&1 || tail -3 probe.log;; esac
    fi
+ if ! grep -q '"status": "PASS"' probe.log; then failed=1; fi
  kill -INT -- "-$launch" 2>/dev/null || true; sleep 4
  kill -TERM -- "-$launch" 2>/dev/null || true; sleep 2
  kill -KILL -- "-$launch" 2>/dev/null || true; wait "$launch" || true
 done
 touch "$run/physical.finished"
+exit "$failed"

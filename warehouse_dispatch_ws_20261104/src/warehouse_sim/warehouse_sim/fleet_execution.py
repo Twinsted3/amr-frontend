@@ -722,6 +722,10 @@ class FleetExecution:
         if not isinstance(orders, dict) or any(known.get(k)!=v for k,v in orders.items()):
             self.hold(name, 'invalid business order inventory')
             return
+        if orders:
+            self.vehicles[name]['ticket_inventory'] = dict(orders)
+        else:
+            self.vehicles[name].pop('ticket_inventory',None)
         for job in self.fleet.jobs.values():
             p = job.promise
             if not p or job.next_robot != name or job.state != 'QUEUED':

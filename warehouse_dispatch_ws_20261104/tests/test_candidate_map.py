@@ -78,6 +78,10 @@ class MapTest(Rig):
             alter(spec['document'])
             with self.assertRaises((ValueError,KeyError)):
                 self.act('map_save',expected=1,**spec)
+        spec=self.spec()
+        spec['chargers']['CP_A']['models']=['unavailable']
+        with self.assertRaises(ValueError):
+            self.act('map_save',expected=1,**spec)
         self.s.request(dict(id='active',type='move',robot='v_1',goal='ARC'))
         self.step()
         with self.assertRaises(ValueError):

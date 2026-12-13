@@ -76,6 +76,18 @@ def validate(s,spec):
     for owner in s.core.traffic['cargo'].values():
         if owner is not None and owner not in graph.stations:
             raise ValueError('unresolved inventory')
+    candidate.fleet.set_dispatch_closures(auth.closed | closed)
+    if s.fleet.charge_exits:
+        # Do not strand vehicles or make previously serviceable destinations lose all compatible energy exits.
+        models = {}
+        for robot in s.fleet.robots.values():
+            models.setdefault((robot.model,tuple(sorted(robot.performance.items()))),robot)
+        for robot in models.values():
+            for stop in s.stops:
+                before = s.fleet.charger_escape(stop,robot=robot,now=s.clock())[0]
+                after = candidate.fleet.charger_escape(stop,robot=robot,now=s.clock())[0]
+                if math.isfinite(before) and not math.isfinite(after):
+                    raise ValueError('candidate loses compatible charging access at '+stop)
     for v in s.vehicles.values():
         if v['station'] in s.fleet.charge_exits:
             raise ValueError('clear the charging bay first')
