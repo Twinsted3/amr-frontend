@@ -332,6 +332,11 @@ class FleetExecution:
             r = self.fleet.robots.get(data.get('robot'))
             if not r or data.get('goal') not in self.fleet.charge_exits:
                 raise ValueError('charge requires a vehicle and a configured charger exit')
+            if data.get('id') not in self.fleet.jobs:
+                if not self.fresh(data['robot']) or r.soc is None or r.soc >= self.fleet.release_soc:
+                    raise ValueError('charge requires fresh telemetry below release SOC')
+                if not self.fleet.charger_compatible(data['goal'],r):
+                    raise ValueError('incompatible charger')
         if not {data.get(k) for k in ('pickup', 'dropoff', 'goal') if k in data} <= self.stops:
             raise ValueError('task endpoint must be a configured holding point')
         if set(data.get('requirements', {}).get('via', [])) - self.stops:
@@ -484,6 +489,10 @@ class FleetExecution:
             if not self.authority.parked(sample.pose, bool(sample.cargo_id)) <= set(map(tuple, grant.get('motion_cells', grant['cells']))):
                 self.hold(name, 'pose outside granted envelope')
                 return
+            if (grant.get('charge_step') or grant.get('workcell')) and phase == 'interrupted':
+                v['phase'] = phase
+                self.hold(name,'interrupted station operation, reconcile occupied envelope')
+                return
             if grant.get('charge_step') and (msg.get('charger_fault') is True or self.clock()-v['charge']['at'] > 60):
                 self.hold(name,'charger fault or timeout')
                 return
@@ -562,7 +571,7 @@ class FleetExecution:
         for field in ('withdrawn','renew_requested','renew_id'):
             v.pop(field, None)
         if grant.get('charge_step'):
-            station_contract.advance_session(self,name,job,msg.get('device') or {'power_kw':0.,'locked':False,'charging':False})
+            station_contract.advance_session(self,name,job,msg.get('device'),arrived=True)
             return
         if grant['op'] == 'workcell_action':
             station_contract.complete_action(self,name,job,sample)

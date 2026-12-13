@@ -64,25 +64,25 @@ class ResourceWindow:
                 remaining += sum(self.duration(job.goals[0]))
         return remaining
 
-    def project(self, name, job, start, drive, traffic):
+    def project(self, name, job, start, drive, traffic, legs=()):
         fleet = self.fleet
         stops = fleet.remaining_stops(job)
-        queue, service_delta, events = 0., 0., []
+        queue, events = 0., []
         handling = fleet.vehicle_costs(fleet.robots[name])[4] if job.kind == 'transport' else 0.
-        speed = fleet.vehicle_costs(fleet.robots[name])[0]
+        elapsed = 0.
         # Driving already contains dock lane distance. Only replace its speed and service time.
         for index, node in enumerate(stops):
             cell = fleet.graph.workcells.get(node)
-            if not cell and node not in self.busy and node not in self.reservations:
+            if not legs and not cell and node not in self.busy and node not in self.reservations:
                 continue
             entering, service, exit_s = self.duration(node)
             if job.kind != 'transport' or node not in job.goals:
                 entering = service = exit_s = 0.
-            arrival = start + traffic + max(0., drive-handling)*(index+1)/len(stops) + queue + service_delta
-            if cell:
-                nominal = (entering+exit_s)*.28/speed
-                arrival = max(start, arrival-nominal)
-                service_delta += entering+service+exit_s-nominal
+            arrival = start + traffic + max(0., drive-handling)*(index+1)/len(stops) + queue
+            if legs:
+                elapsed += legs[index]
+                arrival = start + traffic + elapsed + queue
+                elapsed += entering + service + exit_s
             release = 0.
             if node in self.busy and self.busy[node][0] != name:
                 if node not in self.projections:
@@ -97,9 +97,7 @@ class ResourceWindow:
             end = arrival+wait+entering+service
             events.append(dict(station=node, arrival_s=arrival, queue_s=wait, entering_s=entering,
                                service_s=service, handled_s=end, exit_s=exit_s, release_s=end+exit_s))
-        if any(n in fleet.graph.workcells for n in stops):
-            service_delta -= handling
-        return drive + service_delta, traffic+queue, events
+        return (elapsed if legs else drive), traffic+queue, events
 
 
 def parking_cost(fleet, positions, now):

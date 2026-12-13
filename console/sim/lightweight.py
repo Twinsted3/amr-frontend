@@ -150,6 +150,8 @@ class LightweightFleet:
                 if self.conditions:
                     self.conditions.bay_open_at = checkpoint['bay_open_at']
             else:
+                if self.demo:
+                    self.execution.soc.update(self.demo.get('initial_soc',{}))
                 if benchmark_seed is not None:
                     prepare_forklifts(self.execution)
                 for robot, station in self.execution.positions.items():

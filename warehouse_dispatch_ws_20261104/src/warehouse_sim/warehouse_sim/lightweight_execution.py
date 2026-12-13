@@ -517,7 +517,9 @@ class LightweightExecution:
 
     def hold_blocked_segments(self):
         for robot, segment in list(self.active.items()):
-            lost = robot in self.feedback_unavailable or robot in self.stop_requests
+            job = self.fleet.jobs.get(self.fleet.robots[robot].job)
+            lost = (robot in self.feedback_unavailable or robot in self.stop_requests
+                    or (job and job.state == 'WORKCELL_HOLD'))
             if segment.backing_from is None:
                 blocked = lost or not self.closed_edges.isdisjoint(zip(segment.nodes, segment.nodes[1:]))
             else:
@@ -620,7 +622,8 @@ class LightweightExecution:
                 motion = command.get('workcell')
                 if motion and motion['phase'] == 'ingress':
                     self.workcell_holds[robot]['phase'] = 'docked'
-                elif motion and motion['phase'] == 'egress':
+                elif (motion and motion['phase'] == 'egress' and
+                      self.graph.workcells[motion['station']].cleared(self.graph,segment.points[-1])):
                     del self.workcell_holds[robot]
                 feedback.append(self.acknowledge(command, 'arrived', station=command['goal'],
                                                  clearance_pose=segment.points[-1] if motion else None))
@@ -875,6 +878,8 @@ class LightweightExecution:
                 item[1].get('priority', 0), self.wait_since.get(item[0]), self.tick,
                 120 if self.traffic_strategy == 'baseline' else 16)):
             if robot in self.active or robot in self.feedback_unavailable:
+                continue
+            if command.get('workcell') and self.fleet.robots[robot].blocked:
                 continue
             group = self.recovery_group(robot)
             step = self.recovery_plans[group][0] if group else None

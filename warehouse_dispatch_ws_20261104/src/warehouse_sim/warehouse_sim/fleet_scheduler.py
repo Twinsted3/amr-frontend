@@ -53,6 +53,10 @@ class FleetScheduler(Node):
                     self.map_version = saved
         self.graph = self.map_switch.graph(self.map_version)
         self.fleet = Fleet(self.graph, names,feedback_handling=self.get_parameter('feedback_handling').value)
+        if self.graph.workcells and self.get_parameter('demo_controls').value:
+            for vehicle in self.fleet.robots.values():
+                vehicle.model = 'SFL-CDD20-Y'
+                vehicle.payload_kg = 2000.
         if database and self.get_parameter('demo_controls').value and not self.fleet.feedback_handling:
             raise ValueError('persistent simulation controls require explicit feedback_handling=true')
         self.durable = DurableDispatch(self.fleet, database, self.map_version,simulation_controls=self.get_parameter('demo_controls').value) if database else None

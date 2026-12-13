@@ -71,6 +71,18 @@ class CellTest(unittest.TestCase):
         self.assertEqual(owner,self.f.workstations['PICK'])
         self.assertGreater(window.resources.remaining('PICK'),0.)
 
+    def test_timeout_retains_job_and_occupied_lane(self):
+        self.submit('second','v_2')
+        self.until(lambda: 'v_1' in self.e.workcell_holds)
+        job = self.f.jobs['first']
+        job.workcell['started'] -= 500
+        for _ in range(8):
+            self.e.step()
+        self.assertEqual(job.state,'WORKCELL_HOLD')
+        self.assertEqual(self.f.workstations['PICK']['phase'],'uncertain')
+        self.assertEqual(self.f.jobs['second'].state,'QUEUED')
+        self.assertIn('v_1',self.e.workcell_holds)
+
     def test_repeated_receipt(self):
         self.e.feedback_profile = {'handling_done': dict(delay_ticks=1, retry_ticks=0, duplicate_delay_ticks=2)}
         self.until(lambda: self.f.jobs['first'].state == 'DONE')

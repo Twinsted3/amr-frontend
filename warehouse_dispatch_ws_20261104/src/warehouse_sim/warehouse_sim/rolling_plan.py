@@ -79,12 +79,19 @@ class PlanWindow:
         stops = fleet.remaining_stops(job)
         key = (robot.model, start, yaw, stops, job.kind, job.requirements.get('pallet'), tuple(sorted(robot.performance.items())))
         if key not in self.legs:
-            empty, loaded = fleet.dispatch_trip(start, stops, transport=job.kind == 'transport',
-                                                 robot=robot, pallet=job.requirements.get('pallet'), yaw=yaw)
+            legs = []
+            if self.resources and job.kind == 'transport' and fleet.graph.workcells.keys() & set(stops):
+                empty, loaded, route = fleet.workcell_trip(start, stops, robot, job.requirements.get('pallet'),
+                                                           yaw, loaded=False, legs=legs)
+            else:
+                empty, loaded = fleet.dispatch_trip(start, stops, transport=job.kind == 'transport',
+                                                     robot=robot, pallet=job.requirements.get('pallet'), yaw=yaw)
             es, ls, ee, le, service = fleet.vehicle_costs(robot)
             travel = empty / es + loaded / ls + (service if job.kind == 'transport' else 0.)
             wait = 0.
-            if fleet.edge_wait_s:
+            if fleet.edge_wait_s and legs:
+                wait = max((fleet.edge_wait_s.get(e,0.) for e in zip(route, route[1:])),default=0.)
+            elif fleet.edge_wait_s:
                 for a, b in zip((start, *stops), stops):
                     route, _ = fleet.graph.bid_route(a, b, fleet.dispatch_closed_edges)
                     wait = max(wait, max((fleet.edge_wait_s.get(edge, 0.) for edge in zip(route, route[1:])), default=0.))
@@ -92,7 +99,7 @@ class PlanWindow:
             if fleet.energy:
                 burn = max(burn, fleet.energy.burn(empty, loaded, fleet.dock_distance(job), service,
                                                    2 if job.kind == 'transport' else 0))
-            self.legs[key] = travel, wait, burn, empty
+            self.legs[key] = travel, wait, burn, empty, [m/(ls if load else es) for m,load in legs]
         return self.legs[key]
 
     def project(self, name, chain):
@@ -103,10 +110,10 @@ class PlanWindow:
         for job in chain:
             if job.requested_robot not in (None, name) or job.transfer_from == name or not fleet.vehicle_fits(job, robot):
                 raise ValueError('incompatible')
-            drive, traffic_wait, burn, empty_m = self.leg(name, station, yaw, job)
+            drive, traffic_wait, burn, empty_m, legs = self.leg(name, station, yaw, job)
             # A known busy station is a prediction, never an early booking.
             if self.resources:
-                drive, delay, events = self.resources.project(name, job, clock, drive, traffic_wait)
+                drive, delay, events = self.resources.project(name, job, clock, drive, traffic_wait, legs)
                 if not math.isfinite(delay):
                     raise ValueError('release_unknown')
                 self.timelines[name,job.id] = events

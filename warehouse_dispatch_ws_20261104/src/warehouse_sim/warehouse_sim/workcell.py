@@ -123,7 +123,7 @@ def load_workcell_profiles(graph, error_type, forklift_shape):
             raise error_type(f'{station}: workcell ingress must end and egress must start at the station')
         pickup, dropoff = raw['pickup_height_m'], raw['dropoff_height_m']
         if (not all(type(height) in (float, int) and math.isfinite(height) for height in (pickup, dropoff))
-                or not 0 <= dropoff < pickup or pickup - dropoff < .04):
+                or not 0 <= dropoff < pickup <= 1.6 or pickup - dropoff < .04):
             raise error_type(f'{station}: invalid fork heights')
         if 'maneuver' in options:
             options['maneuver'] = tuple(options['maneuver'])

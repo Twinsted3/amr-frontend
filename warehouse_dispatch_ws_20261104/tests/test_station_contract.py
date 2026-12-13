@@ -62,6 +62,30 @@ class StationContract(unittest.TestCase):
         self.assertFalse(self.service.fleet.chargers)
         self.assertEqual(self.service.core.traffic['cargo'],{'transport':'DROP'})
 
+    def test_low_soc_schedules_automatic_supply(self):
+        self.peers['v_1'].state['soc'] = .17
+        self.until(lambda v:v.get('charge',{}).get('step')=='supply')
+        job = self.service.fleet.jobs[self.service.vehicles['v_1']['charge']['job']]
+        self.assertEqual(job.charge_trigger,'automatic')
+        self.until(lambda v:job.state=='DONE')
+        self.assertEqual(self.service.vehicles['v_1']['station'],'PP_A')
+        self.assertFalse(self.service.fleet.chargers)
+        self.assertGreater(self.service.fleet.robots['v_1'].soc,.79)
+        self.peers['v_1'].state['soc'] = .82
+        self.step()
+        with self.assertRaises(ValueError):
+            self.job('charge')
+
+    def test_charger_fault_and_expired_feedback(self):
+        self.job('charge')
+        self.until(lambda v:v.get('charge',{}).get('step')=='supply' and v['grant'])
+        self.step(lambda msg:msg.update(charger_fault=True))
+        self.assertFalse(self.service.fresh('v_1'))
+        self.now += 62
+        self.step()
+        self.assertFalse(self.service.fresh('v_1'))
+        self.assertEqual(self.service.fleet.chargers,{'CP_A':'v_1'})
+
     def test_failure_timeout_and_disconnect(self):
         self.job('charge')
         self.until(lambda v:v.get('charge',{}).get('step')=='unlock' and v['grant'])

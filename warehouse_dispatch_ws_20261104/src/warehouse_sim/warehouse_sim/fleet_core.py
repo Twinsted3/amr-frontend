@@ -321,7 +321,7 @@ class Fleet:
         if self.graph.workcells and job.kind == 'transport':
             for station in job.goals:
                 profile = self.graph.workcells.get(station)
-                if profile and ((robot.model or 'SFL-CDD20-Y') not in profile.models
+                if profile and (robot.model not in profile.models
                         or job.requirements.get('pallet', profile.pallet) != profile.pallet
                         or job.requirements.get('payload_kg', 0) > profile.payload_kg):
                     return False
@@ -393,7 +393,7 @@ class Fleet:
             return 0., approach + onward
         return (approach, onward) if transport else (approach + onward, 0.)
 
-    def workcell_trip(self, start, stops, robot, pallet, yaw, *, loaded):
+    def workcell_trip(self, start, stops, robot, pallet, yaw, *, loaded, legs=None):
         empty, carrying, route = 0., 0., [start]
         closed = self.dispatch_closed_edges | self.graph.workcell_edges
         for index, destination in enumerate(stops):
@@ -405,6 +405,8 @@ class Fleet:
                 route[-1], approaching, shape, closed, start_yaw=yaw,
                 no_stop_stations=self.route_no_stop_stations)
             route.extend(leg[1:])
+            if legs is not None:
+                legs.append((length,has_load))
             if has_load:
                 carrying += length
             else:
@@ -918,7 +920,13 @@ class Fleet:
             if r.job:
                 j = self.jobs[r.job]
                 if self.charge_exits is None and j.workcell and (now-j.workcell['started'])*getattr(self, 'plan_seconds_per_unit', 1.) > self.graph.workcells[j.workcell['station']].timeout_s:
-                    self.fail(j, 'workcell timed out, retain physical footprint')
+                    if j.state != 'WORKCELL_HOLD':
+                        j.state, r.blocked = 'WORKCELL_HOLD', True
+                        j.reason = 'workcell timeout, reconcile physical footprint'
+                        for booking in self.workstations.values():
+                            if booking['job'] == j.id:
+                                booking['phase'] = 'uncertain'
+                        self.emit('workcell_timeout', task_id=j.id, robot=name, requires_operator=True)
                     continue
                 # Validate health BEFORE producing the next motion/action.
                 # Paused and transition states still own physical resources.

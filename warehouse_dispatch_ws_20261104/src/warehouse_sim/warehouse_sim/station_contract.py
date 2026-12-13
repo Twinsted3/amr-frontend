@@ -114,22 +114,22 @@ def begin_session(service, name, job):
     advance_session(service,name,job)
 
 
-def advance_session(service, name, job, receipt=None):
+def advance_session(service, name, job, receipt=None, *, arrived=False):
     f, v = service.fleet, service.vehicles[name]
     session = v['charge']
     bay, target = session['bay'], session['target']
-    if receipt:
+    if arrived:
         step = session['step']
         session.update(at=service.clock(), last_soc=f.robots[name].soc)
-        service.event('charger_feedback',name,task_id=job.id,station=bay,step=step,
-                      soc=session['last_soc'], power_kw=receipt['power_kw'], locked=receipt['locked'],
-                      charging=receipt['charging'], source='virtual_candidate')
         if step == 'depart':
             service.event('charger_cleared',name,task_id=job.id,station=bay,pose=v['pose'])
             v.pop('charge')
             v['intent'] = None
             f.finish(job)
             return
+        service.event('charger_feedback',name,task_id=job.id,station=bay,step=step,
+                      soc=session['last_soc'], power_kw=receipt['power_kw'], locked=receipt['locked'],
+                      charging=receipt['charging'], source='virtual_candidate')
         reached = session['last_soc'] >= target
         session['step'] = {'dock':'start', 'start':'stop' if reached else 'supply',
                            'supply':'stop' if reached else 'supply','stop':'unlock','unlock':'depart'}[step]
