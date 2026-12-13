@@ -157,7 +157,17 @@ def station_feedback(service, name, grant, msg, sample, job):
             bay = service.graph.stations[s['bay']]['pos']
             return (grant['end'] == service.fleet.charge_exits[s['bay']]
                     and dist(sample.pose[:2],(bay['x'],bay['y'])) >= 4.9)
-        return check_charging_receipt(grant,msg.get('device'),sample.soc,s['last_soc'])
+        receipt = msg.get('device')
+        if not check_charging_receipt(grant,receipt,sample.soc,s['last_soc']):
+            return False
+        if step=='supply':
+            seconds = receipt.get('model_seconds')
+            if type(seconds) not in (int,float) or not 0 < seconds <= 86400:
+                return False
+            energy = service.fleet.energy
+            possible = receipt['power_kw']*seconds/(3600*energy.capacity_kwh)
+            return sample.soc <= s['last_soc']+possible+1e-6
+        return True
     if not job.workcell or grant['op'] not in ('handling','workcell_action'):
         return True
     cell = service.graph.workcells[job.workcell['station']]

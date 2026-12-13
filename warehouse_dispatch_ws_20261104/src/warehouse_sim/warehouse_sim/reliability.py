@@ -28,7 +28,7 @@ def retired(s, name):
 def act(s, data):
     op, name = data['operation'], data.get('robot')
     f, t = s.fleet, s.core.traffic
-    if name not in s.homes or s.core.fenced:
+    if name not in s.homes or (s.core.fenced and op!='recheck'):
         raise ValueError('registered vehicle and reconciled authority required')
     proof = audit_fields(data)
     r, v = f.robots[name], s.vehicles[name]
@@ -53,6 +53,12 @@ def act(s, data):
         if r.job:
             v['pause_job'] = r.job
         s.hold(name,'isolated by operator')
+    elif op=='restore_auto' and v.get('isolated') and v.get('owner','auto')=='auto':
+        if (v.get('grant') or v.get('switch') or s.clock()-v.get('verified_at',-math.inf)>s.freshness):
+            raise ValueError('reconcile the current execution and verified stop first')
+        v.pop('isolated')
+        s.hold(name,'waiting for fresh auto confirmation')
+        result='awaiting_auto'
     elif op in ('take_manual','restore_auto'):
         manual = v.get('owner') == 'manual'
         if v.get('switch') or r.job or v.get('loaded') or v.get('grant') or v.get('charge') or v.get('cell_hold') or v.get('station_hold'):
@@ -126,9 +132,13 @@ def control(s, name, sample, msg):
     switch = v.get('switch')
     if not (switch or v.get('isolated') or v.get('owner')=='manual'):
         return False
+    if v.get('isolated') and not switch and v.get('owner','auto')=='auto':
+        # Run the ordinary identity, cargo, device and clearance checks even while isolated.
+        v.pop('verified_at',None)
+        return False
     pos = s.graph.stations[v['station']]['pos']
     ok = (sample.localization_valid and sample.cargo_verified and not sample.cargo_id
-          and not v.get('loaded') and not v['grant'] and msg.get('phase')=='idle'
+          and msg.get('executed_generation')==v['generation'] and not v.get('loaded') and not v['grant'] and msg.get('phase')=='idle'
           and sample.stopped and not sample.active_command_id and not sample.active_grant_id
           and msg.get('safety')=='ready' and msg.get('fault') is False and not msg.get('orders')
           and math.dist(sample.pose[:2],(pos['x'],pos['y']))<=.05 and v['pose']
@@ -146,12 +156,11 @@ def control(s, name, sample, msg):
                 if expected=='auto':
                     v.pop('isolated',None)
                     return False
+    s.hold(name,'isolated or control transfer')
     if ok and not v.get('switch') and msg.get('control')==v.get('owner','auto'):
         v['verified_at']=s.clock()
-    s.hold(name,'isolated or control transfer')
     v['bounded'] = bool(ok)
-    # Permit reconciliation of an existing grant, never issue a new prefix.
-    return not (v.get('isolated') and not switch and v.get('owner','auto')=='auto' and v['grant'])
+    return True
 
 
 def peer_control(peer, request):

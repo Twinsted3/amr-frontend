@@ -68,7 +68,7 @@ class VirtualPeer:
                     localized=True, control=state.get('control','auto'), control_ack=state.get('control_ack'), safety='ready', fault=False, cargo_known=True,
                     cargo_id=state['cargo_id'], phase=state['phase'], retired=state['retired'],
                     origin_boot=active.get('boot'), stop_command_id=state.get('stop_id'), renew_id=state.get('renew_id'),
-                    starts=state['starts'], station_hold=state.get('station_hold'), orders=state.get('orders', {}), order_receipt=state.get('order_receipt'),
+                    executed_generation=state['generation'], starts=state['starts'], station_hold=state.get('station_hold'), orders=state.get('orders', {}), order_receipt=state.get('order_receipt'),
                     **{k: active.get(k) for k in ('job','task_id','command_id','grant_id','generation')})
 
     def accept(self, envelope):
@@ -200,7 +200,8 @@ class VirtualPeer:
                         state['soc'] = min(c['target_soc'],state['soc'] + power*.5/self.energy.capacity_kwh)
                     state['device'] = dict(**{k:c[k] for k in ('bay','grant_id','charge_step','job','robot')},
                                            charging=running, power_kw=power, locked=step!='unlock',
-                                           contact=True, fault=False, source='virtual_device')
+                                           contact=True, fault=False, source='virtual_device',
+                                           model_seconds=1800 if step=='supply' else 0)
                 if c['op'] in ('handling','workcell_action'):
                     if c.get('workcell'):
                         state['handling_result'] = dict(grant_id=c['grant_id'], parent=c['parent'],

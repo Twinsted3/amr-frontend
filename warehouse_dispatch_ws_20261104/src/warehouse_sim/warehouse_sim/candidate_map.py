@@ -159,7 +159,8 @@ def receive(s,name,msg):
     valid = (ack.get('ok') is True and type(msg.get('map_version')) is int and msg['map_version']==expected
              and msg.get('map_name')==s.map_name and msg.get('localized') is True and msg.get('stopped') is True
              and msg.get('safety')=='ready' and msg.get('control')=='auto' and msg.get('fault') is False
-             and msg.get('phase')=='idle' and msg.get('cargo_known') is True and msg.get('cargo_id') is None
+             and msg.get('phase')=='idle' and msg.get('executed_generation')==v['generation']
+             and msg.get('cargo_known') is True and msg.get('cargo_id') is None
              and not any(msg.get(k) for k in ('command_id','grant_id','orders','station_hold'))
              and isinstance(pose,list) and len(pose)==3 and math.dist(pose[:2],v['pose'][:2])<=.05
              and abs(math.remainder(pose[2]-v['pose'][2],math.tau))<=.01)

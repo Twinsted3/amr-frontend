@@ -445,11 +445,14 @@ class FleetExecution:
                     self.event('vehicle_boot', name, boot=boot, previous=previous_boot, box=box)
                 acks = []
                 self.consume(name, msg, sample, acks)
-                if v.get('isolated') and v['safe']:
-                    self.hold(name,'isolated, retired prefix')
-                    v['bounded'] = True
                 if v['safe']:
                     self.order_feedback(name, msg, acks)
+                if v.get('isolated') and v['safe']:
+                    self.hold(name,'isolated by operator')
+                    v['bounded'] = True
+                    if sample.stopped and not v['grant'] and v['phase']=='idle':
+                        v['verified_at'] = now
+                if v['safe']:
                     self.last_seen[name] = now
                 if all(item['pose'] is not None for item in self.vehicles.values()):
                     if self.core.fenced and all(self.fresh(n) or
@@ -507,6 +510,7 @@ class FleetExecution:
         v = self.vehicles[name]
         if v['reason'] != reason:
             self.event('protection', name, reason=reason)
+        v.pop('verified_at',None)
         v.update(safe=False, reason=reason, bounded=False)
 
     def consume(self, name, msg, sample, acks):
@@ -531,11 +535,14 @@ class FleetExecution:
             if not self.authority.parked(sample.pose, bool(sample.cargo_id)) <= set(map(tuple, grant.get('motion_cells', grant['cells']))):
                 self.hold(name, 'pose outside granted envelope')
                 return
-            if (grant.get('charge_step') or grant.get('workcell')) and phase == 'interrupted':
+            if phase in ('interrupted','stopped'):
                 v['phase'] = phase
-                self.hold(name,'interrupted station operation, reconcile occupied envelope')
+                self.hold(name,'interrupted operation, reconcile occupied envelope')
+                v['bounded'] = sample.stopped
                 return
-            if phase in ('accepted','executing') and self.clock()-grant.get('issued',self.clock()) > grant['lease_s'] and self.clock() >= self.renew_until.get(grant['grant_id'],0):
+            if (grant['op']=='segment' and phase in ('accepted','executing')
+                    and self.clock()-grant.get('issued',self.clock()) > grant['lease_s']
+                    and self.clock() >= self.renew_until.get(grant['grant_id'],0)):
                 self.hold(name,'execution timeout, preserve corridor')
                 return
             if grant.get('charge_step') and (msg.get('charger_fault') is True or station_contract.expired(self,v['charge'])):
@@ -546,6 +553,9 @@ class FleetExecution:
             if sample.cargo_id != expected:
                 self.hold(name, 'cargo ledger mismatch')
                 return
+        elif type(msg.get('executed_generation')) is not int or msg['executed_generation']!=v['generation']:
+            self.hold(name,'execution generation differs from restored authority')
+            return
         elif (phase != 'idle' or not sample.stopped or sample.active_grant_id is not None
               or sample.active_command_id is not None or sample.cargo_id != expected
               or math.dist(sample.pose[:2], pose_at(self.graph, v['station'])[:2]) > .05):
