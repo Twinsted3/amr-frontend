@@ -67,7 +67,7 @@ def parking_for_idle_workstations(fleet, positions, homes, unavailable, *, block
     waiting_for_parking = {job.requested_robot for job in fleet.jobs.values()
                            if job.kind == 'return' and job.state == 'QUEUED'}
     options = {station for station in homes.values() if station.startswith(('HOME_', 'PP_'))} - reserved
-    if blocked_idle:
+    if blocked_idle or getattr(fleet,'regional_parking', False):
         options.update(n for n in fleet.graph.stations if n.startswith(('PP_', 'RING_PARK_')) and n not in reserved)
     if closed:
         options.difference_update(n for n in options.copy() if not any((p,n) not in closed for p,_ in fleet.graph.incoming(n)))
@@ -89,7 +89,15 @@ def parking_for_idle_workstations(fleet, positions, homes, unavailable, *, block
         reachable = []
         for bay in sorted(options):
             try:
-                if forbidden:
+                if cost:
+                    from warehouse_sim.route_graph import forklift_footprint
+                    _, distance = fleet.graph.vehicle_bid_route(
+                        station,bay,forklift_footprint(robot.model),forbidden | fleet.dispatch_closed_edges | fleet.graph.workcell_edges,
+                        start_yaw=fleet.route_headings.get(name),no_stop_stations=fleet.route_no_stop_stations)
+                    escape, reserve = fleet.charger_escape(bay,robot=robot,now=now)
+                    if robot.soc < reserve + (distance+escape)*fleet.vehicle_costs(robot)[2]:
+                        continue
+                elif forbidden:
                     _, distance = fleet.graph.bid_route(station, bay, forbidden | fleet.dispatch_closed_edges)
                 else:
                     distance = fleet.dispatch_distance(station, bay)

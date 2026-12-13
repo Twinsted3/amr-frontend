@@ -15,8 +15,11 @@ sys.path[:0]=[str(W/'tools'),str(W/'src/warehouse_sim'),str(ROOT/'console'),str(
 from shared_fleet_acceptance import api, console, peak_rss_mib
 
 
-def run(server, impaired, max_ticks=160, drain_ticks=0):
+def run(server, impaired, max_ticks=160, drain_ticks=0, *, resource_policy=False):
     engine=server.fleet.execution
+    if resource_policy:
+        from dataclasses import replace
+        engine.fleet.rolling_policy = replace(engine.fleet.rolling_policy,resource_windows=True,risk_limited_orders=True)
     names=list(engine.positions)
     for i,name in enumerate(names):
         engine.soc[name]=.94
@@ -118,6 +121,22 @@ def priority_stream(server):
     return dict(legal=len(admitted),arrival_steps=36,ticks=engine.tick,overlap_cells=engine.overlap_cells,jobs=admitted)
 
 
+def extra_bay(size):
+    # Separate infrastructure sensitivity test. Never move a disabled peer or retire its bay.
+    from warehouse_sim.shared_warehouse import shared_warehouse
+    doc, positions, stops, tasks = shared_warehouse(size)
+    points = {n['instanceName']:n for n in doc['advancedPointList']}
+    for key,x,y in [('CP_AUX',18,35),('PP_EXIT_AUX_0',10,35),('PP_EXIT_AUX_1',11,44),
+                    ('PP_EXIT_AUX_2',11,26)]:
+        points[key] = dict(instanceName=key,pos=dict(x=x,y=y))
+        doc['advancedPointList'].append(points[key])
+    for node in ('HOME_0','HOME_1','HOME_2','PP_EXIT_AUX_0','PP_EXIT_AUX_1','PP_EXIT_AUX_2'):
+        for a,b in [(points[node],points['CP_AUX']),(points['CP_AUX'],points[node])]:
+            controls = [{k:(a['pos'][k]*(3-i)+b['pos'][k]*i)/3 for k in ('x','y')} for i in (1,2)]
+            doc['advancedCurveList'].append(dict(startPos=a,endPos=b,controlPos1=controls[0],controlPos2=controls[1]))
+    return doc,positions,stops,tasks
+
+
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output',type=Path)
@@ -125,9 +144,21 @@ if __name__=='__main__':
     parser.add_argument('--ticks', type=int, default=160, help='observation window after the three waves')
     parser.add_argument('--drain-ticks', type=int, default=0, help='additional ticks after recording the original window')
     parser.add_argument('--priority-stream', action='store_true',help='36 successive mixed-priority arrivals on a ten-vehicle warehouse')
+    parser.add_argument('--extra-bay',action='store_true')
+    parser.add_argument('--resource-policy',action='store_true')
     opt=parser.parse_args()
+    if opt.extra_bay:
+        if not opt.impaired:
+            parser.error('extra bay is only a changed-infrastructure impaired sensitivity')
+        import sim.lightweight
+        sim.lightweight.shared_warehouse = extra_bay
     if opt.ticks < 1 or opt.drain_ticks < 0:
         parser.error('--ticks must be positive')
     with tempfile.TemporaryDirectory() as td, console(10 if opt.priority_stream else 100,Path(td)) as server:
-        result=priority_stream(server) if opt.priority_stream else run(server,opt.impaired,opt.ticks,opt.drain_ticks)
+        if opt.priority_stream and opt.resource_policy:
+            from dataclasses import replace
+            f = server.fleet.execution.fleet
+            f.rolling_policy = replace(f.rolling_policy,resource_windows=True,risk_limited_orders=True)
+        result=priority_stream(server) if opt.priority_stream else run(server,opt.impaired,opt.ticks,opt.drain_ticks,resource_policy=opt.resource_policy)
+        result.update(extra_bay=opt.extra_bay, resource_policy=opt.resource_policy)
     opt.output.write_text(json.dumps(result,indent=2,ensure_ascii=False),encoding='utf-8')

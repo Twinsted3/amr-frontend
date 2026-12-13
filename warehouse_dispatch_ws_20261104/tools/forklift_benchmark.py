@@ -92,13 +92,19 @@ class TrafficMeasurements:
 
 
 def exercise(server, seed, *, optimized=True, max_ticks=800, verbose=False, fixed_horizon=False, replay=None,
-             traffic_strategy=None):
+             traffic_strategy=None, resource_policy=False):
+    def activate(fleet):
+        if resource_policy:
+            from dataclasses import replace
+            fleet.rolling_policy = replace(fleet.rolling_policy, resource_windows=True, risk_limited_orders=True)
+            fleet.joint_charging = True
     app = server.fleet
     engine = app.execution
     if traffic_strategy:
         engine.traffic_strategy = traffic_strategy
     traffic_samples = TrafficMeasurements()
     metrics = prepare_forklifts(engine, optimized=optimized)
+    activate(engine.fleet)
     for index in (3, 4, 8, 9):
         engine.configure({'operation': 'set_traffic_zone', 'zone': f'aisle-{index}',
                           'capacity': 3, 'stations': [f'J_{index * 5 + i}' for i in range(5)]})
@@ -185,6 +191,7 @@ def exercise(server, seed, *, optimized=True, max_ticks=800, verbose=False, fixe
                                    resume_db=app.resume_db, benchmark_seed=seed)
             server.fleet = app
             engine = app.execution
+            activate(engine.fleet)
             restarted = dict(tick=tick, retained_outages=sorted(engine.feedback_unavailable),
                              active_claims=sum(bool(record[-2]) for record in claims.values()),
                              cargo_claims=sum(bool(record[3]) for record in claims.values()),
@@ -323,7 +330,7 @@ def exercise(server, seed, *, optimized=True, max_ticks=800, verbose=False, fixe
                 peak_rss_mib=peak_rss_mib())
 
 
-def run(seed, optimized, max_ticks, verbose, fixed_horizon=False, *, replay_output=None, traffic_strategy=None):
+def run(seed, optimized, max_ticks, verbose, fixed_horizon=False, *, replay_output=None, traffic_strategy=None, resource_policy=False):
     with tempfile.TemporaryDirectory() as directory, console(100, Path(directory), restart=True,
                                                              benchmark_seed=seed) as server:
         started = time.perf_counter()
@@ -334,7 +341,8 @@ def run(seed, optimized, max_ticks, verbose, fixed_horizon=False, *, replay_outp
             map_name = server.dispatch.map(app.map_id, raw=True)['header']['mapName']
             replay = FleetReplay(app.execution, map_name, seed, sum(map(len, app.batches)))
         result = exercise(server, seed, optimized=optimized, max_ticks=max_ticks, verbose=verbose,
-                          fixed_horizon=fixed_horizon, replay=replay, traffic_strategy=traffic_strategy)
+                          fixed_horizon=fixed_horizon, replay=replay, traffic_strategy=traffic_strategy, resource_policy=resource_policy)
+        result['resource_policy'] = resource_policy
         result['cpu_s'] = time.process_time() - cpu_started
         result['wall_s'] = time.perf_counter() - started
         return (result, replay) if replay_output is not None else result
@@ -349,12 +357,18 @@ def main():
     parser.add_argument('--compare-charging', action='store_true')
     parser.add_argument('--verbose-progress', action='store_true')
     parser.add_argument('--traffic-strategy', choices=('baseline', 'aging', 'windows'))
+    parser.add_argument('--resource-policy',action='store_true')
+    parser.add_argument('--fixed-window',action='store_true')
+    parser.add_argument('--nearest',action='store_true')
     args = parser.parse_args()
+    if args.nearest and (args.replay or args.compare_charging or args.resource_policy):
+        parser.error('nearest is a separate baseline')
     if args.max_ticks < 1:
         parser.error('--max-ticks 必须至少为 1')
     if args.report is not None and args.replay is not None and args.report.resolve() == args.replay.resolve():
         parser.error('--report 和 --replay 必须使用不同文件')
-    run_result = run(args.seed, True, args.max_ticks, args.verbose_progress, args.compare_charging,
+    run_result = run(args.seed, not args.nearest, args.max_ticks, args.verbose_progress, args.compare_charging or args.fixed_window,
+                     resource_policy=args.resource_policy,
                      replay_output=args.replay, traffic_strategy=args.traffic_strategy)
     optimized, replay = run_result if args.replay is not None else (run_result, None)
     if args.compare_charging:

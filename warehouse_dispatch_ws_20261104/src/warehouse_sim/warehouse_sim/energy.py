@@ -38,7 +38,7 @@ class EnergyModel:
         return min(.8, max(.55, self.reserve+business_burn+.20)) if spare and queued else .8
 
 
-def joint_slots(names, service, ready, critical, age, pressure):
+def joint_slots(names, service, ready, critical, age, pressure, *, wait_first=True):
     """Bounded nonpreemptive list scheduling. Only the first free slot is executable."""
     times = dict(ready)
     order = sorted(names, key=lambda n: (n not in critical,
@@ -52,7 +52,9 @@ def joint_slots(names, service, ready, critical, age, pressure):
         if not slots:
             continue
         free = [x for x in slots if x[1] == 0]
-        finish, start, bay = min((free if n in critical else []) or slots)
+        # A forecast can prefer a busy fast connector even when a slow free one
+        # would start immediately. Reserve the latter for low-slack cohorts first.
+        finish, start, bay = min((free if wait_first or n in critical else []) or slots)
         if start == 0:
             chosen[n] = bay
         times[bay] = max(finish, 1e-9)

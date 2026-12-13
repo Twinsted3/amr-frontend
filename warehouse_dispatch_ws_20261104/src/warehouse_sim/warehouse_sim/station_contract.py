@@ -41,6 +41,7 @@ def configure(service, config):
     f.configure_workload_charging(config.get('workload_charging', {'station_groups':{}}))
     f.predictive_charging = f.joint_charging = True
     f.charge_homes = service.homes
+    f.regional_parking = config.get('regional_parking') is True
 
 
 def workcell_passage(service, name, job, closed):
@@ -98,7 +99,16 @@ def begin_session(service, name, job):
     bay = job.goals[0]
     if f.chargers.get(bay) != name or v['station'] != bay:
         raise ValueError('charger ownership mismatch')
-    target = f.energy.target(0., job.charge_trigger=='idle_topup', bool(f.charge_waiting))
+    upcoming = [j for j in f.jobs.values() if j.state=='QUEUED' and j.kind in ('move','standby','transport')
+                and (j.next_robot or j.requested_robot) in (name,None)]
+    burn = 0.
+    for following in upcoming[:4]:
+        try:
+            distance = f.dispatch_distance(f.charge_exits[bay], f.remaining_stops(following)[0])
+            burn = max(burn,f.energy.burn(empty=distance,lifts=2 if following.kind=='transport' else 0))
+        except ValueError:
+            continue
+    target = f.energy.target(burn,job.charge_trigger in ('idle_topup','workload_topup'),bool(upcoming))
     v['charge'] = dict(bay=bay, job=job.id, target=max(target,f.robots[name].soc),
                        step='dock', last_soc=f.robots[name].soc, at=service.clock())
     advance_session(service,name,job)

@@ -603,6 +603,12 @@ class FleetExecution:
         supplied = {key for key, loc in self.core.traffic['cargo'].items() if loc == self.fleet.jobs[key].goals[0]}
         self.fleet.set_dispatch_closures(self.authority.closed | set(map(tuple, self.core.traffic.get('closures', ()))))
         self.fleet.charge_closed_edges = self.fleet.dispatch_closed_edges | self.graph.workcell_edges
+        if self.fleet.regional_parking:
+            from warehouse_sim.admission_policy import parking_for_idle_workstations
+            parking = parking_for_idle_workstations(self.fleet,{n:v['station'] for n,v in self.vehicles.items()},
+                self.homes,absent,closed=self.fleet.dispatch_closed_edges,now=now)
+            if parking:
+                self.fleet.queue_returns(self.fleet.return_plan(parking, clearance=True),now)
         if self.plan_worker:
             self.plan_worker.collect(self.fleet, absent, supplied)
         if now - self.last_plan >= (.1 if self.plan_worker else 1.):
