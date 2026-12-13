@@ -12,7 +12,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 
 from warehouse_sim.ap13_scene import selected_scene
-from warehouse_sim.route_graph import RouteGraph
+from warehouse_sim.route_graph import FORKLIFT_MODEL, RouteGraph, forklift_footprint
 from warehouse_sim.workcell import FORK_TOLERANCE_M, POSITION_TOLERANCE_M, station_pose_matches
 
 
@@ -63,12 +63,15 @@ class Observer(Node):
                                 and other['event'] == 'arrived'), None))
                   for event in self.events if event['event'] == 'dispatched' and event.get('workcell_phase')]
         operations = [event for event in self.events if event['event'] == 'handling_done' and event.get('cargo_id') == identity]
-        assert len(stages) == 4 and len(operations) == 2, (stages, operations)
+        stations = ('AP13', 'AP_WORKCELL_DROP')
+        expected_stages = [(station, phase) for station in stations
+                           for phase in ('maneuver', 'ingress', 'egress')
+                           if phase != 'maneuver' or graph.workcells[station].maneuver]
+        assert len(stages) == len(expected_stages) and len(operations) == 2, (stages, operations)
         summary = {'job_id': identity, 'elapsed_wall_s': round(stages[-1][1]['observed'] -
                    next(event['observed'] for event in self.dispatch if event['event'] == 'request_accepted'
                         and event.get('task_id') == identity), 3), 'moves': [], 'handling': []}
-        for (motion, result), station, phase in zip(stages, ['AP13', 'AP13', 'AP_WORKCELL_DROP', 'AP_WORKCELL_DROP'],
-                                                   ['ingress', 'egress'] * 2):
+        for (motion, result), (station, phase) in zip(stages, expected_stages):
             profile = graph.workcells[station]
             assert result and result['stopped'] and station_pose_matches(graph, profile.goal(phase), result['pose']), result
             path = profile.nodes(phase)
@@ -77,11 +80,28 @@ class Observer(Node):
             signed = sum((b[1]-a[1])*math.cos(a[3]) + (b[2]-a[2])*math.sin(a[3]) for a, b in zip(rows, rows[1:]))
             yaw_delta = max(abs(math.remainder(row[3]-rows[0][3], math.tau)) for row in rows)
             expected = sum(graph.edges[edge][1] for edge in zip(path, path[1:]))
-            assert (signed if phase == 'egress' else -signed) >= expected - 2 * POSITION_TOLERANCE_M and yaw_delta <= .35, (station, signed, yaw_delta)
+            assert (signed if phase != 'ingress' else -signed) >= expected - 2 * POSITION_TOLERANCE_M, (station, signed)
+            if phase == 'maneuver':
+                approach = next(event for event in self.events if event['event'] == 'arrived'
+                                and event.get('station') == profile.approach and event.get('workcell_phase') == 'approach')
+                assert approach['stopped'] and approach['observed'] < motion['observed']
+                assert station_pose_matches(graph, profile.approach, approach['pose'])
+                turn = sum(math.remainder(b[3]-a[3], math.tau) for a, b in zip(rows, rows[1:]))
+                smallest = min(abs(r[4]) / r[5] for r in rows if r[5] > .02)
+                assert smallest >= forklift_footprint(FORKLIFT_MODEL).minimum_radius_m, smallest
+                assert abs(turn + math.pi) < .25 and all(r[4] >= -.01 for r in rows), turn
+                summary.setdefault('turns', []).append(dict(prepoint=profile.approach, stopped=approach['stopped'],
+                                                           min_radius_m=round(smallest, 3),
+                                                           degrees=round(math.degrees(turn), 2)))
+            else:
+                assert yaw_delta <= .35, (station, yaw_delta)
             holds = [hold.get('agv01', {}) for instant, hold in self.hold_samples if
                      motion['observed']+.5 <= instant <= result['observed']-.5]
             assert holds and all(hold.get('station') == station and hold.get('cargo_id') == identity for hold in holds), holds
+            target = graph.stations[path[-1]]['pos']
+            error = math.dist(result['pose'][:2], (target['x'], target['y']))
             summary['moves'].append(dict(station=station, phase=phase, route=path, map_pose=result['pose'],
+                                         map_error_m=round(error, 4),
                                          signed_odom_m=round(signed, 3), yaw_span_rad=round(yaw_delta, 4),
                                          hold_samples=len(holds)))
         for operation, loaded in zip(operations, [True, False]):
@@ -94,10 +114,11 @@ class Observer(Node):
             assert operation['loaded'] is loaded and abs(operation['joint_position'] - profile.fork_height(action)) < FORK_TOLERANCE_M
             summary['handling'].append(dict(station=operation['station'], action=action,
                                             joint_m=operation['joint_position'], stopped_samples=len(samples), loaded=loaded))
-        for index, station in enumerate(('AP13', 'AP_WORKCELL_DROP')):
+        for station in stations:
             cleared = next(event for event in self.dispatch if event['event'] == 'workstation_released'
                            and event.get('station') == station and event.get('task_id') == identity)
-            assert cleared['observed'] + .15 >= stages[2*index+1][1]['observed']
+            arrival = next(result for (_, result), key in zip(stages, expected_stages) if key == (station, 'egress'))
+            assert cleared['observed'] + .15 >= arrival['observed']
         assert self.state['handling']['cargo'][identity] == dict(location='AP_WORKCELL_DROP', delivered=True)
         assert not self.state['execution_adapter']['workcell_holds']
         assert not self.state['workstations']
@@ -112,7 +133,11 @@ if __name__ == '__main__':
     try:
         observer.wait(lambda: observer.state.get('durability', {}).get('adapters_ready'), 50)
         print('OBSERVING: Adapters ready for browser transfer AP13 -> AP_WORKCELL_DROP', flush=True)
-        job = observer.wait(lambda: job if (job := observer.latest_job()) and job['state'] in ('DONE','FAILED','CANCELLED') else None, 200)
+        interactive = '--interactive' in sys.argv
+        if interactive:
+            observer.wait(observer.latest_job, 3600)
+        job = observer.wait(lambda: job if (job := observer.latest_job()) and job['state'] in ('DONE','FAILED','CANCELLED') else None,
+                            420 if interactive else 200)
         observer.wait(lambda: not observer.state['execution_adapter']['workcell_holds'], 3)
         result = observer.validate(job, RouteGraph(selected_scene()['dispatch_smap']))
         print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)

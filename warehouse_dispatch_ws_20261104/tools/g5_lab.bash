@@ -13,7 +13,9 @@ mkdir -p "$run"
 run=$(cd "$run" && pwd)
 test -z "$(ls -A "$run")"
 if ss -ltn | grep -Eq ':18497 '; then echo '18497 in use'; exit 1; fi
-if [[ "$2" == "transfer" ]];then
+if [[ "$2" == "traffic" ]];then
+  python3 "$W/tools/candidate_fleet_probe.py" "$run/scene" --traffic --prepare-only
+elif [[ "$2" == "transfer" ]];then
   python3 "$W/tools/candidate_fleet_probe.py" "$run/scene" --rolling --prepare-only
 else
   python3 "$W/tools/g5_scene.py" "$run/scene"

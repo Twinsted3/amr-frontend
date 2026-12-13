@@ -45,6 +45,17 @@ def _start(context):
             x, y, yaw = fixture['spawns'][index]
             localization_params.append({'initial_pose.x': x, 'initial_pose.y': y, 'initial_pose.yaw': yaw})
             controller_params.append({'FollowPath.allow_reversing': True, 'FollowPath.use_rotate_to_heading': False})
+            if fixture.get('turns'):
+                controller_params.append({'general_goal_checker.xy_goal_tolerance': .065,
+                                          'DockPath.lookahead_dist': .60})
+                # Use the final lane tangent for steering when the goal is closer
+                # than the lookahead. The actual stop and its checks stay unchanged.
+                for controller in ('FollowPath', 'DockPath'):
+                    controller_params.append({
+                        f'{controller}.use_fixed_curvature_lookahead': True,
+                        f'{controller}.curvature_lookahead_dist': .55,
+                        f'{controller}.interpolate_curvature_after_goal': True,
+                    })
         nodes = [
             Node(package='nav2_map_server', executable='map_server',
                  name='map_server', **{**common, 'parameters': [

@@ -39,7 +39,7 @@ with sync_playwright() as driver:
         page.screenshot(path=str(args.output.with_suffix('.png')))
         page.locator('#cas-task-save').click()
         page.locator('[data-cas-action=execute]').first.click()
-        deadline = time.monotonic() + (190 if args.gazebo else 25)
+        deadline = time.monotonic() + (420 if args.gazebo else 25)
         prev = None
         while time.monotonic() < deadline:
             page.wait_for_timeout(300)
