@@ -15,7 +15,7 @@ sys.path[:0]=[str(W/'tools'),str(W/'src/warehouse_sim'),str(ROOT/'console'),str(
 from shared_fleet_acceptance import api, console, peak_rss_mib
 
 
-def run(server, impaired, max_ticks=160, drain_ticks=0, *, resource_policy=False):
+def run(server, impaired, max_ticks=160, drain_ticks=0, *, restore_at=None, resource_policy=False):
     engine=server.fleet.execution
     if resource_policy:
         from dataclasses import replace
@@ -59,10 +59,19 @@ def run(server, impaired, max_ticks=160, drain_ticks=0, *, resource_policy=False
                             plans=len(reply['assignments']),admission=reply.get('admission',{})))
         if wave==0:
             server.fleet.step()
+    recovery = []
     window_states = None
     for step in range(max_ticks+drain_ticks):
         if step==max_ticks:
             window_states=dict(Counter(engine.fleet.jobs[k].state for k in sent_at))
+        if step == restore_at:
+            for name in names[3:6]:
+                robot = engine.fleet.robots[name]
+                if (robot.job or robot.blocked or engine.tick-robot.seen > engine.fleet.freshness
+                        or engine.positions[name] != robot.station):
+                    raise ValueError('no fresh stationary model at recorded stop')
+                send(dict(operation='enable_vehicle', robot=name))
+                recovery.append(dict(robot=name,tick=engine.tick,station=robot.station,soc=robot.soc))
         if all(engine.fleet.jobs[k].state=='DONE' for k in sent_at):
             break
         server.fleet.step()
@@ -83,7 +92,7 @@ def run(server, impaired, max_ticks=160, drain_ticks=0, *, resource_policy=False
                          occupants=[n for n,p in engine.positions.items() if p==job.goals[-1]])
     vehicles={n:dict(station=r.station,soc=r.soc,dispatch=r.dispatch_state,job=r.job,blocked=r.blocked,
                      waiting=engine.waiting.get(n)) for n,r in engine.fleet.robots.items()}
-    return dict(window_states=window_states or dict(Counter(j['state'] for j in jobs.values())),
+    return dict(recovery=recovery,window_states=window_states or dict(Counter(j['state'] for j in jobs.values())),
                 vehicles=vehicles,legal=len(jobs),initial_busy=initial_busy,impaired=impaired,requests=replies,ticks=engine.tick,
                 states=dict(Counter(j['state'] for j in jobs.values())),jobs=jobs,load=rows,
                 overlap_cells=engine.overlap_cells,peak_rss_mib=peak_rss_mib())
@@ -144,9 +153,12 @@ if __name__=='__main__':
     parser.add_argument('--ticks', type=int, default=160, help='observation window after the three waves')
     parser.add_argument('--drain-ticks', type=int, default=0, help='additional ticks after recording the original window')
     parser.add_argument('--priority-stream', action='store_true',help='36 successive mixed-priority arrivals on a ten-vehicle warehouse')
+    parser.add_argument('--restore-at',type=int,help='changed condition: repair disabled peers after this many steps')
     parser.add_argument('--extra-bay',action='store_true')
     parser.add_argument('--resource-policy',action='store_true')
     opt=parser.parse_args()
+    if opt.restore_at is not None and (not opt.impaired or not 0 <= opt.restore_at < opt.ticks+opt.drain_ticks):
+        parser.error('restore-at requires an impaired run and a step in its observation window')
     if opt.extra_bay:
         if not opt.impaired:
             parser.error('extra bay is only a changed-infrastructure impaired sensitivity')
@@ -159,6 +171,6 @@ if __name__=='__main__':
             from dataclasses import replace
             f = server.fleet.execution.fleet
             f.rolling_policy = replace(f.rolling_policy,resource_windows=True,risk_limited_orders=True)
-        result=priority_stream(server) if opt.priority_stream else run(server,opt.impaired,opt.ticks,opt.drain_ticks,resource_policy=opt.resource_policy)
-        result.update(extra_bay=opt.extra_bay, resource_policy=opt.resource_policy)
+        result=priority_stream(server) if opt.priority_stream else run(server,opt.impaired,opt.ticks,opt.drain_ticks,resource_policy=opt.resource_policy,restore_at=opt.restore_at)
+        result.update(extra_bay=opt.extra_bay, resource_policy=opt.resource_policy,restore_at=opt.restore_at)
     opt.output.write_text(json.dumps(result,indent=2,ensure_ascii=False),encoding='utf-8')

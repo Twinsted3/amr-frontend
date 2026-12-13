@@ -93,7 +93,9 @@ class Journal:
                                 (time.time(),execution,kind))
             self.db.execute('COMMIT')
         except BaseException:
-            self.db.execute('ROLLBACK')
+            # SQLITE_FULL and some I/O errors roll back the transaction themselves.
+            if self.db.in_transaction:
+                self.db.execute('ROLLBACK')
             raise
         if trace.stream:
             trace.record('sql_commit', revision=revision+1, start_ns=sql_started,

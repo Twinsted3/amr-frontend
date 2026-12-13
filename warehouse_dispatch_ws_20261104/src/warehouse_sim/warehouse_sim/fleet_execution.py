@@ -18,7 +18,7 @@ from warehouse_sim.route_graph import RouteGraph, RouteError
 from warehouse_sim.traffic_authority import TrafficAuthority, VIRTUAL_RADIUS_M
 from warehouse_sim.traffic_policy import wait_cycles
 from warehouse_sim.cycle_recovery import CycleVehicle, plan_cycle
-from warehouse_sim import station_contract
+from warehouse_sim import station_contract, reliability
 from warehouse_sim.vehicle_contract import (AuthorizedMotion, ExecutionRef, HandlingCommand, SegmentArrival,
                                             StopRequest, VehicleIdentity, VehicleTelemetry, identifier, number)
 from warehouse_sim import task_trace as trace
@@ -70,12 +70,15 @@ class CandidateDispatch(DurableDispatch):
         super().restore(saved, now)
         offset = now - saved['monotonic'] - max(0., time.time()-saved['wall'])
         for vehicle in self.traffic['vehicles'].values():
+            if vehicle.get('grant') and 'issued' in vehicle['grant']:
+                vehicle['grant']['issued'] += offset
             if vehicle.get('charge'):
                 vehicle['charge']['at'] += offset
         legacy = self.traffic.pop('recovery', None)
         if legacy:
             self.traffic.setdefault('recoveries', {})[legacy['id']] = legacy
         for v in self.traffic['vehicles'].values():
+            v.pop('verified_at',None)
             v.update(safe=False, forecast=None, blockers=[], waiting_for=None)
             v.pop('wait_since', None)
             v.pop('expected_clear', None)
@@ -91,6 +94,11 @@ class FleetExecution:
         config_path = Path(config_path)
         config = json.loads(config_path.read_text(encoding='utf-8'))
         document = json.loads((config_path.parent / config['smap']).read_text(encoding='utf-8-sig'))
+        self.charge_timeout = {'dock':60., 'start':60., 'stop':60., 'supply':60., 'unlock':60., 'depart':120.}
+        for key, seconds in config.get('charge_timeout_s',{}).items():
+            if key not in self.charge_timeout or type(seconds) not in (int,float) or not 0 < seconds <= 86400:
+                raise ValueError('invalid charging step timeout')
+            self.charge_timeout[key] = seconds
         self.graph = candidate_graph(config, document)
         self.homes = config['vehicles']
         if (not self.homes or any(not re.fullmatch(r'v_[a-z0-9_]+', n) for n in self.homes)
@@ -149,10 +157,11 @@ class FleetExecution:
             nonce = uid()
             self.challenges[name] = nonce, self.clock()
             return dict(op='query', robot=name, map_name=self.map_name, map_version=self.version,
+                        switch=self.vehicles[name].get('switch'),
                         server=self.session, nonce=nonce, settled=self.vehicles[name]['settled'])
 
     def fresh(self, name):
-        return self.clock() - self.last_seen.get(name, -math.inf) <= self.freshness and self.vehicles[name]['safe']
+        return self.clock() - self.last_seen.get(name, -math.inf) <= self.freshness and self.vehicles[name]['safe'] and not self.vehicles[name].get('isolated')
 
     def request(self, data, received_ns=None):
         received_ns = received_ns if received_ns is not None else time.perf_counter_ns()
@@ -161,6 +170,8 @@ class FleetExecution:
             if trace.stream:
                 trace.record('request_lock',start_ns=queued)
             now = self.clock()
+            if data.get('operation') in reliability.OPERATIONS:
+                return self.core.apply(lambda:reliability.act(self,data))[0]
             if data.get('operation') == 'renew':
                 name = data.get('robot')
                 v = self.vehicles.get(name)
@@ -215,6 +226,8 @@ class FleetExecution:
                     if job.promise and job.state == 'QUEUED':
                         job.promise['state'] = 'withdrawing'
                         return None, [], []
+                    if job.loaded or (job.robot and self.vehicles[job.robot].get('cell_hold')):
+                        raise ValueError('protected cargo or workcell requires reconciliation')
                     if job.kind == 'charge' and job.robot:
                         raise ValueError('active charge requires confirmed device stop and unlock')
                     if job.state == 'RECONCILING':
@@ -403,19 +416,31 @@ class FleetExecution:
                 except (KeyError, TypeError, ValueError, OverflowError):
                     self.hold(name, 'invalid telemetry')
                     return None, [], []
+                if reliability.control(self,name,sample,msg):
+                    return None, [], []
                 if not (sample.localization_valid and sample.cargo_verified and msg.get('control') == 'auto'
                         and msg.get('safety') == 'ready' and msg.get('fault') is False):
                     self.hold(name, 'localization, load, control or safety unknown')
+                    # Under the virtual peer contract, a stopped fault cannot extend its reserved corridor.
+                    if (sample.stopped and sample.localization_valid and sample.cargo_verified
+                            and msg.get('control')=='auto' and v['pose'] and
+                            self.authority.parked(sample.pose,bool(sample.cargo_id)) <= self.occupied(name)[0]):
+                        v['bounded'] = True
                     return None, [], []
                 if previous_boot != boot:
                     self.event('vehicle_boot', name, boot=boot, previous=previous_boot, box=box)
                 acks = []
                 self.consume(name, msg, sample, acks)
+                if v.get('isolated') and v['safe']:
+                    self.hold(name,'isolated, retired prefix')
+                    v['bounded'] = True
                 if v['safe']:
                     self.order_feedback(name, msg, acks)
                     self.last_seen[name] = now
                 if all(item['pose'] is not None for item in self.vehicles.values()):
-                    if self.core.fenced and all(self.fresh(n) for n in self.homes):
+                    if self.core.fenced and all(self.fresh(n) or
+                            (self.vehicles[n].get('bounded') and now-self.vehicles[n].get('verified_at',-math.inf)<=self.freshness)
+                            for n in self.homes):
                         self.core.fenced = False
                         self.fleet.dispatch_paused = self.core.resume_hold
                         self.event('server_reconciled', name)
@@ -465,7 +490,7 @@ class FleetExecution:
         v = self.vehicles[name]
         if v['reason'] != reason:
             self.event('protection', name, reason=reason)
-        v.update(safe=False, reason=reason)
+        v.update(safe=False, reason=reason, bounded=False)
 
     def consume(self, name, msg, sample, acks):
         v = self.vehicles[name]
@@ -493,7 +518,10 @@ class FleetExecution:
                 v['phase'] = phase
                 self.hold(name,'interrupted station operation, reconcile occupied envelope')
                 return
-            if grant.get('charge_step') and (msg.get('charger_fault') is True or self.clock()-v['charge']['at'] > 60):
+            if phase in ('accepted','executing') and self.clock()-grant.get('issued',self.clock()) > grant['lease_s'] and self.clock() >= self.renew_until.get(grant['grant_id'],0):
+                self.hold(name,'execution timeout, preserve corridor')
+                return
+            if grant.get('charge_step') and (msg.get('charger_fault') is True or station_contract.expired(self,v['charge'])):
                 self.hold(name,'charger fault or timeout')
                 return
             if grant['op'] in ('handling','workcell_action') and phase == 'cleared':
@@ -593,6 +621,9 @@ class FleetExecution:
                     for field in ('joint_position','recognized','docked'):
                         event[field] = msg['handling_result'].get(field)
             self.fleet.on_route(event, self.clock())
+            if job.handoff.get('phase')=='cleared' and job.state=='QUEUED':
+                job.promise = {}
+                self.last_plan = -math.inf
             if not job.workcell:
                 v.pop('cell_hold',None)
             v['intent'] = None
@@ -673,7 +704,13 @@ class FleetExecution:
             if p['state'] == 'withdrawing':
                 if matches and command['op']=='withdraw_order' and p['ticket'] not in orders:
                     job.promise = {}
-                    self.fleet.cancel(job.id, now=self.clock())
+                    if p.get('transfer'):
+                        self.fleet.release_next(job,'withdrawal confirmed')
+                        job.requested_robot, job.transfer_from = None, name
+                        self.last_plan = -math.inf
+                        self.event('transfer_withdrawn', name, task_id=job.id)
+                    else:
+                        self.fleet.cancel(job.id, now=self.clock())
             elif orders.get(p['ticket']) == job.id:
                 if p['state'] != 'accepted':
                     self.event('order_received', name, task_id=job.id, ticket=p['ticket'])
@@ -1051,9 +1088,9 @@ class FleetExecution:
         intent = v['intent']
         if not intent or v['phase'] != 'idle':
             return
-        if any(not other['safe'] for other in self.vehicles.values()):
+        if any(not other['safe'] and not other.get('bounded') for other in self.vehicles.values()):
             return
-        if v.get('charge') and self.clock()-v['charge']['at'] > 60:
+        if v.get('charge') and station_contract.expired(self,v['charge']):
             self.hold(name,'charger timeout, hold bay')
             return
         previous_edges = tuple(v.get('physical_blockers', ()))
@@ -1133,7 +1170,7 @@ class FleetExecution:
         if job.promise:
             grant['ticket'] = job.promise['ticket']
         self.renew_until[grant['grant_id']] = self.clock() + self.lease
-        v['grant'] = {**grant, 'cells': sorted(cells)}
+        v['grant'] = {**grant, 'issued':self.clock(), 'cells': sorted(cells)}
         v['claim_ns'] = time.perf_counter_ns()
         if cells != passage.motion_cells:
             v['grant']['motion_cells'] = sorted(passage.motion_cells)
@@ -1159,7 +1196,7 @@ class FleetExecution:
             groups = [{**g, 'steps':[{k:v for k,v in step.items() if k != 'cells'} for step in g['steps']]}
                       for g in self.core.traffic.get('recoveries', {}).values()]
             return copy.deepcopy(dict(server=self.session, revision=self.core.revision, map_name=self.map_name, map_version=self.version,
-                        fenced=self.core.fenced, storage_fault=self.core.failed, stops=sorted(self.stops), rejected=self.rejections,
+                        health=reliability.diagnostics(self), fenced=self.core.fenced, storage_fault=self.core.failed, stops=sorted(self.stops), rejected=self.rejections,
                         vehicles={n: {**v, 'online': self.clock()-self.heard.get(n, -math.inf) <= self.freshness,
                                       'feedback_ready': self.fresh(n)} for n, v in self.vehicles.items()},
                         jobs={k: dict(**self.order_status(k), goals=j.goals, next_robot=j.next_robot, priority=j.priority, loaded=j.loaded,

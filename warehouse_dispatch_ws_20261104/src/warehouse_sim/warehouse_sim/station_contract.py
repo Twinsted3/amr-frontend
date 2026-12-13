@@ -141,12 +141,17 @@ def advance_session(service, name, job, receipt=None, *, arrived=False):
     v['intent_ns'] = time.perf_counter_ns()
 
 
+def expired(service, session):
+    # One observation interval per acknowledged BMS increment, never a whole-session limit.
+    return service.clock()-session['at'] > service.charge_timeout[session['step']]
+
+
 def station_feedback(service, name, grant, msg, sample, job):
     step = grant.get('charge_step')
     if step:
         s = service.vehicles[name]['charge']
         if (step != s['step'] or s['job'] != job.id or service.fleet.chargers.get(s['bay']) != name
-                or service.clock()-s['at'] > 60):
+                or expired(service,s)):
             return False
         if step == 'depart':
             bay = service.graph.stations[s['bay']]['pos']

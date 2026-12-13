@@ -47,12 +47,15 @@ class VirtualPeer:
             state.update(active=None, phase='idle', retired=False)
             self.store.save_metadata({'model': state})
             active = {}
+        if query.get('switch'):
+            from warehouse_sim.reliability import peer_control
+            peer_control(self,query['switch'])
         self.seq += 1
         return dict(robot=self.name, map_name=self.map_name, map_version=self.version, boot=self.boot, seq=self.seq,
                     server=query['server'], nonce=query['nonce'], peer_nonce=peer_nonce, box=self.store.database_id,
                     source_wall_ns=time.time_ns(), pose=state['pose'], stopped=state['phase'] != 'executing',
                     soc=state['soc'], device=state.get('device'), handling_result=state.get('handling_result'),
-                    localized=True, control='auto', safety='ready', fault=False, cargo_known=True,
+                    localized=True, control=state.get('control','auto'), control_ack=state.get('control_ack'), safety='ready', fault=False, cargo_known=True,
                     cargo_id=state['cargo_id'], phase=state['phase'], retired=state['retired'],
                     origin_boot=active.get('boot'), stop_command_id=state.get('stop_id'), renew_id=state.get('renew_id'),
                     starts=state['starts'], station_hold=state.get('station_hold'), orders=state.get('orders', {}), order_receipt=state.get('order_receipt'),
@@ -66,6 +69,8 @@ class VirtualPeer:
                 or command.get('robot') != self.name or command.get('map_name') != self.map_name
                 or command.get('map_version') != self.version or command.get('boot') != self.boot):
             raise ValueError('stale or foreign command')
+        if self.state.get('control','auto')!='auto':
+            raise ValueError('automatic control not held')
         old = self.store.get(command['command_id'])
         if old:
             if command != old['body']:
