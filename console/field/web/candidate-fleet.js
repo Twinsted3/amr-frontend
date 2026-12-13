@@ -3,6 +3,47 @@ const form = document.querySelector('#order');
 const output = document.querySelector('#result');
 const api = '/api/field/fleet';
 let initialized = false;
+let latest;
+const resolveForm = document.querySelector('#resolve');
+const controls = resolveForm.elements;
+controls.operation.onchange = () => {
+  const op = controls.operation.value;
+  const visibility = {vehicle:!op.startsWith('map_'), job:['transfer','handoff','recheck'].includes(op),
+    bay:op==='handoff', map:op==='map_save'};
+  for (const label of resolveForm.querySelectorAll('[data-for]')) {
+    label.style.display = visibility[label.dataset.for] ? '' : 'none';
+  }
+};
+controls.operation.onchange();
+resolveForm.onsubmit = async event => {
+  event.preventDefault();
+  if (!latest) return;
+  const {operation, operator, evidence, reason, vehicle, task, bay, clearance, file} =
+    Object.fromEntries(new FormData(resolveForm));
+  const body = {operation, operator, evidence, reason};
+  if (operation.startsWith('map_')) {
+    body.expected = latest.map_version;
+    if (operation==='map_save') {
+      try {
+        const spec = JSON.parse(await file.text());
+        body.version = spec.version;
+        body.document = spec.document;
+        body.chargers = spec.chargers;
+      } catch {
+        output.textContent = '请选择包含版本号和 SMAP 文档的 JSON 文件';
+        return;
+      }
+    } else {
+      body.version = operation==='map_apply' ? latest.map_change.saved : latest.map_change.previous;
+    }
+  } else {
+    body.robot = vehicle;
+    if (['transfer','handoff','recheck'].includes(operation)) body.id = task;
+    if (operation==='recheck') body.grant_id = latest.vehicles[vehicle]?.grant?.grant_id;
+    if (operation==='handoff') Object.assign(body,{bay,clearance});
+  }
+  await submit(body);
+};
 
 async function submit(body) {
   try {
@@ -38,7 +79,13 @@ async function refresh() {
     const response = await fetch(api);
     if (!response.ok) throw new Error('无法读取车队账本');
     const state = await response.json();
+    latest = state;
     if (!initialized) {
+      for (const name of Object.keys(state.vehicles)) controls.vehicle.add(new Option(name,name));
+      for (const name of state.stops) {
+        controls.bay.add(new Option(name,name));
+        controls.clearance.add(new Option(name,name));
+      }
       form.elements.robot.add(new Option('统一分配', ''));
       for (const robot of Object.keys(state.vehicles)) form.elements.robot.add(new Option(robot, robot));
       for (const name of state.stops) {
@@ -47,11 +94,26 @@ async function refresh() {
       }
       initialized = true;
     }
+    const monitor = document.querySelector('#diagnostics');
+    monitor.replaceChildren();
+    const m = state.map_change, h = state.health;
+    if (m && h) {
+      line(monitor, ['地图 ' + m.phase, '候选 ' + (m.saved ?? '无'), '上一版 ' + (m.previous ?? '无'),
+        m.target && '目标 ' + m.target, m.confirmed.join('、'), m.reason].filter(Boolean).join(' · '));
+      line(monitor, [state.storage_fault ? '存储故障，已停止派发' : '账本修订 ' + state.revision,
+        '剩余 ' + (h.storage_free == null ? '未知' : (h.storage_free / 1073741824).toFixed(2)+' GiB'),
+        '排队 ' + h.queue,'未结许可 ' + h.grants,'待对账 ' + (h.outbox?.UNCERTAIN ?? 0)].join(' · '));
+      if (Object.keys(h.backlog_s).length) line(monitor,'异常或积压（秒） ' + JSON.stringify(h.backlog_s));
+      for (const e of state.audit.filter(e => ['operator_action','source_confirmed','map_rejected',
+        'map_committed','map_reverted','map_rollback'].includes(e.event)).slice(-4)) {
+        line(monitor,[e.event,e.robot,e.operator,e.result,e.owner,e.version,e.reason_detail].filter(Boolean).join(' · '));
+      }
+    }
     const sessions = document.querySelector('#sessions');
     sessions.replaceChildren();
     line(sessions, state.map_name + ' · V' + state.map_version + (state.fenced ? ' · 重启对账中' : ''));
     for (const [name, v] of Object.entries(state.vehicles)) {
-      line(sessions, [name, '代次 ' + v.boot, v.online ? '在线' : '离线', '上次停靠 ' + v.station,
+      line(sessions, [name, v.owner || 'auto', '反馈年龄 ' + (h?.age_s[name] ?? '未知') + 's', '代次 ' + v.boot, v.online ? '在线' : '离线', '上次停靠 ' + v.station,
         v.grant ? '保护 ' + v.grant.nodes.join(' → ') : '', v.waiting_for ? '等待 ' + v.waiting_for : '',
         v.pause_job ? (v.paused_at_stop ? '已确认停稳暂停' : '等待当前段清场后暂停') : '',
         Number.isFinite(v.soc) ? 'SOC ' + (100*v.soc).toFixed(1) + '%' : '',

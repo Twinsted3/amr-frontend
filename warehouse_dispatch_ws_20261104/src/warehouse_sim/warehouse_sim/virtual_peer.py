@@ -17,6 +17,7 @@ class VirtualPeer:
         self.name, self.clock = name, clock
         config = json.loads(Path(config_path).read_text(encoding='utf-8'))
         doc = json.loads((Path(config_path).parent / config['smap']).read_text(encoding='utf-8'))
+        self.config,self.original = config,doc
         self.map_name, self.version = doc['header']['mapName'], config['map_version']
         start_pose = pose_at(candidate_graph(config, doc), config['vehicles'][name])
         from warehouse_sim.energy import EnergyModel
@@ -26,6 +27,10 @@ class VirtualPeer:
         self.boot = self.store.metadata('boot', 0) + 1
         self.state = self.store.metadata('model', dict(pose=start_pose, phase='idle', active=None,
                                                        retired=False, cargo_id=None, generation=0, starts=0))
+        if self.state.get('running'):
+            from warehouse_sim.candidate_map import build
+            build(config,self.state['running'])
+            self.version=self.state['running']['version']
         self.state.setdefault('soc', config.get('initial_soc',{}).get(name,.9))
         if self.state['active'] and self.state['phase'] != 'cleared':
             self.state['phase'] = 'interrupted'
@@ -37,7 +42,7 @@ class VirtualPeer:
 
     def query(self, query):
         if (query.get('robot') != self.name or query.get('map_name') != self.map_name
-                or query.get('map_version') != self.version):
+                or (not query.get('map_action') and query.get('map_version') != self.version)):
             raise ValueError('query identity mismatch')
         peer_nonce = uuid.uuid4().hex
         self.challenge = query['server'], query['nonce'], peer_nonce, self.clock()
@@ -47,12 +52,17 @@ class VirtualPeer:
             state.update(active=None, phase='idle', retired=False)
             self.store.save_metadata({'model': state})
             active = {}
+        map_ack = None
+        if query.get('map_action'):
+            from warehouse_sim.candidate_map import peer_apply
+            map_ack = peer_apply(self,query['map_action'])
+            self.challenge = None
         if query.get('switch'):
             from warehouse_sim.reliability import peer_control
             peer_control(self,query['switch'])
         self.seq += 1
         return dict(robot=self.name, map_name=self.map_name, map_version=self.version, boot=self.boot, seq=self.seq,
-                    server=query['server'], nonce=query['nonce'], peer_nonce=peer_nonce, box=self.store.database_id,
+                    map_ack=map_ack, server=query['server'], nonce=query['nonce'], peer_nonce=peer_nonce, box=self.store.database_id,
                     source_wall_ns=time.time_ns(), pose=state['pose'], stopped=state['phase'] != 'executing',
                     soc=state['soc'], device=state.get('device'), handling_result=state.get('handling_result'),
                     localized=True, control=state.get('control','auto'), control_ack=state.get('control_ack'), safety='ready', fault=False, cargo_known=True,

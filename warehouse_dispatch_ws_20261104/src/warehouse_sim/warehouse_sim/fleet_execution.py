@@ -18,7 +18,7 @@ from warehouse_sim.route_graph import RouteGraph, RouteError
 from warehouse_sim.traffic_authority import TrafficAuthority, VIRTUAL_RADIUS_M
 from warehouse_sim.traffic_policy import wait_cycles
 from warehouse_sim.cycle_recovery import CycleVehicle, plan_cycle
-from warehouse_sim import station_contract, reliability
+from warehouse_sim import station_contract, reliability, candidate_map
 from warehouse_sim.vehicle_contract import (AuthorizedMotion, ExecutionRef, HandlingCommand, SegmentArrival,
                                             StopRequest, VehicleIdentity, VehicleTelemetry, identifier, number)
 from warehouse_sim import task_trace as trace
@@ -100,6 +100,8 @@ class FleetExecution:
                 raise ValueError('invalid charging step timeout')
             self.charge_timeout[key] = seconds
         self.graph = candidate_graph(config, document)
+        self.config = config
+        self.base_map = dict(document=document,version=config['map_version'],chargers=config.get('chargers',{}))
         self.homes = config['vehicles']
         if (not self.homes or any(not re.fullmatch(r'v_[a-z0-9_]+', n) for n in self.homes)
                 or len(set(self.homes.values())) != len(self.homes)
@@ -141,6 +143,10 @@ class FleetExecution:
         self.decision_serial = 0
         self.renew_until = {}
         self.occupancy_cache = {}
+        if self.core.traffic.get('map_active'):
+            candidate_map.install(self,self.core.traffic['map_active'])
+        if self.core.traffic.get('map_tx'):
+            self.core.apply(lambda:candidate_map.rollback(self,'authority restarted during cutover'))
 
     @property
     def vehicles(self):
@@ -157,7 +163,7 @@ class FleetExecution:
             nonce = uid()
             self.challenges[name] = nonce, self.clock()
             return dict(op='query', robot=name, map_name=self.map_name, map_version=self.version,
-                        switch=self.vehicles[name].get('switch'),
+                        map_action=candidate_map.query(self), switch=self.vehicles[name].get('switch'),
                         server=self.session, nonce=nonce, settled=self.vehicles[name]['settled'])
 
     def fresh(self, name):
@@ -170,6 +176,12 @@ class FleetExecution:
             if trace.stream:
                 trace.record('request_lock',start_ns=queued)
             now = self.clock()
+            if data.get('operation') in ('map_save','map_apply','map_rollback'):
+                result = self.core.apply(lambda:candidate_map.request(self,data))[0]
+                self.challenges.clear()
+                return result
+            if self.core.traffic.get('map_tx'):
+                raise ValueError('admission frozen for map reconciliation')
             if data.get('operation') in reliability.OPERATIONS:
                 return self.core.apply(lambda:reliability.act(self,data))[0]
             if data.get('operation') == 'renew':
@@ -405,6 +417,8 @@ class FleetExecution:
                 self.heard[name] = now
                 previous_boot = v['boot']
                 v.update(boot=boot, seq=seq, box=box)
+                if self.core.traffic.get('map_tx'):
+                    return candidate_map.receive(self,name,msg)
                 if msg.get('map_name') != self.map_name or type(msg.get('map_version')) is not int or msg['map_version'] != self.version:
                     self.hold(name, 'wrong map version')
                     return None, [], []
@@ -470,7 +484,10 @@ class FleetExecution:
                 result = transaction()
                 decision_ns.append(time.perf_counter_ns())
                 return result
+            cutover = self.core.traffic.get('map_tx')
             _, commands = self.core.apply(timed_transaction, preserve_completed=True)
+            if cutover and not self.core.traffic.get('map_tx'):
+                candidate_map.install(self,candidate_map.active(self))
             if trace.stream:
                 trace.record('traffic_commit', robot=name, boot=msg.get('boot'), seq=msg.get('seq'),
                              arbitration=self.decision_serial != prior_serial, schedule_ns=self.schedule_ns,
@@ -1196,7 +1213,7 @@ class FleetExecution:
             groups = [{**g, 'steps':[{k:v for k,v in step.items() if k != 'cells'} for step in g['steps']]}
                       for g in self.core.traffic.get('recoveries', {}).values()]
             return copy.deepcopy(dict(server=self.session, revision=self.core.revision, map_name=self.map_name, map_version=self.version,
-                        health=reliability.diagnostics(self), fenced=self.core.fenced, storage_fault=self.core.failed, stops=sorted(self.stops), rejected=self.rejections,
+                        map_change=candidate_map.status(self), health=reliability.diagnostics(self), fenced=self.core.fenced, storage_fault=self.core.failed, stops=sorted(self.stops), rejected=self.rejections,
                         vehicles={n: {**v, 'online': self.clock()-self.heard.get(n, -math.inf) <= self.freshness,
                                       'feedback_ready': self.fresh(n)} for n, v in self.vehicles.items()},
                         jobs={k: dict(**self.order_status(k), goals=j.goals, next_robot=j.next_robot, priority=j.priority, loaded=j.loaded,

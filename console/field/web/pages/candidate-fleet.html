@@ -21,5 +21,24 @@
       <button type="button" id="send-batch" disabled>提交本批</button>
     </form>
     <p class="panel-body" id="result" role="status"></p>
+    <div class="panel-head"><h2>隔离试验与恢复</h2></div>
+    <form class="panel-body field-form" id="resolve">
+      <label>操作人<input required maxlength="256" name="operator"></label>
+      <label>原因<input required maxlength="256" name="reason"></label>
+      <label>核对证据<input required maxlength="256" name="evidence"></label>
+      <label>操作<select name="operation">
+        <option value="isolate">隔离并保占</option><option value="take_manual">退出自动并接管（虚拟）</option>
+        <option value="restore_auto">核对停稳并恢复自动</option><option value="transfer">空载转单</option>
+        <option value="handoff">载货交接</option><option value="recheck">核对超时回执</option>
+        <option value="map_save">校验并保存地图</option><option value="map_apply">应用已保存版</option>
+        <option value="map_rollback">回滚地图</option></select></label>
+      <label data-for="vehicle">原车<select name="vehicle"></select></label>
+      <label data-for="job">任务编号<input name="task"></label>
+      <label data-for="bay">交接点<select name="bay"></select></label>
+      <label data-for="bay">原车退出点<select name="clearance"></select></label>
+      <label data-for="map">候选 JSON 文件<input type="file" accept=".json" name="file"></label>
+      <button type="submit">执行并记录</button>
+    </form>
+    <div class="panel-body" id="diagnostics"></div>
   </article>
 </div>
