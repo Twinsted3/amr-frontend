@@ -62,7 +62,7 @@ class Journal:
 
     def commit(self, revision, state, commands=(), events=(), acknowledgements=(), uncertain=False):
         encode_started=time.perf_counter_ns() if trace.stream else None
-        body = json.dumps(state, allow_nan=False, separators=(',', ':'))
+        body = json.dumps(state, allow_nan=False, ensure_ascii=False, separators=(',', ':'))
         encoded = [(c['command_id'], c['task_id'], next((k for k in ('cancel','pause','resume') if c.get(k)),'goal'),
                     json.dumps(c, allow_nan=False), time.time(), time.time()) for c in commands]
         audit = [(time.time(), json.dumps(e, allow_nan=False)) for e in events]
@@ -168,6 +168,8 @@ class DurableDispatch:
         for j in f.jobs.values():
             age = max(0., saved['monotonic']-j.created)+elapsed
             j.created = now-age
+            if j.workcell:
+                j.workcell['started'] += now - saved['monotonic'] - elapsed
             for key in ('start', 'finish'):
                 if key in j.plan:
                     j.plan[key] += now - saved['monotonic'] - elapsed

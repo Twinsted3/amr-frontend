@@ -131,7 +131,8 @@ class SimOrders:
                        for n,station in e.positions.items()):
                     break
                 try:
-                    window.project(name,chain[:i+1])
+                    if not window.promise_feasible(name, chain[:i+1]):
+                        break
                 except ValueError:
                     break
                 if e.modeled_tick_seconds and not j.requested_robot:

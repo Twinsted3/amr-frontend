@@ -18,7 +18,6 @@ from warehouse_sim.scheduling_policy import (
 from warehouse_sim.layout import exclusive_destination
 from warehouse_sim.route_graph import forklift_footprint
 from warehouse_sim.traffic_policy import STOP_FOOTPRINT_RADIUS, STOP_TOLERANCE
-from warehouse_sim.workcell import FORK_TOLERANCE_M
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -100,6 +99,7 @@ class Fleet:
         self.destinations={}
         self.charger_occupancy = {}
         self.workstations = {}
+        self.regional_parking = False
         self.low_soc, self.release_soc = low_soc, release_soc
         self.freshness, self.handling_seconds = freshness, handling_seconds
         self.serial = 0
@@ -571,6 +571,8 @@ class Fleet:
             remaining_time = empty / empty_speed + carrying / loaded_speed
             used_soc = empty * empty_energy + carrying * loaded_energy
             station = current.goals[-1]
+            if station in self.graph.workcells:
+                station = self.graph.workcells[station].clearance
             heading = self.graph.stations[station].get('dir')
             if current.kind == 'transport':
                 remaining_time += handling
@@ -1100,8 +1102,6 @@ class Fleet:
             if event.get('loaded') is not expected or event.get('station') != goal or event.get('cargo_id') != j.id:
                 self.fail(j, 'handling feedback mismatch'); return
             if j.workcell:
-                measured = event.get('joint_position')
-                target = self.graph.workcells[goal].fork_height('pickup' if expected else 'dropoff')
                 if not self.graph.workcells[goal].confirmed(event, 'pickup' if expected else 'dropoff'):
                     # A receipt with unknown fork height still may reflect a real cargo change.
                     j.loaded = expected

@@ -59,6 +59,18 @@ class CellTest(unittest.TestCase):
         self.assertNotIn('v_1', self.e.workcell_holds)
         self.assertTrue(any(x.get('phase') == 'maneuver' for x in self.f.events))
 
+    def test_release_predictions_are_not_grants(self):
+        from warehouse_sim.rolling_plan import PlanWindow, RollingPolicy
+        self.until(lambda: self.f.jobs['first'].loaded)
+        self.submit('second','v_2')
+        window = PlanWindow(self.f, self.e.tick, (), RollingPolicy(resource_windows=True))
+        owner = self.f.workstations['PICK'].copy()
+        window.project('v_2',[self.f.jobs['second']])
+        record = window.timelines['v_2','second'][0]
+        self.assertGreater(record['release_s'],record['handled_s'])
+        self.assertEqual(owner,self.f.workstations['PICK'])
+        self.assertGreater(window.resources.remaining('PICK'),0.)
+
     def test_repeated_receipt(self):
         self.e.feedback_profile = {'handling_done': dict(delay_ticks=1, retry_ticks=0, duplicate_delay_ticks=2)}
         self.until(lambda: self.f.jobs['first'].state == 'DONE')

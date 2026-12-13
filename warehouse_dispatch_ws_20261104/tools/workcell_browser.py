@@ -32,6 +32,7 @@ with sync_playwright() as driver:
         page.goto(url+'/tasks')
         page.wait_for_timeout(800)
         page.locator('#cas-task-new').click()
+        page.locator('#cas-task-save:enabled').wait_for()
         page.locator('[name=pathName]').fill('G4 ordinary transport')
         page.locator('[name=startStation]').select_option(pickup)
         page.locator('[name=endStation]').select_option(drop)

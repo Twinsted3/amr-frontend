@@ -29,3 +29,4 @@ cleanup(){
 }
 trap cleanup EXIT
 python3 -u "$w/tools/gazebo_workcell_observer.py" "$out/physical.json" >observer.log 2>&1
+sleep 5  # Let the CAS poll observe the same terminal state.

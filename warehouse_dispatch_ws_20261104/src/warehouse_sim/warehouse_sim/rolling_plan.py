@@ -20,6 +20,8 @@ class RollingPolicy:
     local_exchange: bool = False
     cross_vehicle: bool = False
     adaptive_depth: bool = False
+    resource_windows: bool = False
+    risk_limited_orders: bool = False
 
     def __post_init__(self):
         if type(self.depth) is not int or not 1 <= self.depth <= 5:
@@ -49,6 +51,11 @@ class PlanWindow:
         self.origins, self.legs, self.escapes = {}, {}, {}
         self.baselines = {}
         self.scale = getattr(fleet, 'plan_seconds_per_unit', 1.)
+        self.resources = None
+        self.timelines = {}
+        if fleet.graph.workcells or policy.resource_windows:
+            from warehouse_sim.resource_window import ResourceWindow
+            self.resources = ResourceWindow(fleet, now, self.scale, self.absent)
         self.demand = Counter(fleet.remaining_stops(j)[0] for j in fleet.jobs.values()
                               if j.state=='QUEUED' and j.kind in ('transport','move','standby'))
 
@@ -94,9 +101,15 @@ class PlanWindow:
                 raise ValueError('incompatible')
             drive, traffic_wait, burn, empty_m = self.leg(name, station, yaw, job)
             # A known busy station is a prediction, never an early booking.
-            service_wait = max((fleet.policy['handling_s'] for stop in fleet.remaining_stops(job)
-                                if fleet.workstations.get(stop, {}).get('robot') not in (None, name)), default=0.)
-            delay = max(traffic_wait, service_wait)
+            if self.resources:
+                drive, delay, events = self.resources.project(name, job, clock, drive, traffic_wait)
+                if not math.isfinite(delay):
+                    raise ValueError('release_unknown')
+                self.timelines[name,job.id] = events
+            else:
+                service_wait = max((fleet.policy['handling_s'] for stop in fleet.remaining_stops(job)
+                                    if fleet.workstations.get(stop, {}).get('robot') not in (None, name)), default=0.)
+                delay = max(traffic_wait, service_wait)
             start = clock
             clock += drive + delay
             energy += burn
@@ -104,6 +117,8 @@ class PlanWindow:
             wait += delay
             empty += empty_m
             station = job.goals[-1]
+            if station in fleet.graph.workcells:
+                station = fleet.graph.workcells[station].clearance
             yaw = fleet.graph.stations[station].get('dir')
             escape_key = (station, robot.model, tuple(sorted(robot.performance.items())))
             if escape_key not in self.escapes:
@@ -120,6 +135,16 @@ class PlanWindow:
                 late += max(0., (self.now-job.created)*self.scale + clock - deadline)
             times.append((self.now + start/self.scale, self.now + clock/self.scale))
         return (travel, wait, energy, late, empty), times
+
+    def promise_feasible(self, name, chain):
+        totals, eta = self.project(name, chain)
+        if not self.policy.risk_limited_orders:
+            return True
+        remaining = max(0., eta[-1][0]-self.now)*self.scale
+        margin = self.fleet.robots[name].soc - totals[2] - self.origin(name)[3]
+        return (remaining <= min(120., self.policy.horizon_s/4)
+                and name not in self.fleet.waiting_robots and margin >= self.fleet.low_soc
+                and not any(e['queue_s'] > self.policy.freeze_s for e in self.timelines.get((name,chain[-1].id), [])))
 
     def options(self, job, names, rejected):
         bids = []
@@ -171,6 +196,8 @@ class PlanWindow:
                     cost += (eta[index][1] - self.now)*self.scale
                 bid = dict(robot=name, cost=min(1e9,max(0.,cost)), position=index, eta=eta, parts=parts)
                 if best is None or (bid['cost'], -index) < (best['cost'], -best['position']):
+                    if self.resources:
+                        bid['resources'] = self.timelines.get((name,job.id), [])
                     best = bid
             if best is not None:
                 bids.append(best)
@@ -287,6 +314,9 @@ class PlanWindow:
                     if trace.stream:
                         trace.record('plan_eta',job=member.id,robot=name,model=self.now,
                                      raw_finish=end,forecast_finish=forecast,scale=self.scale)
+                if self.resources:
+                    j.plan['resource_windows'] = bid.get('resources', [])
+                    self.resources.reserve(j)
                 self.baselines.pop(name, None)
             ordered = retry + ordered
         for job in ordered:

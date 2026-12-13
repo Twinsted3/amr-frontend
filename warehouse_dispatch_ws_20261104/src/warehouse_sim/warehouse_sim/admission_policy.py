@@ -71,6 +71,10 @@ def parking_for_idle_workstations(fleet, positions, homes, unavailable, *, block
         options.update(n for n in fleet.graph.stations if n.startswith(('PP_', 'RING_PARK_')) and n not in reserved)
     if closed:
         options.difference_update(n for n in options.copy() if not any((p,n) not in closed for p,_ in fleet.graph.incoming(n)))
+    cost = None
+    if getattr(fleet, 'regional_parking', False) and now is not None:
+        from warehouse_sim.resource_window import parking_cost
+        cost = parking_cost(fleet, positions, now)
     parking = {}
     ordered = sorted(blocked_idle) + [name for name in positions if name not in blocked_idle]
     for name in ordered:
@@ -91,7 +95,10 @@ def parking_for_idle_workstations(fleet, positions, homes, unavailable, *, block
                     distance = fleet.dispatch_distance(station, bay)
             except ValueError:
                 continue
-            reachable.append((distance, bay))
+            if cost and (not fleet.charger_movement_ready(name, now)
+                         or robot.soc - distance*fleet.vehicle_costs(robot)[2] < fleet.policy['reserve_soc']):
+                continue
+            reachable.append((cost(station, bay, distance) if cost else distance, bay))
         if reachable:
             _, bay = min(reachable)
             parking[name] = bay

@@ -634,7 +634,9 @@ class FleetExecution:
                     return
                 # Recheck the complete chain under the authority lock on fresh data.
                 try:
-                    PlanWindow(self.fleet, now, (), self.fleet.rolling_policy).project(name, chain[:index+1])
+                    window = PlanWindow(self.fleet, now, (), self.fleet.rolling_policy)
+                    if not window.promise_feasible(name, chain[:index+1]):
+                        return
                     self.verify_order_route(name, chain[:index+1])
                 except ValueError as exc:
                     job.reason = str(exc)
