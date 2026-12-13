@@ -45,7 +45,7 @@ def candidate_graph(config, document):
         return xmin + VIRTUAL_RADIUS_M <= x <= xmax - VIRTUAL_RADIUS_M and ymin + VIRTUAL_RADIUS_M <= y <= ymax - VIRTUAL_RADIUS_M
     if not all(inside(p['pos']['x'], p['pos']['y']) for p in document['advancedPointList']):
         raise ValueError('holding footprint extends outside the candidate floor')
-    return RouteGraph(document=document, clearance=inside)
+    return RouteGraph(document=document, clearance=inside, legacy_traffic=True)
 
 
 class CandidateDispatch(DurableDispatch):

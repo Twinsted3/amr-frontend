@@ -71,7 +71,7 @@ def derive(tag):
         end=lookup.get(previous,{}).get('complete_model')
         if end is not None and end>=first_plan[job]:prefix.append(end-first_plan[job])
     met=raw.get('traffic_measurements',{})
-    defects={j:entry for j,entry in raw.get('jobs',{}).items() if entry['state']!='DONE'}
+    defects={j:entry for j,entry in raw.get('jobs',{}).items() if entry.get('state')!='DONE' and entry.get('completed') is None}
     return dict(all=subset(js),eligible_proven=subset([j for j in js if 'eligible_at_request_ns'in j]),no_model=subset([j for j in js if j.get('roster_fits') is False]),
                 booked_while_busy=len(booking_pairs),paired_predecessor=sum(a in first_command and b in finished_clock for a,b in booking_pairs),
                 before_predecessor_done=sum(first_command[a]<finished_clock[b] for a,b in booking_pairs if a in first_command and b in finished_clock),

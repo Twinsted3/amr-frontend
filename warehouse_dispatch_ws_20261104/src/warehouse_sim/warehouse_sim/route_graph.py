@@ -133,7 +133,7 @@ def occupied_cells(points, radius=1.9, resolution=0.5, *, footprint=None):
 
 
 class RouteGraph:
-    def __init__(self, path=None, *, document=None, clearance=_clearance):
+    def __init__(self, path=None, *, document=None, clearance=_clearance, legacy_traffic=False):
         self.path = Path(path) if path is not None else None
         data = (json.loads(self.path.read_text(encoding='utf-8')) if document is None
                 else json.loads(json.dumps(document)))
@@ -208,7 +208,8 @@ class RouteGraph:
             self.component_chargers[start] = tuple(sorted(chargers))
         header = data.get('header', {})
         self.map_version = str(header.get('version', header.get('mapName', 'unversioned')))
-        self.workcells = load_workcell_profiles(self, RouteError, _FORKLIFT_PALLETS['1000x1200'])
+        self.workcells = load_workcell_profiles(self, RouteError, _FORKLIFT_PALLETS['1000x1200'],
+                                                legacy_traffic=legacy_traffic)
         self.workcell_edges = frozenset(edge for edge in self.edges if self.workcells.keys() & set(edge))
 
     def workcell_motion(self, motion, goal):
@@ -218,6 +219,7 @@ class RouteGraph:
         phase = motion.get('phase')
         cargo = motion.get('cargo_id')
         if (not profile or phase not in ('approach', 'maneuver', 'ingress', 'egress')
+                or (phase == 'maneuver' and not profile.maneuver)
                 or profile.goal(phase) != goal or not isinstance(cargo, str) or not cargo):
             raise RouteError('Workcell motion does not match the active map')
         return profile

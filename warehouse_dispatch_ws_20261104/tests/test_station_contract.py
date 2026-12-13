@@ -114,6 +114,18 @@ class StationContract(unittest.TestCase):
         self.assertIn('PICK',self.service.fleet.workstations)
         self.assertEqual(self.service.core.traffic['cargo']['transport'],'PICK')
 
+    def test_legacy_traffic_is_not_a_handling_profile(self):
+        from candidate_fleet_probe import prepare_forklift
+        from warehouse_sim.route_graph import RouteGraph, RouteError
+        profile = prepare_forklift(self.d/'legacy')
+        doc = json.loads((profile.parent/'candidate.smap').read_text())
+        with self.assertRaises(RouteError):
+            RouteGraph(document=doc,clearance=lambda x,y:True)
+        service = FleetExecution(profile, self.d/'legacy-ledger', lambda:self.now)
+        self.addCleanup(service.close)
+        self.assertNotIn('A',service.graph.workcells)
+        self.assertIn('workcell/A',service.authority.resources)
+
     def test_curve_and_critical_priority(self):
         model = EnergyModel()
         self.assertGreater(model.duration(.8,.9),model.duration(.7,.8))

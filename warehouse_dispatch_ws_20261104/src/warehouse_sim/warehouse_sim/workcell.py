@@ -98,12 +98,16 @@ def station_pose_matches(graph, station, pose):
             and yaw_error(pose[2], target['dir']) <= HEADING_TOLERANCE_RAD)
 
 
-def load_workcell_profiles(graph, error_type, forklift_shape):
+def load_workcell_profiles(graph, error_type, forklift_shape, *, legacy_traffic=False):
     profiles = {}
     for station, point in graph.stations.items():
         if 'workcell' not in point:
             continue
         raw = point['workcell']
+        # G2 candidate-only traffic declarations are validated in TrafficAuthority.
+        # They reserve the lane, but never select a fork height or run a profile.
+        if legacy_traffic and isinstance(raw,dict) and raw.keys() == {'ingress','egress'}:
+            continue
         fields = {'ingress', 'egress', 'pickup_height_m', 'dropoff_height_m'}
         if (not isinstance(raw, dict) or not fields <= raw.keys()
                 or raw.keys() - WorkcellProfile.__dataclass_fields__.keys() or 'station' in raw):
