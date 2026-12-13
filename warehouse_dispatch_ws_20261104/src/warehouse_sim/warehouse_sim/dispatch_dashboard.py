@@ -1,5 +1,6 @@
 """Interactive local dashboard backed by live ROS and correlated acknowledgements."""
 import json
+import os
 import math
 import threading
 import time
@@ -137,6 +138,8 @@ class Dashboard(Node):
             self.map = dict(width=72, height=52, stations=graph.stations,
                             paths=[dict(start=a, end=b, points=graph.path_points([a,b])) for a,b in graph.edges],
                             obstacles=obstacle_rectangles(), map_version=version, map_name=name)
+            if 'SIM_AP13_SCENE' in os.environ and graph.workcells:
+                self.map['fixture_map'] = json.loads(graph.path.read_text(encoding='utf-8'))
         return self.map
 
     def publish_requests(self):

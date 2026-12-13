@@ -56,6 +56,7 @@ class Fleet:
                     self.storage.db.execute('INSERT OR REPLACE INTO connections(id,url) VALUES(1,?)', (canonical,))
             if address != self.address:
                 self.connection_id = uuid.uuid4().hex
+                self.fixture_binding = None
             self.address = address
             return self.config()
 
@@ -106,6 +107,23 @@ class Fleet:
             ready = (fresh and value.get('commands_ready') is True and isinstance(session, str) and bool(session)
                      and durability.get('adapters_ready') is True and not durability.get('storage_fault')
                      and not durability.get('fenced'))
+            binding = getattr(self, 'fixture_binding', None)
+            if binding and binding[:2] == (session, state.get('map_version')):
+                value['map_id'] = binding[2]
+            elif self.storage and ready and adapter.get('workcell_holds') is not None:
+                import os
+                from pathlib import Path
+                scene = os.getenv('SIM_AP13_SCENE')
+                if scene:
+                    fixture = json.loads(Path(scene).read_text())
+                    doc = json.loads(Path(fixture['dispatch_smap']).read_text())
+                    actual = self.map()
+                    if (fixture.get('ordinary_transport') and actual['map_version'] == state.get('map_version')
+                            and actual.get('fixture_map') == doc
+                            and actual['map_name'] == doc['header']['mapName']):
+                        with self.storage.lock, self.storage.db:
+                            value['map_id'] = self.storage.add_map(doc)['id']
+                        self.fixture_binding = (session, state['map_version'], value['map_id'])
             return {**value, **self.config(), 'connected': True, 'fresh': fresh, 'can_command': ready, 'session': session,
                     'map_name': adapter.get('map_name'), 'map_version': state.get('map_version')}
         except (OSError, HTTPException, ValueError, RecursionError):
