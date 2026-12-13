@@ -374,6 +374,10 @@ class LightweightFleet:
         with self.lock, self.storage.lock:
             engine = self.execution
             state = engine.fleet.snapshot()
+            # Match the Gazebo snapshot contract without altering scheduler records.
+            for name, robot in state['robots'].items():
+                robot['feedback_fresh'] = (not self.failure and name not in engine.feedback_unavailable
+                                           and 0 <= engine.tick - robot['seen'] <= engine.fleet.freshness)
             state.update(telemetry={name: {'pose': pose, 'soc': engine.soc[name]}
                                     for name, pose in engine.poses().items()},
                          traffic={'active': {name: {'nodes': segment.nodes, 'remaining_points': engine.display_remaining(segment),
