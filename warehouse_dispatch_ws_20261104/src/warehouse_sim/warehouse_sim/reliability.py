@@ -118,6 +118,12 @@ def act(s, data):
                     raise ValueError('clearance too close')
                 for a,b in ((v['station'],bay),(bay,clear),(bay,j.goals[1])):
                     f.dispatch_distance(a,b)
+                # Pausing during the last loaded segment can leave a handling booking
+                # at the original destination. Keep it until the former truck really leaves.
+                old = f.workstations.get(v['station'])
+                if (v['station']==j.goals[1] and old and old['job']==j.id and old['robot']==name
+                        and old['phase']=='handling' and not j.workcell):
+                    old['phase']='departing'
                 j.workcell = {}
                 v['intent'] = f.begin_loaded_handoff(j,bay,clear)
                 result = 'to_bay'

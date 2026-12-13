@@ -10,6 +10,7 @@ from g5_scene import scene
 parser = argparse.ArgumentParser()
 parser.add_argument('output',type=Path)
 parser.add_argument('--transfer',action='store_true')
+parser.add_argument('--handoff',action='store_true')
 args=parser.parse_args()
 url='http://127.0.0.1:18497'
 records=[]
@@ -53,6 +54,9 @@ with sync_playwright() as driver:
             form.locator('[name=vehicle]').select_option(robot)
         if job:
             form.locator('[name=task]').fill(job)
+        if op=='handoff':
+            form.locator('[name=bay]').select_option('DROP_2')
+            form.locator('[name=clearance]').select_option('HOME_0')
         if op=='map_save':
             with tempfile.TemporaryDirectory() as tmp:
                 spec=json.loads((scene(Path(tmp)/'lab').parent/'v2.json').read_text())
@@ -74,12 +78,17 @@ with sync_playwright() as driver:
         assert len(first['vehicles'])==4 and not first['jobs']
         for field,text in [('operator','virtual QA'),('reason','isolated exercise'),('evidence','current inbox and stationary trace')]:
             page.fill('#resolve [name='+field+']',text)
-        if args.transfer:
+        if args.transfer or args.handoff:
             task('transfer','v_1','DROP_3','DROP_0')
+            if args.handoff:
+                wait(lambda s:s['cargo'].get('transfer')=='v_1' and s['vehicles']['v_1']['grant'])
             click(page.locator('#orders').get_by_text('下一停靠点暂停'))
             wait(lambda s:s['vehicles']['v_1'].get('paused_at_stop'))
-            action('transfer',job='transfer')
-            task('park','v_1','HOME_0')
+            if args.handoff:
+                action('handoff',job='transfer')
+            else:
+                action('transfer',job='transfer')
+                task('park','v_1','HOME_0')
             s=wait(lambda s:s['jobs']['transfer']['state']=='DONE')
             assert s['jobs']['transfer']['robot']!='v_1'
         else:

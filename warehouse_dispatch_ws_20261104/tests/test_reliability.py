@@ -131,6 +131,17 @@ class Recovery(Rig):
         self.assertEqual(self.s.core.traffic['cargo'],{'load':'DROP_3'})
         self.assertFalse(any(p.state.get('cargo_id') for p in self.p.values()))
 
+    def test_handoff_after_last_loaded_segment(self):
+        j = self.transport()
+        self.until(lambda:j.loaded and self.s.vehicles['v_1']['grant'])
+        self.pause()
+        self.assertEqual(self.s.vehicles['v_1']['station'],'DROP_3')
+        self.act('handoff',id='load',bay='DROP_2',clearance='HOME_0')
+        self.assertIn('DROP_3',self.s.fleet.workstations)
+        self.until(lambda:j.state=='DONE')
+        self.assertEqual(j.robot,'v_2')
+        self.assertEqual(self.s.core.traffic['cargo'],{'load':'DROP_3'})
+
     def test_storage_faults(self):
         self.s.core.journal.db.execute('PRAGMA query_only=ON')
         with self.assertRaises(DurabilityError):
