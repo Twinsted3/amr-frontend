@@ -82,3 +82,11 @@ class MapTest(Rig):
         self.step()
         with self.assertRaises(ValueError):
             self.act('map_save',expected=1,**self.spec())
+
+    def test_four_peer_lab_has_energy_exits(self):
+        self.begin()
+        for _ in range(3):
+            self.step()
+        for i in (3,4):
+            self.s.request(dict(id=str(i),robot=f'v_{i}',type='move',goal=f'RESERVE_{i}'))
+        self.until(lambda:all(j.state=='DONE' for j in self.s.fleet.jobs.values()))

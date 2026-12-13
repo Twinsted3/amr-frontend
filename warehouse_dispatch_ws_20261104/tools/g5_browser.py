@@ -88,7 +88,7 @@ with sync_playwright() as driver:
             action('restore_auto','v_3')
             wait(lambda s:s['vehicles']['v_3']['feedback_ready'])
             action('map_save')
-            page.wait_for_function('latest?.map_change.saved===2')
+            page.locator('#diagnostics').get_by_text('候选 2').wait_for()
             action('map_apply')
             wait(lambda s:s['map_version']==2 and not s['fenced'])
             task('reserve3','v_3','RESERVE_3')

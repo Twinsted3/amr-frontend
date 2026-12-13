@@ -10,18 +10,20 @@ def scene(root):
     folder = Path(__file__).parent/'resources'
     cfg = json.loads((folder/'workcell.json').read_text())
     doc = json.loads((folder/cfg['smap']).read_text())
-    for i,x in enumerate((3,19),3):
-        name = f'PARK_{i}'
-        cfg['vehicles'][f'v_{i}']=name
-        cfg['stops'].append(name)
-        doc['advancedPointList'].append(dict(instanceName=name,className='LocationMark',pos=dict(x=x,y=26),dir=0))
-        goal=f'RESERVE_{i}'
-        cfg['stops'].append(goal)
-        doc['advancedPointList'].append(dict(instanceName=goal,className='LocationMark',pos=dict(x=x+7,y=26),dir=0))
-        doc['advancedCurveList'].append(dict(instanceName=name+'-'+goal,
-            startPos=dict(instanceName=name,pos=dict(x=x,y=26)),endPos=dict(instanceName=goal,pos=dict(x=x+7,y=26)),
-            controlPos1=dict(x=x+7/3,y=26),controlPos2=dict(x=x+14/3,y=26),
-            clearance_width_m=5,drive_reverse=False,className='BezierPath'))
+    for i,x in enumerate((-3,17),3):
+        lane = [f'PARK_{i}', f'RESERVE_{i}', f'CP_PARK_{i}', f'PP_PARK_{i}']
+        cfg['vehicles'][f'v_{i}']=lane[0]
+        cfg['charge_exits'][lane[2]]=lane[3]
+        cfg['stops'].extend(lane)
+        for j,name in enumerate(lane):
+            pos=dict(x=x+6*j,y=26)
+            doc['advancedPointList'].append(dict(instanceName=name,className='LocationMark',pos=pos,dir=0))
+            if j:
+                doc['advancedCurveList'].append(dict(instanceName=lane[j-1]+'-'+name,
+                    startPos=dict(instanceName=lane[j-1],pos=dict(x=pos['x']-6,y=26)),
+                    endPos=dict(instanceName=name,pos=pos),controlPos1=dict(x=pos['x']-4,y=26),
+                    controlPos2=dict(x=pos['x']-2,y=26),clearance_width_m=5,
+                    drive_reverse=False,className='BezierPath'))
     (root/cfg['smap']).write_text(json.dumps(doc))
     path = root/'profile.json'
     path.write_text(json.dumps(cfg))
