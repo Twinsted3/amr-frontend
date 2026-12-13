@@ -15,6 +15,13 @@ def scene(root):
         cfg['vehicles'][f'v_{i}']=name
         cfg['stops'].append(name)
         doc['advancedPointList'].append(dict(instanceName=name,className='LocationMark',pos=dict(x=x,y=26),dir=0))
+        goal=f'RESERVE_{i}'
+        cfg['stops'].append(goal)
+        doc['advancedPointList'].append(dict(instanceName=goal,className='LocationMark',pos=dict(x=x+7,y=26),dir=0))
+        doc['advancedCurveList'].append(dict(instanceName=name+'-'+goal,
+            startPos=dict(instanceName=name,pos=dict(x=x,y=26)),endPos=dict(instanceName=goal,pos=dict(x=x+7,y=26)),
+            controlPos1=dict(x=x+7/3,y=26),controlPos2=dict(x=x+14/3,y=26),
+            clearance_width_m=5,drive_reverse=False,className='BezierPath'))
     (root/cfg['smap']).write_text(json.dumps(doc))
     path = root/'profile.json'
     path.write_text(json.dumps(cfg))

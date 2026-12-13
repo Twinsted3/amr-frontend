@@ -445,7 +445,9 @@ class FleetExecution:
                     self.event('vehicle_boot', name, boot=boot, previous=previous_boot, box=box)
                 acks = []
                 self.consume(name, msg, sample, acks)
-                if v['safe']:
+                # A matched, stopped execution can confirm a durable ticket withdrawal
+                # even while the motion itself remains interrupted and fully protected.
+                if v['safe'] or (v.get('bounded') and msg.get('phase') in ('interrupted','stopped')):
                     self.order_feedback(name, msg, acks)
                 if v.get('isolated') and v['safe']:
                     self.hold(name,'isolated by operator')
