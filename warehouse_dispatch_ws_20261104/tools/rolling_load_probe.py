@@ -18,7 +18,7 @@ from warehouse_sim.fleet_execution import FleetExecution
 from warehouse_sim.virtual_peer import VirtualPeer
 
 
-def profile_at(path):
+def profile_at(path, resources=False):
     p = prepare_traffic(path)
     cfg = json.loads(p.read_text())
     smap = path / cfg['smap']
@@ -33,14 +33,28 @@ def profile_at(path):
                 doc['advancedCurveList'].append(dict(startPos=a,endPos=b,controlPos1=a['pos'],controlPos2=b['pos']))
         cfg['vehicles'][f'v_{i}'] = names[0]
         cfg['stops'].extend(names)
+    if resources:
+        # Two extra orders; the original 98 and the traffic cycle keep their identities.
+        # Each isolated lane retains a reachable CP and a distinct verified exit.
+        cfg['charge_exits'] = {}
+        for i in range(4,101):
+            cp = f'CP_{i}' if i>4 else 'CP_TEST'
+            a = next(n for n in doc['advancedPointList'] if n['instanceName']==cp)
+            b = dict(instanceName=f'PP_OUT_{i}',pos=dict(x=a['pos']['x']+5.5,y=a['pos']['y']))
+            doc['advancedPointList'].append(b)
+            doc['advancedCurveList'].append(dict(startPos=a,endPos=b,controlPos1=a['pos'],controlPos2=b['pos']))
+            cfg['stops'].append(b['instanceName'])
+            cfg['charge_exits'][cp] = b['instanceName']
+        cfg['initial_soc'] = {'v_4':.61}
+        cfg['rolling_plan'] = dict(resource_windows=True, risk_limited_orders=True)
     cfg['virtual_free_space_m'] = [-20,-20,270,130]
     smap.write_text(json.dumps(doc))
     p.write_text(json.dumps(cfg))
     return p
 
 
-def exercise(path, intensity, event_delivery=False, activation_wake=False):
-    profile = profile_at(path)
+def exercise(path, intensity, event_delivery=False, activation_wake=False, resources=False):
+    profile = profile_at(path,resources)
     service = FleetExecution(profile,path/'authority.db')
     peers = {n:VirtualPeer(n, profile,path/(n+'.db')) for n in service.homes}
     callbacks, outputs, failures = [], [], []
@@ -104,17 +118,21 @@ def exercise(path, intensity, event_delivery=False, activation_wake=False):
             exchange(n)
         order('swap-a','v_1','B')
         exchange('v_1')
+        if resources:
+            service.request(dict(id='charge', type='charge', robot='v_4', goal='CP_TEST'))
+            service.request(dict(id='transfer', type='transport',robot='v_3',pickup='C',dropoff='D'))
+            service.request(dict(id='transfer',operation='confirm_stock',station='C'))
         thread = threading.Thread(target=submit)
         thread.start()
         order('swap-b','v_2','A')
-        until = time.monotonic()+30
+        until = time.monotonic()+(100 if resources else 30)
         index = 5
         cycle_finished = None
         while time.monotonic() < until:
             for peer in peers.values():
                 if peer.state['active']:
                     peer.advance()
-            for n in ('v_1','v_2',*(f'v_{5+(index-5+j)%96}' for j in range(8))):
+            for n in ('v_1','v_2',*(('v_3','v_4') if resources else ()),*(f'v_{5+(index-5+j)%96}' for j in range(8))):
                 if event_delivery:
                     priority=priority_peer()
                     if priority and priority!=n:
@@ -123,7 +141,7 @@ def exercise(path, intensity, event_delivery=False, activation_wake=False):
             index = 5 + (index-5+8)%96
             if not thread.is_alive() and all(service.fleet.jobs[k].state=='DONE' for k in ('swap-a','swap-b')):
                 cycle_finished = cycle_finished or time.monotonic()
-                if time.monotonic()-cycle_finished >= 6.:
+                if time.monotonic()-cycle_finished >= 6. and (not resources or all(j.state=='DONE' for j in service.fleet.jobs.values())):
                     break
             time.sleep(.012)
         thread.join()
@@ -148,8 +166,9 @@ if __name__ == '__main__':
     parser.add_argument('--interval',type=float,default=0.)
     parser.add_argument('--event-delivery',action='store_true',help='also service real committed-order and traffic wakeups, with ordinary callbacks interleaved')
     parser.add_argument('--activation-wake',action='store_true',help='also prompt peers activated on another callback')
+    parser.add_argument('--resources', action='store_true')
     opts = parser.parse_args()
     if opts.activation_wake and not opts.event_delivery:
         parser.error('--activation-wake requires --event-delivery')
-    raise SystemExit(not exercise(opts.directory, opts.interval, opts.event_delivery, opts.activation_wake))
+    raise SystemExit(not exercise(opts.directory, opts.interval, opts.event_delivery, opts.activation_wake, opts.resources))
 

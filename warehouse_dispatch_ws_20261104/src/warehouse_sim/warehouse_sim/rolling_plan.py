@@ -88,7 +88,11 @@ class PlanWindow:
                 for a, b in zip((start, *stops), stops):
                     route, _ = fleet.graph.bid_route(a, b, fleet.dispatch_closed_edges)
                     wait = max(wait, max((fleet.edge_wait_s.get(edge, 0.) for edge in zip(route, route[1:])), default=0.))
-            self.legs[key] = travel, wait, empty * ee + loaded * le, empty
+            burn = empty * ee + loaded * le
+            if fleet.energy:
+                burn = max(burn, fleet.energy.burn(empty, loaded, fleet.dock_distance(job), service,
+                                                   2 if job.kind == 'transport' else 0))
+            self.legs[key] = travel, wait, burn, empty
         return self.legs[key]
 
     def project(self, name, chain):
@@ -112,6 +116,8 @@ class PlanWindow:
                 delay = max(traffic_wait, service_wait)
             start = clock
             clock += drive + delay
+            if fleet.energy:
+                burn += fleet.energy.burn(waiting=delay)
             energy += burn
             travel += drive
             wait += delay

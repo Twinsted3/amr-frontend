@@ -35,6 +35,7 @@ class CallbackTests(unittest.TestCase):
     def setUp(self):
         self.node = RouteDispatcher.__new__(RouteDispatcher)
         n = self.node
+        n.workcell_holds = {}
         n.graph = RouteGraph(ROOT/'src/warehouse_sim/maps/warehouse.smap')
         n.traffic_stops = TrafficStops.load(n.graph.stations)
         n.active, n.failed, n.pending = {}, {}, []

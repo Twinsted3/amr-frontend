@@ -125,6 +125,11 @@ def verify_ledger(path):
                 action = command.get('action')
                 cells.update(footprint(command['points'][-1:], robot, action == 'pickup'))
                 nodes = command['nodes']
+                if command.get('workcell'):
+                    from warehouse_sim.traffic_authority import TrafficAuthority
+                    auth = TrafficAuthority(graph,profile)
+                    for leg in graph.workcells[command['workcell']].paths:
+                        cells.update(auth.passage(leg,pose_at(graph,leg[0]),True).cells)
                 directed = set(zip(nodes,nodes[1:]))
                 expected = {k for k,r in rules.items() if set(r.get('stations',())) & set(nodes)
                             or directed.intersection(map(tuple,r.get('edges',())))}
@@ -167,7 +172,7 @@ def verify_ledger(path):
     return dict(grants=checks, matched_outbox_inbox=len(commands), open_grants=len(active))
 
 
-def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False, read_load=False, rolling=False, restart_orders=False):
+def exercise(path, profile, *, resources=False, roster_smoke=False, traffic=False, forklift=False, read_load=False, rolling=False, restart_orders=False):
     from warehouse_sim.candidate_ros import isolated_domain, publish, qos, unpack
     import rclpy
     from rclpy.node import Node
@@ -272,6 +277,25 @@ def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False
         expected_nodes.add(('coordinator','/amr_candidate'))
         wait('graph_discovered', lambda _: expected_nodes <= set(observer.get_node_names_and_namespaces()))
         nodes = observer.get_node_names_and_namespaces()
+        if resources:
+            api(dict(id='work',type='transport',robot='v_1',pickup='PICK',dropoff='DROP'))
+            api(dict(id='work',operation='confirm_stock',station='PICK'))
+            wait('pickup_loaded_before_egress',lambda s:s['cargo'].get('work')=='v_1' and 'PICK' in s['workstations'])
+            wait('full_action',lambda s:(s['vehicles']['v_1']['grant'] or {}).get('op')=='workcell_action')
+            final = wait('transport_done',state_is('work','DONE'))
+            assert final['cargo']['work']=='DROP' and not final['workstations']
+            api(dict(id='power',type='charge',robot='v_1',goal='CP_A'))
+            api(dict(id='other',type='transport',robot='v_2',pickup='PICK',dropoff='DROP'))
+            api(dict(id='other',operation='confirm_stock',station='PICK'))
+            for step in ('dock','start','supply','stop','unlock','depart'):
+                s = wait(step, lambda s:s['vehicles']['v_1'].get('charge',{}).get('step')==step)
+                assert s['chargers'].get('CP_A')=='v_1'
+            last = wait('charger_clear',state_is('power','DONE'))
+            assert last['vehicles']['v_1']['station']=='PP_A' and not last['chargers']
+            last = wait('second_transport',state_is('other','DONE'),35)
+            assert last['cargo']=={'work':'DROP','other':'DROP'} and not last['workstations']
+            return dict(jobs=last['jobs'], cargo=last['cargo'],chargers=last['chargers'],nodes=nodes,
+                        transitions=transitions, audit=last['audit'])
         if read_load:
             reader = threading.Thread(target=query_load)
             reader.start()
@@ -417,6 +441,7 @@ def exercise(path, profile, *, roster_smoke=False, traffic=False, forklift=False
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('new_directory', type=Path)
+    parser.add_argument('--resources', action='store_true')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--roster-smoke', type=int, choices=(1,2,3,4,10,20),
                         help='verify independent sessions and unpinned orders for the selected roster size')
@@ -431,8 +456,12 @@ if __name__ == '__main__':
     path = args.new_directory.resolve()
     profile = (prepare_forklift(path) if args.forklift else prepare_traffic(path) if args.traffic
                else prepare(path, count=args.roster_smoke or (4 if args.rolling else 2)))
+    if args.resources:
+        folder = Path(__file__).parent/'resources'
+        profile.write_bytes((folder/'workcell.json').read_bytes())
+        (path/'workcell.smap').write_bytes((folder/'workcell.smap').read_bytes())
     if not args.prepare_only:
-        result = exercise(path, profile, roster_smoke=args.roster_smoke is not None, traffic=args.traffic, forklift=args.forklift, read_load=args.read_load, rolling=args.rolling, restart_orders=args.restart_orders)
+        result = exercise(path, profile, resources=args.resources, roster_smoke=args.roster_smoke is not None, traffic=args.traffic, forklift=args.forklift, read_load=args.read_load, rolling=args.rolling, restart_orders=args.restart_orders)
         result['ledger'] = verify_ledger(path)
         (path/'result.json').write_text(json.dumps({k:v for k,v in result.items() if k != 'transitions'}, indent=2))
         print('PASS', path, flush=True)

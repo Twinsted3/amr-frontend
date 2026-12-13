@@ -54,10 +54,15 @@ async function refresh() {
       line(sessions, [name, '代次 ' + v.boot, v.online ? '在线' : '离线', '上次停靠 ' + v.station,
         v.grant ? '保护 ' + v.grant.nodes.join(' → ') : '', v.waiting_for ? '等待 ' + v.waiting_for : '',
         v.pause_job ? (v.paused_at_stop ? '已确认停稳暂停' : '等待当前段清场后暂停') : '',
-        v.reason].filter(Boolean).join(' · '));
+        Number.isFinite(v.soc) ? 'SOC ' + (100*v.soc).toFixed(1) + '%' : '',
+        v.charge ? v.charge.bay + ' · ' + v.charge.step + ' · 目标 ' + (100*v.charge.target).toFixed(0) + '%' : '',
+        state.charge_waiting?.[name], v.reason].filter(Boolean).join(' · '));
       const queue = Object.values(state.jobs).filter(j => j.state === 'QUEUED' && j.next_robot === name)
         .sort((a,b) => a.plan.position - b.plan.position);
       if (queue.length) line(sessions, queue.map(j => j.id + '（' + stageName(j) + '）').join(' → '));
+    }
+    for (const [station, claim] of Object.entries(state.workstations || {})) {
+      line(sessions, station + ' · ' + claim.robot + ' · ' + claim.phase);
     }
     for (const group of state.recoveries || []) {
       line(sessions, '联合恢复 ' + group.id + ' · 剩余 ' + group.steps.length + ' 段');
@@ -113,7 +118,7 @@ function stageName(j) {
 
 function taskInput() {
   const {id, type, robot, pickup, destination, priority} = Object.fromEntries(new FormData(form));
-  const task = type === 'move' ? {id, type, goal:destination} : {id, type, pickup, dropoff:destination};
+  const task = type !== 'transport' ? {id, type, goal:destination} : {id, type, pickup, dropoff:destination};
   if (robot) task.robot = robot;
   task.priority = Number(priority);
   return task;

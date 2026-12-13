@@ -288,3 +288,24 @@ class VehicleAdapterEvents(Protocol):
     def on_handling_feedback(self, feedback: VehicleFeedback, received_at: float) -> None: ...
 
     def on_stop_confirmation(self, request_id: str, sample: VehicleTelemetry, received_at: float) -> None: ...
+
+
+def check_charging_receipt(command, result, soc, previous):
+    """Candidate station and BMS facts are scoped to one grant, connector and phase."""
+    if not isinstance(result, dict) or any(result.get(k) != command[k] for k in (
+            'bay', 'grant_id', 'charge_step', 'job', 'robot')):
+        return False
+    power = result.get('power_kw')
+    if type(power) not in (float, int) or not 0 <= power <= command['power_kw']:
+        return False
+    step = command['charge_step']
+    running = step in ('start','supply')
+    if (result.get('fault') is not False or result.get('contact') is not True
+            or result.get('locked') is not (step != 'unlock')
+            or result.get('charging') is not running or running != (power > 0)):
+        return False
+    if step == 'supply':
+        return previous < soc <= command['target_soc'] + 1e-6
+    if step in ('stop','unlock') and soc < command['target_soc']:
+        return False
+    return abs(previous-soc) < 1e-6

@@ -100,6 +100,9 @@ class Fleet:
         self.charger_occupancy = {}
         self.workstations = {}
         self.regional_parking = False
+        self.energy = None
+        self.charge_exits = None
+        self.joint_charging = False
         self.low_soc, self.release_soc = low_soc, release_soc
         self.freshness, self.handling_seconds = freshness, handling_seconds
         self.serial = 0
@@ -745,6 +748,12 @@ class Fleet:
                 distance = empty_distance+loaded_distance
                 empty_speed, loaded_speed, empty_energy, loaded_energy, handling = self.vehicle_costs(r)
                 consumption = (empty_distance + escape_distance) * empty_energy + loaded_distance * loaded_energy
+                if self.energy and job.kind != 'charge':
+                    handling_count = 2 if job.kind == 'transport' else 0
+                    maneuver = self.dock_distance(job)
+                    consumption = max(consumption, self.energy.burn(empty_distance, loaded_distance, maneuver,
+                                      handling, handling_count, escape_distance))
+                    reserve_floor = max(reserve_floor,self.energy.reserve)
                 reserve = reserve_floor + consumption
                 endpoint=job.goals[-1] if job.goals else goal
                 if self.reserve_destination(job, endpoint):
@@ -908,7 +917,7 @@ class Fleet:
                 continue
             if r.job:
                 j = self.jobs[r.job]
-                if j.workcell and (now-j.workcell['started'])*getattr(self, 'plan_seconds_per_unit', 1.) > self.graph.workcells[j.workcell['station']].timeout_s:
+                if self.charge_exits is None and j.workcell and (now-j.workcell['started'])*getattr(self, 'plan_seconds_per_unit', 1.) > self.graph.workcells[j.workcell['station']].timeout_s:
                     self.fail(j, 'workcell timed out, retain physical footprint')
                     continue
                 # Validate health BEFORE producing the next motion/action.
@@ -920,7 +929,7 @@ class Fleet:
                     continue
                 if j.state == 'NEXT_LEG':
                     commands.append(self.command(j))
-                if j.state == 'CHARGING' and r.soc >= self.release_soc and now-r.seen <= self.freshness:
+                if self.charge_exits is None and j.state == 'CHARGING' and r.soc >= self.release_soc and now-r.seen <= self.freshness:
                     if not j.charge_target_signalled:
                         j.charge_target_signalled = True
                         self.emit('charge_target_reached', task_id=j.id, robot=name, station=j.goals[0],
@@ -1346,6 +1355,8 @@ class Fleet:
         return report
 
     def charger_compatible(self, station, robot):
+        if self.charge_exits and station not in self.charge_exits:
+            return False
         models = self.charger_profile(station).models
         return not models or robot.model in models
 
@@ -1380,6 +1391,10 @@ class Fleet:
         configured = self.charger_profile(station).charge_rate
         return configured if configured is not None else self.charger_rates.get(station, .005)
 
+    def dock_distance(self, job):
+        return sum(self.graph.edges[e][1] for n in job.goals if n in self.graph.workcells
+                   for path in self.graph.workcells[n].paths for e in zip(path,path[1:]))
+
     def charge_options(self, name, *, nearest_only=False, forecast=None, now=None):
         robot = self.robots[name]
         if robot.soc is None or robot.station is None:
@@ -1407,6 +1422,9 @@ class Fleet:
                     if not math.isfinite(rate) or rate <= 0:
                         continue
                     charging = max(0., self.release_soc - arrival_soc) / rate
+                    if self.energy:
+                        charging = self.energy.dock_s+self.energy.duration(arrival_soc, self.release_soc,
+                                                    rate*self.energy.capacity_kwh*3600)
                     candidates.append((travel + wait + charging + (release or 0.), station))
                 except ValueError:
                     continue
@@ -1424,6 +1442,8 @@ class Fleet:
         return job
 
     def charged_clearance_goal(self, name, bay):
+        if self.charge_exits is not None:
+            return self.charge_exits.get(bay)
         prefix = f'PP_EXIT_{bay[3:]}_'
         home = self.charge_homes.get(name)
         stops = [station for station, _ in self.graph.adj.get(bay, ()) if station.startswith(prefix)]
@@ -1511,6 +1531,8 @@ class Fleet:
                     and 0 <= now - robot.seen <= self.freshness)]
 
     def schedule_low_charge(self, now, feedback_unavailable):
+        if self.charge_exits == {}:
+            return
         low = self.low_charge_candidates(now, feedback_unavailable)
         self.charge_wait_started = {name: self.charge_wait_started.get(name, now) for name in low}
         self.charge_forecasts = self.forecast_charger_release(now, feedback_unavailable) if low else {}
@@ -1579,7 +1601,16 @@ class Fleet:
                 service[name] = estimates
             ordered = sorted(low, key=lambda name: (name not in critical, self.robots[name].soc >= .10,
                                                     self.charge_wait_started[name], len(service[name]), name))
-            immediate = plan_fleet_charge_queue(ordered, service, ready, prioritize_now=critical)
+            if self.joint_charging:
+                from warehouse_sim.energy import joint_slots
+                groups = self.workload_charging.group
+                demand = Counter(groups(self.remaining_stops(j)[0]) for j in self.jobs.values()
+                                 if j.state=='QUEUED' and j.kind in ('transport','move','standby'))
+                immediate = joint_slots(ordered, service, ready, critical,
+                                        {n:now-self.charge_wait_started[n] for n in low},
+                                        {n:demand[groups(self.robots[n].station)] for n in low})
+            else:
+                immediate = plan_fleet_charge_queue(ordered, service, ready, prioritize_now=critical)
         for name in low:
             bay = immediate.get(name)
             if bay in {option for _, option in free_options[name]}:

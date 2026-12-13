@@ -23,5 +23,16 @@
     "CP_A",
     "PP_A",
     "PP_B"
-  ]
+  ],
+  "charge_exits": {
+    "CP_A": "PP_A"
+  },
+  "initial_soc": {
+    "v_1": 0.51,
+    "v_2": 0.62
+  },
+  "rolling_plan": {
+    "resource_windows": true,
+    "risk_limited_orders": true
+  }
 }

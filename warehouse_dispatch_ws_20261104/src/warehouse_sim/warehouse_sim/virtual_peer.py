@@ -19,10 +19,14 @@ class VirtualPeer:
         doc = json.loads((Path(config_path).parent / config['smap']).read_text(encoding='utf-8'))
         self.map_name, self.version = doc['header']['mapName'], config['map_version']
         start_pose = pose_at(candidate_graph(config, doc), config['vehicles'][name])
+        from warehouse_sim.energy import EnergyModel
+        self.energy = EnergyModel(**config.get('battery', {}))
+        self.simulate_energy = bool(config.get('charge_exits'))
         self.store = ExecutionStore(db)
         self.boot = self.store.metadata('boot', 0) + 1
         self.state = self.store.metadata('model', dict(pose=start_pose, phase='idle', active=None,
                                                        retired=False, cargo_id=None, generation=0, starts=0))
+        self.state.setdefault('soc', config.get('initial_soc',{}).get(name,.9))
         if self.state['active'] and self.state['phase'] != 'cleared':
             self.state['phase'] = 'interrupted'
         self.store.save_metadata(dict(boot=self.boot, model=self.state))
@@ -47,7 +51,8 @@ class VirtualPeer:
         return dict(robot=self.name, map_name=self.map_name, map_version=self.version, boot=self.boot, seq=self.seq,
                     server=query['server'], nonce=query['nonce'], peer_nonce=peer_nonce, box=self.store.database_id,
                     source_wall_ns=time.time_ns(), pose=state['pose'], stopped=state['phase'] != 'executing',
-                    soc=.9, localized=True, control='auto', safety='ready', fault=False, cargo_known=True,
+                    soc=state['soc'], device=state.get('device'), handling_result=state.get('handling_result'),
+                    localized=True, control='auto', safety='ready', fault=False, cargo_known=True,
                     cargo_id=state['cargo_id'], phase=state['phase'], retired=state['retired'],
                     origin_boot=active.get('boot'), stop_command_id=state.get('stop_id'), renew_id=state.get('renew_id'),
                     starts=state['starts'], station_hold=state.get('station_hold'), orders=state.get('orders', {}), order_receipt=state.get('order_receipt'),
@@ -100,7 +105,7 @@ class VirtualPeer:
                 state.update(phase='stopped')
             self.store.transition(command['command_id'], 'SUCCEEDED', metadata={'model': state})
             return True
-        if (command['op'] not in ('segment','handling') or state['active']
+        if (command['op'] not in ('segment','handling','workcell_action','charge') or state['active']
                 or command['generation'] <= state['generation']):
             raise ValueError('conflicting execution or old authority')
         if command.get('release_hold') != state.get('station_hold'):
@@ -115,6 +120,9 @@ class VirtualPeer:
         ref = ExecutionRef(identity, command['task_id'], command['command_id'])
         motion = AuthorizedMotion(ref, command['grant_id'], command['generation'], tuple(command['points']),
                                   command['lease_s'], command['max_speed_mps'], command['drive_reverse'])
+        if command['op']=='charge':
+            if command.get('bay') != command['end'] or command.get('charge_step') not in ('dock','start','supply','stop','unlock'):
+                raise ValueError('unexpected charging command')
         if tuple(state['pose']) != motion.points[0]:
             raise ValueError('authorized start differs from current pose')
         self.store.accept(command)
@@ -160,7 +168,31 @@ class VirtualPeer:
                 state.update(phase='done', pose=c['points'][-1])
             else:
                 state.update(phase='cleared', retired=True, pose=c['points'][-1])
-                if c['op'] == 'handling':
+                if self.simulate_energy and c['op'] in ('segment','workcell_action'):
+                    import math
+                    length = sum(math.dist(a[:2],b[:2]) for a,b in zip(c['points'],c['points'][1:]))
+                    state['soc'] = max(0., state['soc']-self.energy.burn(
+                        empty=0 if state['cargo_id'] else length, loaded=length if state['cargo_id'] else 0,
+                        maneuver=length if c.get('workcell') else 0))
+                if c['op'] == 'charge':
+                    step = c['charge_step']
+                    running = step in ('start','supply')
+                    power = c['power_kw'] if running else 0.
+                    if step == 'supply':
+                        if state['soc'] >= self.energy.taper_soc:
+                            power *= self.energy.taper_ratio
+                        # One accelerated reporting interval represents up to 30 model minutes.
+                        state['soc'] = min(c['target_soc'],state['soc'] + power*.5/self.energy.capacity_kwh)
+                    state['device'] = dict(**{k:c[k] for k in ('bay','grant_id','charge_step','job','robot')},
+                                           charging=running, power_kw=power, locked=step!='unlock',
+                                           contact=True, fault=False, source='virtual_device')
+                if c['op'] in ('handling','workcell_action'):
+                    if c.get('workcell'):
+                        state['handling_result'] = dict(grant_id=c['grant_id'], parent=c['parent'],
+                            station=c['workcell'],cargo_id=c['cargo_id'],joint_position=c['target_height_m'],
+                            docked=True, recognized=True, source='virtual_fork_and_recognition')
+                    if self.simulate_energy:
+                        state['soc'] = max(0.,state['soc']-self.energy.burn(lifts=1))
                     if c['action'] == 'pickup' and state['cargo_id'] is None:
                         state['cargo_id'] = c['cargo_id']
                     elif c['action'] == 'dropoff' and state['cargo_id'] == c['cargo_id']:

@@ -177,6 +177,62 @@
       "className": "BezierPath"
     },
     {
+      "instanceName": "WAIT-ARC",
+      "startPos": {
+        "instanceName": "WAIT",
+        "pos": {
+          "x": 17,
+          "y": 8
+        }
+      },
+      "endPos": {
+        "instanceName": "ARC",
+        "pos": {
+          "x": 23,
+          "y": 8
+        }
+      },
+      "controlPos1": {
+        "x": 19.0,
+        "y": 8.0
+      },
+      "controlPos2": {
+        "x": 21.0,
+        "y": 8.0
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": false,
+      "className": "BezierPath"
+    },
+    {
+      "instanceName": "TURN-CLEAR",
+      "startPos": {
+        "instanceName": "TURN",
+        "pos": {
+          "x": 23,
+          "y": 20
+        }
+      },
+      "endPos": {
+        "instanceName": "CLEAR",
+        "pos": {
+          "x": 17,
+          "y": 20
+        }
+      },
+      "controlPos1": {
+        "x": 21.0,
+        "y": 20.0
+      },
+      "controlPos2": {
+        "x": 19.0,
+        "y": 20.0
+      },
+      "clearance_width_m": 5,
+      "drive_reverse": false,
+      "className": "BezierPath"
+    },
+    {
       "instanceName": "WAIT-PICK",
       "startPos": {
         "instanceName": "WAIT",
