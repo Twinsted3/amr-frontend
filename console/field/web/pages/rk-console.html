@@ -31,6 +31,12 @@
       <button data-dir="left">左转</button><button data-dir="right">右转</button><button data-op="stop">停止点动</button>
       <label>叉高（m） <input id="rk-height" type="number" value="0.22" step=".005"></label>
       <button data-op="fork">设定叉高</button><button data-op="fork_stop">停止货叉</button></div>
+      <div class="rk-row" id="rk-debug-motion">
+        <label>距离（m）<input id="rk-distance" type="number" value="0.2" step=".1"></label><button data-op="translate">平动</button>
+        <label>角度（°）<input id="rk-degrees" type="number" value="10"></label><button data-op="rotate">转动</button>
+        <label>半径（m）<input id="rk-radius" type="number" value="2" step=".1"></label><button data-op="arc">圆弧运动</button>
+        <button data-op="cancel_debug">停止导航调试</button><span id="rk-nav"></span>
+      </div>
       <p>单次点动最长 250 ms。调试与自动任务互斥。货叉定高、复位仅在隔离模拟开放。</p>
     </section>
   </div>
@@ -49,5 +55,8 @@
     </section>
     <section class="panel rk-section"><h2>执行记录</h2><div id="rk-jobs"></div></section>
   </div>
+  <details class="panel rk-section" id="rk-audit">
+    <summary>联调日志 · 最近 100 条</summary><div id="rk-events"></div>
+  </details>
   <pre id="rk-result" role="status" aria-live="polite">等待操作</pre>
 </div>

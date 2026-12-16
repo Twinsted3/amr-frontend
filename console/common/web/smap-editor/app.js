@@ -429,13 +429,17 @@ function updateStation(field) {
   markDirty(); updateProperties(); draw();
 }
 
+function setDrive(target,reverse){
+  target.property=(target.property||[]).filter(p=>p.key!=="direction");
+  target.property.push({key:"direction",type:"int",value:reverse?"MQ==":"MA==",int32Value:reverse?1:0});
+  if("drive_reverse" in target)target.drive_reverse=reverse;
+}
 function selectGear(control, reverse) {
   const edge=selectedCurve();
   const target=edge && (reverse ? pathPair(edge) : edge);
   if(!target)return;
   snapshot();
-  target.property=(target.property||[]).filter(p=>p.key!=="direction");
-  target.property.push({key:"direction",type:"int",value:btoa(control.value),int32Value:Number(control.value)});
+  setDrive(target,control.value==="1");
   markDirty();draw();
 }
 $("#driveGear").onchange=e=>selectGear(e.target,false);
@@ -561,6 +565,15 @@ $("#addRouteArea").addEventListener("click",()=>{snapshot();map.navigation??={};
 $("#pathDirection").addEventListener("change",updatePathDirection);$("#pathClass").addEventListener("change",updatePathClass);$("#straightenBtn").addEventListener("click",straighten);
 
 (async()=>{try{const response=await fetch(`/api/maps/${editorMapId}/edit`);const data=await response.json();if(!response.ok)throw new Error(data.error);map=data.map;mapPath=data.map_path;
+map.advancedPointList ??= [];
+map.advancedCurveList ??= [];
+for(const edge of map.advancedCurveList){
+  if(!edge.controlPos1&&!edge.controlPos2){
+    const a=edge.startPos.pos,b=edge.endPos.pos;
+    edge.controlPos1={x:a.x+(b.x-a.x)/3,y:a.y+(b.y-a.y)/3};
+    edge.controlPos2={x:b.x+(a.x-b.x)/3,y:b.y+(a.y-b.y)/3};
+  }
+}
 versionedSave = data.versioned_save === true;
 canUseMap = data.can_use === true;
 $("#saveBtn").disabled = !versionedSave;
@@ -619,7 +632,10 @@ $("#wcApply").onclick = () => {
       }
     }
     snapshot();
-    for (const [edge, reverse] of changes) edge.drive_reverse = reverse;
+    for (const [edge, reverse] of changes) {
+      edge.drive_reverse = reverse;
+      if(window.parent.document.body.dataset.runtime?.startsWith("RoboKit"))setDrive(edge,reverse);
+    }
     point.workcell = binding;
     markDirty();
     draw();

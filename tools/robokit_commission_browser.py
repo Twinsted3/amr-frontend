@@ -4,19 +4,24 @@ from playwright.sync_api import sync_playwright, expect
 from robokit_trial import Trial
 
 
-def exercise(url,folder):
+def exercise(url, folder):
     with sync_playwright() as runner:
-        browser=runner.chromium.launch(channel='msedge')
-        page=browser.new_page(viewport={'width':1536,'height':960})
+        browser = runner.chromium.launch(channel='msedge')
+        page = browser.new_page(viewport={'width': 1536, 'height': 960})
         page.set_default_timeout(10000)
-        errors=[]
-        page.on('pageerror',lambda e: errors.append(str(e)))
-        page.on('dialog',lambda dialog:dialog.accept('line_01') if dialog.type=='prompt' else dialog.accept())
-        page.on('response',lambda r:print(r.status,r.url) if r.status>=400 else None)
+        errors = []
+        page.on('pageerror', lambda e: errors.append(str(e)))
+        page.on(
+            'dialog', lambda dialog: dialog.accept('line_01') if dialog.type == 'prompt' else dialog.accept()
+        )
+        page.on('response', lambda r: print(r.status, r.url) if r.status >= 400 else None)
+
         def visit(path):
-            page.goto(url+path)
+            page.goto(url + path)
+
         def click(op):
-            page.locator('[data-op='+op+']').click()
+            page.locator('[data-op=' + op + ']').click()
+
         try:
             visit('/vehicles')
             click('acquire')
@@ -27,15 +32,15 @@ def exercise(url,folder):
             expect(page.locator('#rk-scan')).to_contain_text('等待获取')
             click('result')
             expect(page.locator('#rk-result')).to_contain_text('草稿')
-            page.screenshot(path=folder/'scan.png')
+            page.screenshot(path=folder / 'scan.png')
             visit('/maps')
-            page.get_by_text('编辑',exact=True).first.click()
-            frame=page.frame_locator('#editor-frame')
-            canvas=frame.locator('#mapCanvas')
+            page.get_by_text('编辑', exact=True).first.click()
+            frame = page.frame_locator('#editor-frame')
+            canvas = frame.locator('#mapCanvas')
             expect(frame.locator('#stationCount')).to_have_text('0')
-            bounds=canvas.bounding_box()
-            positions=[dict(x=bounds['width']*k,y=bounds['height']*.55) for k in (.32,.68)]
-            for i,pos in enumerate(positions,1):
+            bounds = canvas.bounding_box()
+            positions = [dict(x=bounds['width'] * k, y=bounds['height'] * 0.55) for k in (0.32, 0.68)]
+            for i, pos in enumerate(positions, 1):
                 frame.locator('[data-tool=station]').click()
                 canvas.click(position=pos)
                 expect(frame.locator('#stationCount')).to_have_text(str(i))
@@ -44,7 +49,7 @@ def exercise(url,folder):
                 canvas.click(position=pos)
             expect(frame.locator('#pathCount')).to_have_text('1')
             frame.locator('#saveUseBtn').click()
-            page.wait_for_url(url+'/maps')
+            page.wait_for_url(url + '/maps')
             page.locator('[data-field-map-apply]').click()
             expect(page.locator('#field-active-map')).to_contain_text('line_01')
             visit('/vehicles')
@@ -54,8 +59,8 @@ def exercise(url,folder):
             visit('/tasks/fleet')
             page.locator('#rk-target').select_option('LM2')
             page.locator('#rk-submit').click()
-            expect(page.locator('#rk-jobs')).to_contain_text('已完成',timeout=20000)
-            page.screenshot(path=folder/'done.png')
+            expect(page.locator('#rk-jobs')).to_contain_text('已完成', timeout=20000)
+            page.screenshot(path=folder / 'done.png')
             visit('/tasks')
             page.locator('[data-cas-kind=chain]').click()
             page.locator('#cas-task-new').click()
@@ -63,26 +68,68 @@ def exercise(url,folder):
             page.locator('[name=chainJson]').fill('[{"source_id":"LM2","id":"LM1"}]')
             page.locator('#cas-task-save').click()
             page.locator('[data-cas-action=execute]').first.click()
-            expect(page.locator('tbody')).to_contain_text('已完成',timeout=20000)
-            page.screenshot(path=folder/'chain.png')
+            expect(page.locator('tbody')).to_contain_text('已完成', timeout=20000)
+            page.screenshot(path=folder / 'chain.png')
             visit('/')
             expect(page.locator('#map-canvas')).to_be_visible()
             page.wait_for_timeout(800)
-            page.screenshot(path=folder/'overview.png')
-            assert not errors,errors
+            page.screenshot(path=folder / 'overview.png')
+            assert not errors, errors
             print('Edge: lock, scan, save, edit two stations, apply, locate, move, overview OK')
         except Exception:
-            page.screenshot(path=folder/'failure.png')
-            print(page.locator('body').inner_text()[-750:],errors)
+            page.screenshot(path=folder / 'failure.png')
+            print(page.locator('body').inner_text()[-750:], errors)
             raise
         finally:
             browser.close()
 
 
-if __name__=='__main__':
-    p=argparse.ArgumentParser()
+def business(trial):
+    trial.provision()
+    with sync_playwright() as runner:
+        browser = runner.chromium.launch(channel='msedge')
+        page = browser.new_page(viewport={'width': 1536, 'height': 960})
+        page.set_default_timeout(10000)
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.on('dialog', lambda dialog: dialog.accept())
+        try:
+            page.goto(trial.url + '/tasks')
+            for kind, target in [('transport', 'D'), ('charging', 'CP')]:
+                page.locator('#cas-task-new').click()
+                page.locator('[name=taskType]').select_option(kind)
+                page.locator('[name=pathName]').fill('test-' + kind)
+                if kind == 'transport':
+                    page.locator('[name=startStation]').select_option('P')
+                    page.locator('[name=startOperation]').select_option('pickup')
+                page.locator('[name=endStation]').select_option(target)
+                if kind == 'transport':
+                    page.locator('[name=endOperation]').select_option('dropoff')
+                page.locator('[name=endPoint]').select_option('B1')
+                page.locator('#cas-task-save').click()
+                row = page.locator('tbody tr').filter(has_text='test-' + kind)
+                row.locator('[data-cas-action=execute]').click()
+                expect(row).to_contain_text('已完成', timeout=25000)
+                page.screenshot(path=trial.folder / (kind + '.png'))
+            assert not errors, errors
+            assert trial.report()['completed'] == 2
+            print('CAS transport, charge and departure confirmed')
+        except Exception:
+            page.screenshot(path=trial.folder / 'failure.png')
+            print(page.locator('body').inner_text()[-800:], errors)
+            raise
+        finally:
+            browser.close()
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser()
     p.add_argument('folder')
-    args=p.parse_args()
-    with Trial(args.folder,base=30204,http=18464,drop=True,speed=3) as trial:
-        exercise(trial.url,trial.folder)
-        assert trial.report()['completed']==2
+    p.add_argument('--business', action='store_true')
+    args = p.parse_args()
+    with Trial(args.folder, base=30204, http=18464, drop=True, speed=3) as trial:
+        if args.business:
+            business(trial)
+        else:
+            exercise(trial.url, trial.folder)
+        assert trial.report()['completed'] == 2

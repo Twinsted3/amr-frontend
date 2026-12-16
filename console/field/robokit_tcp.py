@@ -13,7 +13,7 @@ PORT = {**dict.fromkeys(STATUS, 19204), **dict.fromkeys((3001, 3002, 3066, 3067)
 
 
 MAP_LIMIT = 16_000_000
-EXTRA = {1025: 19204, 1302: 19204, 4011: 19207, 4010: 19207,
+EXTRA = {1020:19204, 3055:19206, 3056:19206, 3058:19206, 3003:19206,1025: 19204, 1302: 19204, 4011: 19207, 4010: 19207,
          **dict.fromkeys((2000, 2002, 2003, 2004, 2010, 2022), 19205),
          **dict.fromkeys((6100, 6101, 6040, 6041, 6004, 6005), 19210)}
 
@@ -76,7 +76,7 @@ class Connection:
 
     def call(self, kind, data=None):
         if (self.stop.is_set() or kind not in self.ports or kind == 9300
-                or (kind not in STATUS + (1025, 1302, 4011) and not self.writable)):
+                or (kind not in STATUS + (1020,1025, 1302, 4011) and not self.writable)):
             raise ValueError('当前连接不允许此请求')
         with self.lock:
             port = self.ports[kind]

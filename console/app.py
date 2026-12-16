@@ -197,6 +197,9 @@ class Handler(BaseHTTPRequestHandler):
                     state['telemetry'] = self.server.telemetry.snapshot()
                 self.reply(state)
                 return
+            if path=='/api/field/events' and getattr(self.server,'rk',False):
+                self.reply({'events':field.events()})
+                return
             if path == '/api/health':
                 self.reply({'ready': True, 'pid': os.getpid(), 'mode': self.server.mode,
                             'map_capabilities': MAP_CAPABILITIES, **(field.health() if getattr(self.server,'rk',False) else {})})

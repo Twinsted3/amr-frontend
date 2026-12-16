@@ -1,0 +1,10 @@
+{
+  "mode": "loopback",
+  "warehouse": "DEMO",
+  "write": true,
+  "allow_motion": true,
+  "auto_charge": true,
+  "vehicles": [
+    {"id": "V1", "device": "DEV-1", "model": "SFL-CDD20-Y", "version": 2, "host": "127.0.0.1", "base": 24004}
+  ]
+}

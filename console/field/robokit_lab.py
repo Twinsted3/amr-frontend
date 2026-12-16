@@ -54,6 +54,10 @@ def check_route(data, segments, states):
     """Preserve the reported execution order. Only compare current endpoints on active reports."""
     view = statuses(data)
     active = [(s['task_id'], code) for s, code in zip(segments, states) if code in (1, 2, 3)]
+    for segment, code in zip(segments,states):
+        observed=view.get(segment['task_id'])
+        if observed is not None and observed!=code:
+            return False
     actual = [(key, value) for key, value in view.items() if value in (1, 2, 3)]
     if actual != active:
         return False

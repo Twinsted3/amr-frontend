@@ -1,6 +1,6 @@
 .rk{display:grid;gap:14px;color:#213954}.rk .panel{padding:18px;min-width:0}.rk h2{font-size:16px;margin:0 0 14px}
 .rk-head,.rk-row,.rk label{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.rk-head{gap:16px}
-.rk-head .button:first-of-type{margin-left:auto}.rk label{font-size:14px;color:#425c72}
+#rk-debug-motion{margin-top:12px}.rk-head .button:first-of-type{margin-left:auto}.rk label{font-size:14px;color:#425c72}
 .rk input,.rk select{height:34px;padding:4px 9px;background:white;border:1px solid #cfdce7;border-radius:5px;color:#183650}
 .rk input[type=number]{width:95px}.rk select{min-width:96px;width:auto}.rk input,.rk label{width:auto}.rk-row>select{width:100px}.rk-row input:not([type=number]){width:160px}.rk-section{overflow:auto}
 #rk-cars{max-height:260px}#rk-controls,#rk-tasks{display:grid;gap:14px;min-width:0}

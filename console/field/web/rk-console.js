@@ -41,6 +41,8 @@
     options('rk-location',state.stations,'自动定位');
     for(const id of ['rk-pick','rk-target','rk-exit']) options(id,state.stations);
     const car=state.vehicles[$('rk-vehicle').value];
+    $('rk-debug-motion').hidden=!state.simulated;
+    $('rk-nav').textContent=({0:'空闲',2:'运动中',4:'已结束',5:'异常',6:'已取消'})[car.navigation]||'待核对';
     $('rk-lock').textContent=car.owned?'已持有控制权':car.owner?'其他控制方 '+car.owner:'未持有控制权';
     $('rk-map').textContent=state.active_map_name||'未确认生效地图';
     $('rk-hold').textContent=state.error||(!state.writable?'只读部署':state.hold||
@@ -56,10 +58,11 @@
     setMarkup($('rk-jobs'),table(['订单','车辆','途经站点','状态','详情','操作'],state.tasks.map(j=>
       '<tr data-order="'+escape(j.id)+'">'+[j.id,j.vehicle||j.spec.robot||'自动',j.goals.join(' → '),
        labels[j.state],j.detail||'—'].map(v=>'<td>'+escape(v)+'</td>').join('')+'<td>'+buttons(j)+'</td></tr>')));
+    for(const option of $('rk-kind').options)option.disabled=!state.simulated&&option.value!=='move';
     $('rk-submit').disabled=pending||!state.motion||!state.active_map_id||!!state.error;
     for(const b of document.querySelectorAll('.rk button[data-op],.rk button[data-dir],.rk button[data-act]')){
       const op=b.dataset.op;
-      b.disabled=pending||!car.online||(!state.writable&&!['maps','status','download'].includes(op))
+      b.disabled=pending||(!car.online&&op!=='status')||(!state.writable&&!['maps','status','download'].includes(op))
         ||(op==='acquire'?car.owned:(!b.dataset.act&&!['status','maps','download'].includes(op)&&!car.owned))
         ||(['fork','soft_reset'].includes(op)&&!state.simulated);
     }
@@ -97,6 +100,7 @@
     const op=b.dataset.op||'jog', vehicle=$('rk-vehicle').value;
     if(['soft_reset','release','locate','scan','fork'].includes(op)&&!confirm('确认对 '+vehicle+' 执行「'+b.textContent+'」？'))return;
     send('controller',{op,vehicle,direction:b.dataset.dir,name:$('rk-source').value,
+      amount:Number($(op==='translate'?'rk-distance':'rk-degrees').value),radius:Number($('rk-radius').value),
       station:$('rk-location').value,angle:Number($('rk-angle').value),height:Number($('rk-height').value),
       confirm:op==='soft_reset',map_id:state.active_map_id});
   };
@@ -116,6 +120,15 @@
     const {job:id,act}=b.dataset;
     if(act==='cancel'&&!confirm('确认撤销 '+id+'？'))return;
     send('fleet/tasks',['urgent','normal'].includes(act)?{id,operation:'priority',priority:act==='urgent'?100:0}:{id,operation:act});
+  };
+  $('rk-audit').ontoggle=async()=>{
+    if(!$('rk-audit').open)return;
+    try{
+      const rows=(await request('/api/field/events')).events;
+      setMarkup($('rk-events'),table(['序号','时间','车辆','任务','事件','详情'],rows.map(r=>
+        '<tr>'+[r.seq,formatTime(r.at),r.vehicle,r.job,labels[r.event]||r.event,r.detail]
+          .map(v=>'<td>'+escape(v)+'</td>').join('')+'</tr>')));
+    }catch(e){result(e.message);}
   };
   async function pollFleet(){if(!pending)await refresh();setTimeout(pollFleet,500);}
   pollFleet();

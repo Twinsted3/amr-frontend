@@ -1,4 +1,5 @@
 """RoboKit endpoint, field isolation, lost receipts and resource regression."""
+import errno
 import json
 from pathlib import Path
 import sys
@@ -13,49 +14,51 @@ from field.robokit_lab import check_route
 from field.robokit_site import configuration
 from field.robokit_tcp import frame
 from sim.robokit_controller import Station, scan_map
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
-from robokit_trial import roster,layout,wait
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from robokit_trial import roster, layout, wait
 
 
 class ProtocolTests(unittest.TestCase):
     def test_order_and_current_path(self):
-        segments=[dict(task_id=str(i),source_id=a,id=b) for i,(a,b) in enumerate(zip('AMN','MNC'))]
-        rows=[dict(task_id=str(i),status=code) for i,code in enumerate((2,1,1))]
-        state=dict(task_status_list=rows,source_name='A',target_name='M')
-        self.assertTrue(check_route(state,segments,[2,1,1]))
-        self.assertFalse(check_route(dict(state,task_status_list=[rows[0],rows[2],rows[1]]),segments,[2,1,1]))
+        segments = [dict(task_id=str(i), source_id=a, id=b) for i, (a, b) in enumerate(zip('AMN', 'MNC'))]
+        rows = [dict(task_id=str(i), status=code) for i, code in enumerate((2, 1, 1))]
+        state = dict(task_status_list=rows, source_name='A', target_name='M')
+        self.assertTrue(check_route(state, segments, [2, 1, 1]))
+        self.assertFalse(
+            check_route(dict(state, task_status_list=[rows[0], rows[2], rows[1]]), segments, [2, 1, 1])
+        )
         with self.assertRaises(ValueError):
-            check_route(dict(state,target_name='X'),segments,[2,1,1])
+            check_route(dict(state, target_name='X'), segments, [2, 1, 1])
 
     def test_map_body_limit(self):
-        body=dict(data='a'*2_100_000)
-        self.assertGreater(len(frame(2,1,4010,body)),2_000_000)
+        body = dict(data='a' * 2_100_000)
+        self.assertGreater(len(frame(2, 1, 4010, body)), 2_000_000)
         with self.assertRaises(ValueError):
-            frame(2,1,3066,body)
+            frame(2, 1, 3066, body)
 
     def test_config_isolation(self):
         with tempfile.TemporaryDirectory() as d:
-            p=Path(d)/'config'
-            cfg=roster(2)
-            for k,v in [('base',24004),('device','DEV-1'),('host','192.168.50.1'),('version',True)]:
-                row=cfg['vehicles'][1]
-                original=row[k]
-                row[k]=v
+            p = Path(d) / 'config'
+            cfg = roster(2)
+            for k, v in [('base', 24004), ('device', 'DEV-1'), ('host', '192.168.50.1'), ('version', True)]:
+                row = cfg['vehicles'][1]
+                original = row[k]
+                row[k] = v
                 p.write_text(json.dumps(cfg))
                 with self.assertRaises(ValueError):
                     configuration(p)
-                row[k]=original
+                row[k] = original
 
 
 class SiteTests(unittest.TestCase):
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.base=random.randrange(35000,46000)
-        self.peers=[]
-        self.site=None
+        self.peers = []
+        self.site = None
         self.addCleanup(self.close)
-        self.db=Dispatch(Path(self.temp.name)/'console.db',None,local_executor=False)
+        self.db = Dispatch(Path(self.temp.name) / 'console.db', None, local_executor=False)
 
     def close(self):
         if self.site:
@@ -64,153 +67,329 @@ class SiteTests(unittest.TestCase):
             s.close()
         self.db.db.close()
 
-    def start(self,n=1,write=True,speed=16,drop=False,auto=False):
-        self.cfg=roster(n,self.base)
-        self.cfg['auto_charge']=auto
-        for i in range(n):
-            self.peers.append(Station(self.base+100*i,i+1,speed=speed,drop_reply=drop))
-        self.peer=self.peers[0].peer
-        self.site=RoboKitFleet(self.db,self.cfg,write)
-        wait(lambda:self.site.health()['online']==n)
+    def start(self, n=1, write=True, speed=16, drop=False, auto=False):
+        for attempt in range(15):
+            self.base = random.randrange(20000, 32000)
+            try:
+                for i in range(n):
+                    self.peers.append(Station(self.base + 100 * i, i + 1, speed=speed, drop_reply=drop))
+                break
+            except OSError as exc:
+                for peer in self.peers:
+                    peer.close()
+                self.peers.clear()
+                if exc.errno not in (errno.EADDRINUSE, 10048) or attempt == 14:
+                    raise
+        self.cfg = roster(n, self.base)
+        self.cfg['auto_charge'] = auto
+        self.peer = self.peers[0].peer
+        self.site = RoboKitFleet(self.db, self.cfg, write)
+        wait(lambda: self.site.health()['online'] == n)
         if write:
             self.acquire()
 
     def acquire(self):
         for name in self.site.units:
-            self.op('acquire',name)
-        wait(lambda:all(x['owned'] for x in self.site.snapshot()['vehicles'].values()))
+            self.op('acquire', name)
+        wait(lambda: all(x['owned'] for x in self.site.snapshot()['vehicles'].values()))
 
-    def op(self,op,vehicle='V1',**args):
-        return self.site.operate(dict(op=op,vehicle=vehicle,**args))
+    def op(self, op, vehicle='V1', **args):
+        return self.site.operate(dict(op=op, vehicle=vehicle, **args))
 
-    def add(self,doc):
-        return self.db.add_map(doc,allow_empty=True,warehouse='DEMO')['id']
+    def add(self, doc):
+        return self.db.add_map(doc, allow_empty=True, warehouse='DEMO')['id']
 
-    def provision(self,n=1,shared=False):
-        self.mid=self.add(layout(n,shared))
+    def provision(self, n=1, shared=False):
+        self.mid = self.add(layout(n, shared))
         self.site.apply(self.mid)
-        for i in range(1,n+1):
-            self.op('locate',f'V{i}',station=f'A{i}',angle=.1,map_id=self.mid)
-        wait(lambda:self.site.health()['dispatch_ready'])
+        for i in range(1, n + 1):
+            self.op('locate', f'V{i}', station=f'A{i}', angle=0.1, map_id=self.mid)
+        wait(lambda: self.site.health()['dispatch_ready'])
 
-    def submit(self,*orders):
-        self.site.request(dict(orders=list(orders),map_id=self.mid),time.perf_counter_ns())
+    def submit(self, *orders):
+        self.site.request(dict(orders=list(orders), map_id=self.mid), time.perf_counter_ns())
 
-    def task(self,state,key='test',timeout=10):
-        return wait(lambda:next((j for j in self.site.snapshot()['tasks']
-                                  if j['id']==key and j['state']==state),None),timeout)
+    def task(self, state, key='test', timeout=10):
+        return wait(
+            lambda: next(
+                (j for j in self.site.snapshot()['tasks'] if j['id'] == key and j['state'] == state), None
+            ),
+            timeout,
+        )
 
-    def control(self,op):
-        self.site.request(dict(id='test',operation=op),time.perf_counter_ns())
+    def control(self, op):
+        self.site.request(dict(id='test', operation=op), time.perf_counter_ns())
 
     def test_read_only(self):
         self.start(write=False)
-        self.assertEqual(self.op('maps')['maps'],[])
-        for op in ['scan','acquire','soft_stop','jog','fork','release']:
+        self.assertEqual(self.op('maps')['maps'], [])
+        for op in ['scan', 'acquire', 'soft_stop', 'jog', 'fork', 'release']:
             with self.assertRaises(ValueError):
                 self.op(op)
         self.assertFalse(self.peer.owner)
-        self.assertEqual(self.peer.calls[4005],0)
+        self.assertEqual(self.peer.calls[4005], 0)
 
     def test_no_map_scan_and_readback(self):
         self.start()
         self.op('scan')
         self.op('finish')
-        raw=self.op('result')
+        raw = self.op('result')
         self.assertTrue(raw['scan_draft'])
         with self.assertRaises(ValueError):
             self.site.apply(raw['id'])
         self.provision()
-        self.assertEqual(self.op('maps')['maps'],['plant'])
-        self.assertEqual(self.op('download',name='plant')['name'],'plant')
+        self.assertEqual(self.op('maps')['maps'], ['plant'])
+        self.assertEqual(self.op('download', name='plant')['name'], 'plant')
 
     def test_load_and_charge(self):
         self.start()
         self.provision()
-        self.submit(dict(id='test',type='transport',target='D',pickup='P',exit='B1'))
+        self.submit(dict(id='test', type='transport', target='D', pickup='P', exit='B1'))
         self.task('succeeded')
-        self.assertEqual([op for _,op in self.peer.operations],['ForkLoad','ForkUnload'])
-        self.assertEqual(self.peer.station,'B1')
-        self.submit(dict(id='power',type='charge',target='CP',exit='B1'))
-        self.task('succeeded','power')
+        self.assertEqual([op for _, op in self.peer.operations], ['ForkLoad', 'ForkUnload'])
+        self.assertEqual(self.peer.station, 'B1')
+        self.submit(dict(id='power', type='charge', target='CP', exit='B1'))
+        self.task('succeeded', 'power')
         self.assertFalse(self.peer.attached)
-        self.assertGreater(self.peer.soc,.89)
-        self.assertEqual(self.peer.calls[6005],2)
+        self.assertGreater(self.peer.soc, 0.89)
+        self.assertEqual(self.peer.calls[6005], 2)
 
     def test_auto_charge(self):
         self.start(auto=True)
-        self.peer.soc=.18
         self.provision()
-        wait(lambda:any(j['state']=='succeeded' and j['kind']=='charge' for j in self.site.snapshot()['tasks']),16)
-        self.assertEqual(self.peer.station,'B1')
+        with self.peer.lock:
+            self.peer.soc = 0.18
+        wait(
+            lambda: any(
+                j['state'] == 'succeeded' and j['kind'] == 'charge' for j in self.site.snapshot()['tasks']
+            ),
+            16,
+        )
+        self.assertEqual(self.peer.station, 'B1')
 
     def test_partial_map_load_and_recovery(self):
         self.start(n=2)
         self.provision(n=2)
-        other=layout(2)
-        other['header']['mapName']='second'
-        self.peers[1].peer.maps['second']=scan_map()
-        mid=self.add(other)
+        other = layout(2)
+        other['header']['mapName'] = 'second'
+        self.peers[1].peer.maps['second'] = scan_map()
+        mid = self.add(other)
         with self.assertRaises(ValueError):
             self.site.apply(mid)
         self.assertIsNone(self.site.map_state()['active_map_id'])
         with self.assertRaises(ValueError):
-            self.submit(dict(id='test',target='B1'))
+            self.submit(dict(id='test', target='B1'))
         self.site.apply(self.mid)
-        self.assertEqual(self.site.map_state()['active_map_id'],self.mid)
+        self.assertEqual(self.site.map_state()['active_map_id'], self.mid)
 
     def test_restart_paused_lost_reply(self):
-        self.start(drop=True,speed=2.5)
+        self.start(drop=True, speed=2.5)
         self.provision()
-        self.submit(dict(id='test',target='B1'))
-        first=self.task('executing')
+        self.submit(dict(id='test', target='B1'))
+        first = self.task('executing')
         self.control('pause')
         self.task('paused')
         self.site.close()
-        self.site=RoboKitFleet(self.db,self.cfg,True)
-        wait(lambda:self.site.health()['online']==1 and self.peer.owner is None)
+        self.site = RoboKitFleet(self.db, self.cfg, True)
+        self.assertEqual(self.site.open_jobs()[0]['state'], 'unknown')
+        with self.assertRaises(ValueError):
+            self.control('resume')
+        wait(lambda: self.site.health()['online'] == 1 and self.peer.owner is None)
         self.acquire()
         self.task('paused')
         self.control('resume')
-        self.assertEqual(first['grant'],self.task('succeeded')['grant'])
-        self.assertEqual(self.peer.calls[3066],1)
+        self.assertEqual(first['grant'], self.task('succeeded')['grant'])
+        self.assertEqual(self.peer.calls[3066], 1)
 
     def test_cycle_and_safe_cancel(self):
-        self.start(n=2,speed=5)
-        self.provision(2,True)
-        self.submit(dict(id='test',robot='V1',target='A2'),dict(id='other',robot='V2',target='A1'))
-        wait(lambda:self.site.snapshot()['cycles']==[['V1','V2']])
-        self.assertEqual(self.peer.calls[3066],0)
+        self.start(n=2, speed=5)
+        self.provision(2, True)
+        self.submit(dict(id='test', robot='V1', target='A2'), dict(id='other', robot='V2', target='A1'))
+        wait(lambda: self.site.snapshot()['cycles'] == [['V1', 'V2']])
+        self.assertEqual(self.peer.calls[3066], 0)
         self.control('cancel')
-        self.submit(dict(id='go',robot='V1',target='B1'))
-        self.task('executing','go')
-        wait(lambda:self.peer.x>9)
-        self.site.request(dict(id='go',operation='cancel'),time.perf_counter_ns())
-        self.task('cancelled','go')
-        wait(lambda:'清场' in self.site.hold)
-        self.assertEqual(self.peers[1].peer.calls[3066],0)
+        self.submit(dict(id='go', robot='V1', target='B1'))
+        self.task('executing', 'go')
+        wait(lambda: self.peer.x > 9)
+        self.site.request(dict(id='go', operation='cancel'), time.perf_counter_ns())
+        self.task('cancelled', 'go')
+        wait(lambda: '清场' in self.site.hold)
+        self.assertEqual(self.peers[1].peer.calls[3066], 0)
 
     def test_atomic_and_duplicate(self):
         self.start()
         self.provision()
-        order=dict(id='test',target='B1')
+        order = dict(id='test', target='B1')
         with self.assertRaises(ValueError):
-            self.submit(order,dict(id='bad',target='absent'))
+            self.submit(order, dict(id='bad', target='absent'))
         self.assertFalse(self.site.open_jobs())
-        self.submit(order,order)
+        self.submit(order, order)
         self.task('succeeded')
         self.submit(order)
         with self.assertRaises(ValueError):
-            self.submit(dict(order,target='A1'))
-        self.assertEqual(self.peer.calls[3066],1)
+            self.submit(dict(order, target='A1'))
+        self.assertEqual(self.peer.calls[3066], 1)
 
     def test_disconnected_unknown(self):
         self.start(speed=2)
         self.provision()
-        self.submit(dict(id='test',target='B1'))
+        self.submit(dict(id='test', target='B1'))
         self.task('executing')
-        self.peer.push_enabled=False
+        self.peer.push_enabled = False
         self.task('unknown')
-        self.peer.push_enabled=True
+        self.peer.push_enabled = True
         self.task('succeeded')
-        self.assertEqual(self.peer.calls[3066],1)
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_exchange_uses_only_declared_bay(self):
+        self.start(n=2)
+        doc = layout(2, True)
+        doc['advancedPointList'].append(
+            dict(instanceName='Y', className='LocationMark', pos=dict(x=-9, y=4), dir=0, ignoreDir=True)
+        )
+        for a, b in [('A1', 'Y'), ('Y', 'A2'), ('A2', 'A1'), ('A1', 'A2')]:
+
+            def point(key):
+                return dict(
+                    instanceName=key,
+                    pos=next(p['pos'] for p in doc['advancedPointList'] if p['instanceName'] == key),
+                )
+
+            doc['advancedCurveList'].append(
+                dict(
+                    instanceName=a + '-' + b, className='DegenerateBezier', startPos=point(a), endPos=point(b)
+                )
+            )
+        self.cfg['yield_stations'] = ['Y']
+        self.mid = self.add(doc)
+        self.site.apply(self.mid)
+        for i in (1, 2):
+            self.op('locate', f'V{i}', station=f'A{i}', map_id=self.mid)
+        self.submit(dict(id='test', robot='V1', target='A2'), dict(id='other', robot='V2', target='A1'))
+        self.task('succeeded', 'other')
+        self.task('succeeded')
+        self.assertEqual([s.peer.station for s in self.peers], ['A2', 'A1'])
+        self.assertEqual([s.peer.calls[3066] for s in self.peers], [2, 1])
+
+    def test_history_loss_holds_grant(self):
+        self.start(speed=2)
+        self.provision()
+        self.submit(dict(id='test', target='B1'))
+        original = self.task('executing')
+        with self.peer.lock:
+            self.peer.queue.clear()
+            self.peer.history.clear()
+        wait(lambda: '404' in self.task('unknown')['detail'])
+        self.submit(dict(id='later', target='A1'))
+        time.sleep(0.45)
+        self.assertEqual(self.task('unknown')['grant'], original['grant'])
+        self.task('queued', 'later')
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_storage_fence_before_motion(self):
+        self.start()
+        self.provision()
+        with self.assertLogs(level='ERROR') as records:
+            with self.site.lock, self.db.lock:
+                self.submit(dict(id='test', target='B1'))
+                self.db.db.execute('PRAGMA query_only=ON')
+            wait(lambda: self.site.error)
+        self.assertIn('readonly', str(records.output))
+        self.assertFalse(self.site.health()['ready'])
+        self.assertEqual(self.peer.calls[3066], 0)
+        self.task('queued')
+        self.db.db.execute('PRAGMA query_only=OFF')
+
+    def test_no_conflicting_control_or_replayed_actions(self):
+        self.start()
+        self.provision()
+        self.op('fork', height=0.22)
+        self.assertAlmostEqual(self.peer.fork['fork_height'], 0.22)
+        self.op('soft_stop')
+        with self.assertRaises(ValueError):
+            self.op('jog', direction='forward')
+        self.assertEqual(self.peer.calls[2010], 0)
+        self.op('soft_reset', confirm=True)
+        self.op('release')
+        with self.assertRaises(ValueError):
+            self.op('scan')
+        self.assertEqual(self.peer.calls[6100], 0)
+
+    def test_confirmed_empty_transfer_preserves_original(self):
+        self.start(n=2, speed=9)
+        self.provision(2, True)
+        self.submit(dict(id='test', target='B1'))
+        original = self.task('executing')
+        u = original['vehicle']
+        failed = self.peers[int(u[1:]) - 1].peer
+        with failed.lock:
+            for i, move in enumerate(failed.queue):
+                failed.history[move['task_id']] = 6 if i else 5
+                failed.finished = move['task_id']
+            failed.queue.clear()
+            failed.station = original['start']
+            failed.x, failed.y = failed.points[failed.station]
+        job = self.task('succeeded')
+        self.assertNotEqual(job['vehicle'], u)
+        self.assertEqual(job['retired'][0]['grant'], original['grant'])
+        self.assertEqual(job['received_ns'], original['received_ns'])
+        self.assertEqual(job['output_ns'], original['output_ns'])
+        self.assertEqual([s.peer.calls[3066] for s in self.peers], [1, 1])
+
+    def test_wrong_identity_or_map_disables_motion(self):
+        self.start()
+        self.provision()
+        self.peer.identity.update(current_map_md5='other')
+        wait(lambda: not self.site.health()['dispatch_ready'])
+        self.assertIsNone(self.site.map_state()['active_map_id'])
+        self.submit(dict(id='test', target='B1'))
+        self.task('queued')
+        time.sleep(0.3)
+        self.assertEqual(self.peer.calls[3066], 0)
+
+    def test_curve_is_followed(self):
+        self.start(speed=4)
+        doc = layout(1)
+        edge = doc['advancedCurveList'][0]
+        edge.update(className='BezierPath', controlPos1=dict(x=2, y=4), controlPos2=dict(x=6, y=4))
+        self.mid = self.add(doc)
+        self.site.apply(self.mid)
+        self.op('locate', station='A1', map_id=self.mid)
+        self.submit(dict(id='test', target='B1'))
+        wait(lambda: self.peer.y > 2.7)
+        self.task('succeeded')
+        self.assertEqual(self.peer.station, 'B1')
+
+    def test_debug_only_and_stop(self):
+        self.start()
+        self.provision()
+        for op in ('translate', 'rotate', 'arc'):
+            result = self.op(op, amount=0.4 if op == 'translate' else 45, radius=2.0)
+            self.assertEqual(result['task_status'], 2)
+            time.sleep(0.15)
+            with self.assertRaises(ValueError):
+                self.op('scan')
+            self.assertEqual(self.op('cancel_debug')['task_status'], 6)
+            time.sleep(0.15)
+        self.assertEqual(self.peer.calls[3003], 3)
+        self.assertFalse(self.peer.calls[3066])
+
+    def test_invalid_direction_and_no_write(self):
+        self.start()
+        doc = layout(1)
+        edge = next(e for e in doc['advancedCurveList'] if e['endPos']['instanceName'] == 'P')
+        edge['property'][0].update(int32Value=0, value='MA==')
+        with self.assertRaisesRegex(ValueError, '倒入正出'):
+            self.site.apply(self.add(doc))
+        self.assertEqual(self.peer.calls[4010], 0)
+
+    def test_bounded_jog_while_mapping(self):
+        self.start()
+        self.op('scan')
+        self.op('jog', direction='forward')
+        time.sleep(0.5)
+        self.assertTrue(self.peer.x > 0)
+        self.assertTrue(self.peer.status()[1005]['is_stop'])
+        self.op('finish')
+        self.assertTrue(self.op('result')['scan_draft'])
+        self.assertFalse(self.site.health()['dispatch_ready'])
