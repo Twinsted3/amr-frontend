@@ -11,6 +11,8 @@
   };
   const priorities = {low: '低', medium: '中', high: '高'};
   const groups = {
+    queued:['pending','待分配'], sending:['running','发送中'], checking:['running','核对中'],
+    paused:['paused','已暂停'], charging:['running','充电中'],
     draft: ['pending', '待执行'], QUEUED: ['pending', '待分配'],
     accepting: ['running', '等待接单'], accepted: ['running', '已接单'], executing: ['running', '执行中'],
     EXECUTING: ['running', '执行中'], CHARGING: ['running', '充电中'],
@@ -69,6 +71,14 @@
         const next = results[0].value;
         if (!sim) {
           live = next;
+          if(live.profile==='rk' && !el('fleet-link')){
+            const link=document.createElement('a');
+            link.id='cas-task-fleet-link';
+            link.className='button';
+            link.href='/tasks/fleet';
+            link.textContent='到站与车队调度';
+            el('heading-actions').prepend(link);
+          }
         } else if (next.fresh) {
           if (nativeMap.session !== next.session || nativeMap.connection !== next.connection) {
             nativeMap = {};
@@ -109,6 +119,12 @@
   }
 
   function liveRecords() {
+    if(live.profile==='rk') return (live.tasks||[]).filter(j=>j.kind!=='chain').map(j=>({
+      ...j,bucket:'native',token:'native:'+j.id,taskName:j.id,robot:j.vehicle||j.spec.robot,
+      taskType:j.kind==='charge'?'charging':j.kind==='move'?'standby':j.kind,
+      startPos:slot(j.spec.pickup||j.start),endPos:slot(j.spec.target),endPoint:j.spec.exit,
+      pry:j.priority===100?'high':j.priority===-100?'low':'medium',created_at:new Date(j.created*1000).toISOString()
+    }));
     if (!sim) return (live.tasks || []).map(task => ({
       ...task, taskType: 'standby', taskName: task.name, endPos: slot(task.target),
       map_id: task.map_id, bucket: 'native', token: 'native:' + task.id,
@@ -125,7 +141,10 @@
 
   function rows() {
     const stored = records[mode].map(row => ({...row, bucket: mode, token: mode + ':' + row.id}));
-    if (mode === 'chain') return stored;
+    if (mode === 'chain') return live.profile==='rk' ? stored.map(row=>{
+      const job=live.tasks.find(j=>j.kind==='chain'&&j.id===row.id);
+      return job ? {...row,...job,submitted:true} : row;
+    }) : stored;
     const storedById = new Map(stored.map(row => [row.id, row]));
     const running = liveRecords().map(row => {
       const origin = storedById.get(row.id);
@@ -180,6 +199,21 @@
   function unavailable(row, operation) {
     if (operation === 'view') return '';
     if (busy) return '正在提交操作';
+    if(live.profile==='rk'){
+      if(row.state==='draft'&&!row.submitted){
+        if(['edit','delete'].includes(operation))return '';
+        if(operation!=='execute')return '待执行';
+        if(!live.motion||!live.active_map_id||live.error)return '请核对执行权限及图版';
+        if(row.bucket==='chain')return '';
+        if(!live.simulated||!['transport','charging'].includes(row.taskType))return '作业回执未核定';
+        return row.endPoint && row.endPos ? '' : '需填写目标位置和停靠点';
+      }
+      if(!live.motion)return '只读部署';
+      if(operation==='pause'&&row.state==='executing'||operation==='resume'&&row.state==='paused')return '';
+      if(operation==='cancel'&&(row.state==='queued'||['executing','paused'].includes(row.state)&&
+           ['move','chain'].includes(row.kind))) return '';
+      return '当前状态不允许该操作';
+    }
     if (row.bucket === 'path' || row.bucket === 'chain') {
       if (operation === 'edit' || operation === 'delete') return '';
       if (operation === 'execute') return row.bucket === 'chain' ? '等待任务链执行及回执接口' : simSubmitReason(row);
@@ -516,6 +550,19 @@
       return;
     }
     if (['delete', 'cancel'].includes(operation) && !(await confirmTask(row, operation))) return;
+    if (live.profile==='rk' && operation!=='delete'){
+      if(operation==='execute'&&!window.confirm('确认在地图 #'+live.active_map_id+' 执行 '+row.taskName+'？'))return;
+      busy=true;
+      draw();
+      try{
+        if(operation==='execute')await get('/api/field/execute-record',
+          {kind:mode,id:row.id,revision:row.revision,map_id:live.active_map_id});
+        else await get('/api/field/fleet/tasks',{id:row.id,operation});
+        notice('请求已登记，执行结果以控制器反馈为准。');
+      }catch(error){notice(error.message,true);}
+      finally{busy=false;await refresh(true);}
+      return;
+    }
     if (operation === 'execute' && row.taskType === 'charging') {
       openCharge(row);
       return;

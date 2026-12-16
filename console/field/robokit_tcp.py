@@ -12,19 +12,25 @@ PORT = {**dict.fromkeys(STATUS, 19204), **dict.fromkeys((3001, 3002, 3066, 3067)
         4005: 19207, 4006: 19207, 9300: 19301}
 
 
+MAP_LIMIT = 16_000_000
+EXTRA = {1025: 19204, 1302: 19204, 4011: 19207, 4010: 19207,
+         **dict.fromkeys((2000, 2002, 2003, 2004, 2010, 2022), 19205),
+         **dict.fromkeys((6100, 6101, 6040, 6041, 6004, 6005), 19210)}
+
+
 def frame(version, seq, kind, data=None):
     if version not in (1, 2) or (data is not None and not isinstance(data, dict)):
         raise ValueError('协议版本或数据区无效')
     body = b'' if data is None else json.dumps(data, ensure_ascii=False, allow_nan=False,
                                               separators=(',', ':')).encode()
-    if len(body) > MAX_FRAME:
+    if len(body) > (MAP_LIMIT if kind == 4010 else MAX_FRAME):
         raise ValueError('请求超长')
     return HEADER.pack(0x5A, version, seq, len(body), kind, bytes(6)) + body
 
 
-def receive(sock, stop, deadline, version):
+def receive(sock, stop, deadline, version, limit=MAX_FRAME):
     marker, actual, seq, size, kind, internal = HEADER.unpack(receive_exact(sock, 16, stop, deadline))
-    if (marker != 0x5A or actual != version or size > MAX_FRAME or internal[2:5] != bytes(3)):
+    if (marker != 0x5A or actual != version or size > limit or internal[2:5] != bytes(3)):
         raise ValueError('帧头、长度、路由或压缩格式不支持')
     body = receive_exact(sock, size, stop, deadline)
     data = json.loads(body.decode(), parse_constant=invalid_constant, parse_float=finite_float) if body else {}
@@ -46,12 +52,14 @@ def check_reply(reply, seq, kind):
 class Connection:
     """Serialize RPCs per vehicle. Never retry a write on a new socket."""
 
-    def __init__(self, address, version, writable):
+    def __init__(self, address, version, writable, *, commissioned=False):
+        self.ports = {**PORT, **EXTRA} if commissioned else PORT
         self.address, self.version, self.writable = address, version, writable
         self.stop = threading.Event()
         self.lock = threading.RLock()
         self.sockets = {}
         self.sequence = 0
+        self.last_motion_ns = None
         self.sample_lock = threading.Lock()
         self.sample = None
         self.count = 0
@@ -67,18 +75,23 @@ class Connection:
         return sock
 
     def call(self, kind, data=None):
-        if self.stop.is_set() or kind not in PORT or kind == 9300 or (kind not in STATUS and not self.writable):
+        if (self.stop.is_set() or kind not in self.ports or kind == 9300
+                or (kind not in STATUS + (1025, 1302, 4011) and not self.writable)):
             raise ValueError('当前连接不允许此请求')
         with self.lock:
-            port = PORT[kind]
+            port = self.ports[kind]
             if port not in self.sockets:
                 self.sockets[port] = self._open(port)
             sock = self.sockets[port]
             self.sequence = (self.sequence + 1) % 65536
             try:
-                sock.settimeout(.65)
+                large = kind in (1025, 4010, 4011)
+                sock.settimeout(8 if large else .65)
                 sock.sendall(frame(self.version, self.sequence, kind, data))
-                reply = receive(sock, self.stop, time.monotonic() + .8, self.version)
+                if kind == 3066:
+                    self.last_motion_ns = time.perf_counter_ns()
+                reply = receive(sock, self.stop, time.monotonic() + (10 if large else .8),
+                                self.version, MAP_LIMIT if large else MAX_FRAME)
                 return check_reply(reply, self.sequence, kind)
             except (ValueError, OSError, RecursionError) as exc:
                 self.sockets.pop(port).close()

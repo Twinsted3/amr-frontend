@@ -1,0 +1,529 @@
+"""Server-owned durable orders and conflict-free, whole-route RoboKit grants."""
+import json
+import logging
+import math
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+
+from field.operations import TASK_ID
+from field.robokit_lab import check_route, check_permits, stationary, statuses, require
+from field.robokit_site import Commissioning, idle_queue, finite, now
+from common.maps import shortest_edges
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(ROOT/'warehouse_dispatch_ws_20261104/src/warehouse_sim'))
+sys.path.insert(0,str(ROOT))
+from dispatch_core.scheduling_policy import valid_business_priority
+from warehouse_sim.route_graph import occupied_cells
+from warehouse_sim.traffic_policy import wait_cycles
+
+FINAL = ('cancelled','succeeded','failed','rejected')
+
+
+def uid():
+    return uuid.uuid4().hex
+
+
+def zone(points):
+    return occupied_cells(points, radius=2.4)
+
+
+def sweep(edges):
+    points=[]
+    for e in edges:
+        for a,b in zip(e['points'],e['points'][1:]):
+            n=max(1,math.ceil(math.dist(a,b)/.25))
+            points.extend([(a[0]+(b[0]-a[0])*i/n,a[1]+(b[1]-a[1])*i/n) for i in range(n)])
+        points.append(e['points'][-1])
+    return zone(points)
+
+
+class RoboKitFleet(Commissioning):
+    def __init__(self, dispatch, cfg, enable=False):
+        super().__init__(dispatch,cfg,enable)
+        self.cache={}
+        self.stops={}
+        self.worker=threading.Thread(target=self.run,daemon=True,name='robokit-coordinator')
+        self.worker.start()
+
+    def validate_graph(self, doc, geo):
+        require(geo['edges'] and not doc.get('advancedLineList'),'需先布站并连接有向曲线')
+        types={p['instanceName']:p['className'] for p in doc['advancedPointList']}
+        directions={}
+        seen=set()
+        for point in doc['advancedPointList']:
+            require(finite(point.get('dir',0)), '站点朝向无效')
+        for edge,c in zip(geo['edges'],doc['advancedCurveList']):
+            pair=edge['from'],edge['to']
+            require(pair not in seen and edge['length']<=500 and c.get('className') in
+                    ('BezierPath','DegenerateBezier'),'线路重名、过长或类型不支持')
+            for k,node in zip(('startPos','endPos'),pair):
+                pos=c[k].get('pos',{})
+                require([pos.get('x'),pos.get('y')]==geo['stations'][node],'线路端点坐标不一致')
+            props={}
+            for a in c.get('property',[]):
+                key=a.get('key')
+                if key not in ('direction','movestyle'):
+                    continue
+                v=a.get('int32Value')
+                require(key not in props and type(v) is int and v in (0,1)
+                        and a.get('value',('MA==','MQ==')[v])==('MA==','MQ==')[v], '运动属性有冲突')
+                props[key]=v
+            gear=props.get('direction',0)
+            require(not props.get('movestyle') and c.get('drive_reverse',bool(gear)) is bool(gear),
+                    '未核定运动属性，禁止自动应用')
+            if types[pair[1]]=='ActionPoint' or types[pair[0]]=='ActionPoint':
+                require(gear==int(types[pair[1]]=='ActionPoint'),'AP 需要倒入正出')
+            directions[pair]=gear
+            seen.add(pair)
+        for (a,b),gear in directions.items():
+            if types[b]=='ChargePoint':
+                require((b,a) in directions and directions[b,a]!=gear,'CP 需要方向相反的进出路线')
+
+    def open_jobs(self):
+        with self.dispatch.lock:
+            return [json.loads(r[0]) for r in self.db.execute(
+                "SELECT body FROM rk_jobs WHERE state NOT IN ('cancelled','succeeded','failed','rejected') ORDER BY seq")]
+
+    def save(self,j,state,detail='',**changes):
+        j.update(changes,state=state,detail=detail)
+        with self.dispatch.lock,self.db:
+            self.db.execute('UPDATE rk_jobs SET state=?,priority=?,body=? WHERE id=?',
+                            (state,j['priority'],json.dumps(j),j['id']))
+            self.db.execute('INSERT INTO rk_events(at,vehicle,job,event,detail) VALUES(?,?,?,?,?)',
+                            (now(),j.get('vehicle',''),j['id'],state,detail[:512]))
+
+    def can_acquire(self,u,data):
+        live=[j for j in self.open_jobs() if j.get('vehicle')==u.name]
+        if not live:
+            return idle_queue(data)
+        j=live[0]
+        ids=[s['task_id'] for s in j['segments']]
+        return all(k in ids or v in (4,5,6) for k,v in statuses(data).items())
+
+    def submit(self,orders,mid,received,*,from_record=False):
+        require(self.motion and not self.error and not self.stop.is_set(),'未开放任务执行')
+        require(self.mid and mid==self.mid and type(mid) is int and not self.pending and not self.scan,'请核实当前地图及扫图状态')
+        require(isinstance(orders,list) and 1<=len(orders)<=100,'每批 1 至 100 单')
+        kinds={p['instanceName']:p['className'] for p in self.doc['advancedPointList']}
+        with self.dispatch.lock,self.db:
+            for spec in orders:
+                require(isinstance(spec,dict) and set(spec)<={'id','robot','target','priority','type','pickup','exit','chain'},
+                        '订单字段无效')
+                key,robot,dest=spec.get('id'),spec.get('robot'),spec.get('target')
+                kind=spec.get('type','move')
+                require(from_record or ('chain' not in spec and kind!='chain'),'请从任务链原记录执行')
+                require(isinstance(key,str) and re.fullmatch(TASK_ID,key) and
+                        (robot is None or robot in self.units) and valid_business_priority(spec.get('priority',0)),
+                        '订单号、车号或优先级无效')
+                require(dest in kinds and (kind in ('move','chain') or self.lab and kind in ('transport','charge')),
+                        '未知目标或未开放的业务')
+                goals=[dest]
+                if kind=='chain':
+                    goals=spec['chain'][1:]
+                elif kind!='move':
+                    exit_node=spec.get('exit')
+                    require(kinds.get(exit_node)=='LocationMark','需要独立的驶离点')
+                    if kind=='transport':
+                        pickup=spec.get('pickup')
+                        require(pickup!=dest and kinds.get(pickup)==kinds[dest]=='ActionPoint','取卸需两个不同 AP')
+                        goals.insert(0,pickup)
+                    else:
+                        require(kinds[dest]=='ChargePoint','充电需 CP')
+                    goals.append(exit_node)
+                    for a,b in zip(goals,goals[1:]):
+                        shortest_edges(self.geometry,a,b)
+                else:
+                    require(kinds[dest]=='LocationMark','普通移动请选择 LM 停车点')
+                previous=self.db.execute('SELECT body FROM rk_jobs WHERE id=?',(key,)).fetchone()
+                if previous:
+                    prior=json.loads(previous[0])
+                    require(prior['spec']==spec and prior['map_id']==mid,'订单号已被其他内容使用')
+                    continue
+                j=dict(id=key,spec=spec,priority=spec.get('priority',0),map_id=mid,goals=goals,
+                       state='queued',created=time.time(),received_ns=received,kind=kind)
+                self.db.execute("INSERT INTO rk_jobs(id,state,priority,body) VALUES(?,?,?,?)",
+                                (key,'queued',j['priority'],json.dumps(j)))
+
+    def execute_record(self,records,body,received_ns):
+        with self.lock,self.dispatch.lock:
+            kind=body.get('kind')
+            record=records.get(body.get('id'),kind=kind)
+            require(record['state']=='draft' and type(body.get('revision')) is int and
+                    record['revision']==body['revision'],'草稿已归档或版本变化')
+            require(self.mid and body.get('map_id')==self.mid,'地图版本已变化')
+            spec={'id':record['id']}
+            if kind=='chain':
+                require(self.dispatch.state().get('chain_'+record['id'])==[record['revision'],self.mid],
+                        '任务链未绑定当前地图，请核对并重新保存')
+                steps=record['steps']
+                require(all(set(s)=={'source_id','id'} for s in steps),'仅开放无附加动作的直连任务链')
+                nodes=[steps[0]['source_id']]+[s['id'] for s in steps]
+                types={p['instanceName']:p['className'] for p in self.doc['advancedPointList']}
+                require(all(types.get(n)=='LocationMark' for n in nodes),'任务链只能经过普通站点')
+                for a,b,s in zip(nodes,nodes[1:],steps):
+                    require(a==s['source_id'] and len(self.path(a,b)[0])==1,'任务链断开、跳点或路线有歧义')
+                spec.update(type='chain',target=nodes[-1],chain=nodes)
+            else:
+                require(record['map_id']==self.mid and not record['isCycle'] and not record['waypoint']
+                        and record['runHeight'] is None and record['endPoint'] and record['endPos'],
+                        '请确认图版、目标与驶离点，暂不支持循环、指定高度或途经点')
+                a,b=record['startPos'],record['endPos']
+                require(b['forkHeight'] is None,'不接受自定义叉高')
+                if record['taskType']=='transport':
+                    require(a and a['forkHeight'] is None and a['operation'] in ('none','pickup')
+                            and b['operation'] in ('none','dropoff'),'请核对取货、卸货动作')
+                    spec.update(type='transport',pickup=a['station'])
+                else:
+                    require(record['taskType']=='charging' and not a and b['operation']=='none',
+                            '该业务未配置可核实的作业回执')
+                    spec.update(type='charge')
+                spec.update(target=b['station'],exit=record['endPoint'],
+                            priority={'high':100,'medium':0,'low':-100}[record['pry']])
+            self.submit([spec],self.mid,received_ns,from_record=True)
+            return {'id':spec['id']}
+
+    def request(self,body,received_ns):
+        with self.lock:
+            require(self.motion and not self.error and not self.stop.is_set(),'调度未开放')
+            op=body.get('operation','submit')
+            if op=='submit':
+                self.submit(body.get('orders'),body.get('map_id'),received_ns)
+                return {'received':len(body['orders'])}
+            j=next((j for j in self.open_jobs() if j['id']==body.get('id')),None)
+            require(j and j.get('vehicle') not in self.busy,'任务不存在或发送中')
+            if j['state']=='queued':
+                if op=='cancel':
+                    self.save(j,'cancelled')
+                else:
+                    require(op=='priority' and valid_business_priority(body.get('priority')),'排队中只可调级或撤销')
+                    self.save(j,'queued',priority=body['priority'])
+                return j
+            require(op in ('pause','resume','cancel') and j['state'] in ('executing','paused')
+                    and not j.get('cancel') and (op=='cancel' or (op=='resume')==(j['state']=='paused')),
+                    '任务状态不允许操作')
+            require(op!='cancel' or j['kind'] in ('move','chain'),'作业中需要先核实货态、桩位与退出方案')
+            u=self.units[j['vehicle']]
+            p=u.guard(idle=False,permit=op=='resume')
+            self.verify_map(u,p)
+            states=self.read_segments(u,j,p)
+            require(any(s in (2,3) for s in states),'当前无执行段')
+            if op=='resume':
+                require(3 in states and stationary(p),'未确认暂停停稳')
+                self.occupancy(self.open_jobs())
+            self.save(j,'checking',op,cancel=op=='cancel')
+            u.wire.call({'pause':3001,'resume':3002,'cancel':3067}[op])
+            return j
+
+    def path(self,a,b):
+        key=(self.mid,a,b)
+        if key not in self.cache:
+            edges=shortest_edges(self.geometry,a,b)
+            require(edges and len(edges)<=64,'空路径或超长路径')
+            # Do not run through an intervening workcell as though it were a road.
+            types={p['instanceName']:p['className'] for p in self.doc['advancedPointList']}
+            require(all(types[e['to']]=='LocationMark' for e in edges[:-1]),'路径穿过其他作业点')
+            if len(self.cache)>=1024:
+                self.cache.clear()
+            self.cache[key]=(edges,sweep(edges),sum(e['length'] for e in edges))
+        return self.cache[key]
+
+    def route(self,start,goals):
+        legs,cells,cost=[],set(),0
+        for end in goals:
+            edges,area,distance=self.path(start,end)
+            legs.append([(e['from'],e['to']) for e in edges])
+            cells.update(area)
+            cost+=distance
+            start=end
+        return legs,cells,cost
+
+    def dispatch_leg(self,j,u):
+        k=j['leg']
+        segments=[dict(source_id=a,id=b,task_id=uid()) for a,b in j['legs'][k]]
+        if j['kind']=='transport' and k<2:
+            segments[-1].update(operation=('ForkLoad' if k==0 else 'ForkUnload'),
+                                start_height=.085 if k==0 else .22,end_height=.22 if k==0 else .085)
+        self.save(j,'sending',segments=segments,progress=[],intent_ns=time.perf_counter_ns())
+        if not k:
+            j['commit_ns']=time.perf_counter_ns()
+            j['command']=segments[0]['task_id']
+        self.busy.add(u.name)
+        self.pool.submit(self.transmit,j,u)
+
+    def transmit(self,j,u):
+        sent=False
+        try:
+            with u.serial:
+                leaving=j['kind']=='charge' and j['leg']==1
+                p=u.guard(permit=not leaving)
+                if leaving:
+                    require(p.get('charging') is False and p.get('auto_charge') is True,'离桩状态未核实')
+                    check_permits(dict(p,auto_charge=False))
+                self.verify_map(u,p)
+                start=j['segments'][0]['source_id']
+                require(self.at(p,start),'发送前起点已变化')
+                require(not self.stop.is_set() and not self.error,'服务已冻结')
+                if len(self.units)>1:
+                    for other in self.units.values():
+                        observed=other.observe()
+                        self.verify_map(other,observed)
+                        require(other.owned(observed.get('current_lock')),'其他车控制权变化')
+                u.wire.last_motion_ns=None
+                sent=True
+                u.wire.call(3066,{'move_task_list':j['segments']})
+            state,reason='checking','已应答，等待逐段回读'
+        except Exception as e:
+            state,reason=('unknown' if sent or j['leg'] else 'rejected'),str(e)
+        with self.lock:
+            try:
+                times={'output_ns':u.wire.last_motion_ns} if sent and not j.get('output_ns') else {}
+                self.save(j,state,reason,**times)
+            except Exception as e:
+                self.error=str(e)
+            finally:
+                self.busy.discard(u.name)
+
+    def at(self,p,node):
+        return p.get('current_station')==node and math.dist([p['x'],p['y']],self.geometry['stations'][node])<=.08
+
+    def read_segments(self,u,j,p):
+        segments=j['segments']
+        ids=[s['task_id'] for s in segments]
+        report=u.wire.call(1110)
+        raw=statuses(u.wire.call(1110,{'task_ids':ids}))
+        require(set(raw)==set(ids) and all(code in (1,2,3,4,5,6) for code in raw.values()),
+                '任务历史缺项、超时或 404，保留占用，禁止重发')
+        states=[raw[k] for k in ids]
+        for old,new in zip(j['progress'],states):
+            require((old not in (4,5,6) or old==new) and not (old in (2,3) and new==1),'任务进度倒退')
+        require(all(check_route(data,segments,states) for data in (p,report)),'等待推送和逐段队列同步')
+        tail=states[states.count(4):]
+        require(states==[4]*states.count(4)+tail and (not tail or
+                tail[0] in (1,2,3) and all(v==1 for v in tail[1:]) or all(v in (5,6) for v in tail)),
+                '段状态顺序异常')
+        if not tail or tail[0] in (5,6):
+            require(all(statuses(d).get(ids[-1])==states[-1] for d in (p,report)), '等待终态交叉核对')
+        return states
+
+    def reconcile(self,j,u):
+        p=u.observe()
+        self.verify_map(u,p)
+        require(u.owned(p.get('current_lock')), '控制权未确认')
+        k=j['leg']
+        if j.get('power'):
+            require(stationary(p) and self.at(p,j['goals'][0]) and p.get('auto_charge') is True,
+                    '未确认充电位占用')
+            if j['power']=='starting':
+                require(p.get('charging') is True and p['battery_level']>j['initial_soc'],'等待实际补能')
+                if p['battery_level']<.9:
+                    if j['state']!='charging':
+                        self.save(j,'charging')
+                    return
+                u.guard(permit=False)
+                self.save(j,'checking',power='stopping')
+                u.wire.call(6005,{'status':False})
+                return
+            require(p.get('charging') is False and u.wire.call(1007).get('charging') is False,'等待停供确认')
+            j.update(leg=1,power=None)
+            self.dispatch_leg(j,u)
+            return
+        # Push is the hot path. Query before changes, terminal release and after any disconnect.
+        current=statuses(p)
+        if (j['state']=='executing' and not j.get('cancel') and
+                [current.get(s['task_id']) for s in j['segments']]==j['progress']
+                and check_route(p,j['segments'],j['progress'])):
+            return
+        states=self.read_segments(u,j,p)
+        if any(v in (1,2,3) for v in states):
+            self.stops.pop(j['id'],None)
+            state='cancelling' if j.get('cancel') else ('paused' if 3 in states and stationary(p)
+                else 'checking' if 3 in states else 'executing')
+            if state!=j['state'] or states!=j['progress']:
+                self.save(j,state,progress=states)
+            return
+        require(stationary(p) and stationary(u.wire.call(1005)),'等待停车反馈')
+        require(u.owned(u.wire.call(1060)),'失去控制权')
+        position=u.wire.call(1004)
+        require(math.dist([p['x'],p['y']],[position['x'],position['y']])<.08 and
+                p['current_station']==position['current_station'],'停稳位置冲突')
+        if self.stops.setdefault(j['id'],p['create_on'])==p['create_on']:
+            return
+        self.stops.pop(j['id'],None)
+        if not all(v==4 for v in states):
+            require(j['kind'] in ('move','chain'),'作业中断，需核实货物和设备状态')
+            self.save(j,'failed' if 5 in states else 'cancelled',progress=states,end=now())
+            return
+        end=j['goals'][k]
+        require(self.at(p,end),'终点不符')
+        point=next(a for a in self.doc['advancedPointList'] if a['instanceName']==end)
+        if not point.get('ignoreDir') and 'dir' in point:
+            require(abs(math.remainder(point['dir']-p['angle'],math.tau))<.1,'终点朝向不符')
+        if j['kind']=='transport':
+            fork=u.wire.call(1028)
+            for f in (fork,p.get('fork',{})):
+                require(finite(f.get('fork_pressure_actual')) and finite(f.get('fork_height'))
+                        and abs(f['fork_height']-(.22 if k==0 else .085))<.005
+                        and (f['fork_pressure_actual']>0 if k==0 else f['fork_pressure_actual']==0),
+                        '等待货叉高度和载荷核对')
+        if j['kind']=='charge' and k==0:
+            require(p.get('auto_charge') is True and p.get('charging') is False,'等待模拟桩接触')
+            u.guard(permit=False)
+            self.save(j,'checking',power='starting',initial_soc=p['battery_level'],progress=states)
+            u.wire.call(6005,{'status':True})
+            return
+        check_permits(p)
+        if k+1==len(j['legs']):
+            self.save(j,'succeeded',progress=states,end=now(),complete_ns=time.perf_counter_ns())
+        else:
+            j.setdefault('completed_legs',[]).append(j['segments'])
+            j['leg']+=1
+            self.dispatch_leg(j,u)
+
+    def occupancy(self,jobs):
+        active={j['vehicle']:j for j in jobs if j.get('vehicle')}
+        areas,idle={},{}
+        occupied=set()
+        for name,u in self.units.items():
+            p=u.observe()
+            self.verify_map(u,p)
+            require(u.owned(p.get('current_lock')),name+' 控制权未确认')
+            if name in active:
+                j=active[name]
+                require(j['state']!='unknown' and j['map_id']==self.mid,'未决任务占用')
+                _,cells,_=self.route(j['start'],j['goals'])
+                require((round(p['x']/.5),round(p['y']/.5)) in cells,'偏离授权区域')
+            else:
+                station=p.get('current_station')
+                require(station in self.geometry['stations'] and self.at(p,station) and
+                        stationary(p) and idle_queue(p),name+' 未在已核实停车点清场')
+                cells=zone([(p['x'],p['y'])])
+                try:
+                    check_permits(p)
+                    require(not p.get('slam_status') and p['fork'].get('fork_pressure_actual')==0,
+                            '未核实空载')
+                    idle[name]=p
+                except ValueError:
+                    pass
+            require(occupied.isdisjoint(cells),'车辆占用重叠')
+            occupied.update(cells)
+            areas[name]=cells
+        return idle,areas
+
+    def arbitrate(self,jobs):
+        idle,areas=self.occupancy(jobs)
+        self.hold=''
+        self.waiting={}
+        waits={}
+        pending=[j for j in jobs if j['state']=='queued']
+        if self.cfg.get('auto_charge') and self.lab:
+            for name,p in idle.items():
+                if p['battery_level']>.2 or any(j['kind']=='charge' and j['spec'].get('robot')==name for j in pending):
+                    continue
+                choices=[]
+                types={a['instanceName']:a['className'] for a in self.doc['advancedPointList']}
+                for e in self.geometry['edges']:
+                    if types[e['from']]=='ChargePoint' and types[e['to']]=='LocationMark':
+                        try:
+                            _,area,cost=self.route(p['current_station'],[e['from'],e['to']])
+                            blocked=any(not area.isdisjoint(a) for k,a in areas.items() if k!=name)
+                            choices.append((blocked,cost,e['from'],e['to']))
+                        except ValueError:
+                            continue
+                if choices:
+                    _,_,cp,out=min(choices)
+                    self.submit([dict(id='energy-'+uid(),robot=name,type='charge',target=cp,exit=out,
+                                      priority=100)],self.mid,time.monotonic_ns())
+        pending.sort(key=lambda j: -(j['priority']+min(200,int((time.time()-j['created'])/300)*100)))
+        for j in pending:
+            spec=j['spec']
+            selected=spec.get('robot')
+            best=None
+            reason='无空闲合格车辆'
+            for name in ([selected] if selected in idle else [] if selected else idle):
+                p=idle[name]
+                start=p['current_station']
+                if j['kind']=='chain' and start!=spec['chain'][0]:
+                    reason='等待已在任务链起点的车辆'
+                    continue
+                try:
+                    legs,cells,distance=self.route(start,j['goals'])
+                except ValueError as exc:
+                    reason=str(exc)
+                    continue
+                if p['battery_level']<distance*.0005+(.02 if j['kind']=='charge' else .2):
+                    reason='电量不足或需补能'
+                    continue
+                blockers=[k for k,v in areas.items() if k!=name and not cells.isdisjoint(v)]
+                if blockers:
+                    reason='等待清场 '+','.join(blockers)
+                    if selected:
+                        waits.setdefault(name,dict(blockers=blockers))
+                    continue
+                cost=distance+10*(1-p['battery_level'])
+                if best is None or cost<best[0]:
+                    best=cost,name,start,legs,cells
+            if not best:
+                self.waiting[j['id']]=reason
+                continue
+            _,name,start,legs,cells=best
+            idle.pop(name)
+            areas[name]=cells
+            j.update(vehicle=name,start=start,legs=legs,leg=0,grant=uid())
+            self.dispatch_leg(j,self.units[name])
+        self.cycles=wait_cycles(waits)
+
+    def run(self):
+        while not self.stop.wait(.07):
+            try:
+                with self.lock:
+                    if not self.motion or self.error or not self.mid or self.pending or self.scan:
+                        continue
+                    jobs=self.open_jobs()
+                    for j in jobs:
+                        name=j.get('vehicle')
+                        if not name or name in self.busy:
+                            continue
+                        try:
+                            self.reconcile(j,self.units[name])
+                        except (ValueError,OSError,KeyError,TypeError,ArithmeticError) as e:
+                            self.stops.pop(j['id'],None)
+                            if j['state']!='unknown' or j['detail']!=str(e):
+                                self.save(j,'unknown',str(e))
+                    try:
+                        self.arbitrate(self.open_jobs())
+                    except (ValueError,OSError) as exc:
+                        self.hold=str(exc)
+            except Exception as exc:
+                self.error='调度已冻结 '+str(exc)
+                logging.exception('RoboKit coordinator failed')
+
+    def snapshot(self):
+        with self.lock,self.dispatch.lock:
+            jobs=self.open_jobs()
+            for j in jobs:
+                if j['state']=='queued':
+                    j['detail']=self.waiting.get(j['id'],'等待派单')
+            jobs.extend(json.loads(row[0]) for row in self.db.execute(
+                "SELECT body FROM rk_jobs WHERE state IN ('cancelled','succeeded','failed','rejected') ORDER BY seq DESC LIMIT 30"))
+            units={n:u.public() for n,u in self.units.items()}
+            can=self.writable and not self.error and not self.scan and not self.busy and not self.open_jobs()
+            return dict(**self.map_state(),profile='rk',vehicles=units,vehicle=next(iter(units.values())),
+                        simulated=self.lab,writable=self.writable,motion=self.motion,scan=self.scan,
+                        tasks=jobs,stations=list(self.geometry['stations']) if self.mid else [],
+                        capabilities=dict(apply_map=bool(can),apply_map_reason='' if can else '请检查控制权限、扫图和未结任务'),
+                        hold=self.hold,error=self.error,cycles=self.cycles)
+
+    def health(self):
+        with self.lock,self.dispatch.lock:
+            self.db.execute('SELECT count(*) FROM rk_jobs WHERE state="sending"').fetchone()
+            live=self.worker.is_alive() and not self.error
+            online=sum(u.public()['online'] for u in self.units.values())
+            return dict(ready=bool(live),online=online,total=len(self.units),error=self.error,
+                        dispatch_ready=bool(live and self.motion and self.mid and not self.pending and
+                                            not self.scan and not self.hold and online==len(self.units)))

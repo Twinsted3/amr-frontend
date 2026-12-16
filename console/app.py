@@ -33,7 +33,7 @@ MAX_BODY = 12_000_000
 MAX_REPLAY = 32_000_000
 MAP_CAPABILITIES = {'archive': True, 'versioned_save': True}
 PORTS = {'field': 8081, 'sim': 8082}
-DB_IDS = {'field': 0x414D5201, 'sim': 0x414D5202, 'lightweight': 0x414D5203,
+DB_IDS = {'rk-loopback':0x414D520D, 'rk-field':0x414D520E, 'field': 0x414D5201, 'sim': 0x414D5202, 'lightweight': 0x414D5203,
           'field-fixture': 0x414D5204, 'field-gazebo': 0x414D5205, 'field-shadow': 0x414D5206,
           'field-site': 0x414D5207, 'sim-jog': 0x414D5208, 'field-candidate': 0x414D5209,
           'candidate-ledger': 0x414D520A, 'robokit-lab': 0x414D520B, 'robokit-pair': 0x414D520C}
@@ -136,7 +136,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.fleet is None and simulation_route(path):
                 self.reply({'error': '接口不存在'}, 404)
                 return
-            if path == '/api/field/fleet' and getattr(self.server, 'robokit_pair', False):
+            if path == '/api/field/fleet' and (getattr(self.server, 'rk', False) or getattr(self.server, 'robokit_pair', False)):
                 self.reply(self.server.field_operations.snapshot())
                 return
             if path == '/api/field/fleet' and getattr(self.server, 'candidate', None):
@@ -147,6 +147,13 @@ class Handler(BaseHTTPRequestHandler):
                 records = self.server.task_records
                 result = (records.get(cas_task[2], kind=cas_task[1]) if cas_task[2]
                           else records.listing(task_filters(url.query), kind=cas_task[1]))
+                if getattr(self.server,'rk',False):
+                    with dispatch.lock:
+                        for record in result.get('items',[result]):
+                            row=dispatch.db.execute('SELECT state FROM rk_jobs WHERE id=?',(record['id'],)).fetchone()
+                            if row:
+                                record['state']=row[0]
+                                record['submitted']=True
                 self.reply(result)
                 return
             if self.server.mode == 'field':
@@ -177,6 +184,9 @@ class Handler(BaseHTTPRequestHandler):
                         state['running_map_id'] = stored.get('gazebo_map_id')
                 if self.server.mode == 'field':
                     field_state = field.map_state() if field else offline_state()
+                    if getattr(self.server, 'rk', False):
+                        state['vehicles'] = field.vehicles()
+                        state['rk'] = True
                     if getattr(self.server, 'robokit_lab', False):
                         state['vehicles'] = field.vehicles()
                         state['robokit_lab'] = True
@@ -189,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/health':
                 self.reply({'ready': True, 'pid': os.getpid(), 'mode': self.server.mode,
-                            'map_capabilities': MAP_CAPABILITIES})
+                            'map_capabilities': MAP_CAPABILITIES, **(field.health() if getattr(self.server,'rk',False) else {})})
                 return
             debug = DEBUG_CONTROL.fullmatch(path)
             if debug and (self.server.mode == 'field' or getattr(self.server, 'sim_manual', False)):
@@ -261,6 +271,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({'error': '接口不存在'}, 404)
                 return
             page, record_id = find_page('/' if path == '/index.html' else path.rstrip('/') or '/', self.server.mode)
+            if getattr(self.server,'rk',False) and (page[0] in ('field-tasks','vehicles','vehicle-debug','field-ros-debug') or path=='/tasks/fleet'):
+                view = 'tasks' if path.startswith('/tasks') else 'vehicles'
+                page = ('rk-console', view, '任务管理' if view=='tasks' else '车辆管理', 'RoboKit · '+field.cfg['warehouse'])
             if getattr(self.server, 'robokit_lab', False):
                 if getattr(self.server, 'robokit_pair', False) and (path == '/tasks/fleet' or page[0] in (
                         'cas-tasks', 'field-tasks', 'vehicles', 'field-ros-debug', 'vehicle-debug')):
@@ -284,7 +297,8 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError('车辆未登记')
             except ValueError:
                 page, record_id = NOT_FOUND, None
-            self.reply(render_page(page, record_id, self.server.mode, robokit=getattr(self.server, 'robokit_lab', False),
+            self.reply(render_page(page, record_id, self.server.mode, rk_field=getattr(self.server,'rk',False) and not field.lab,
+                                   robokit=getattr(self.server, 'robokit_lab', False) or (getattr(self.server,'rk',False) and field.lab),
                                    lightweight=getattr(self.server.fleet, 'lightweight', False)),
                        404 if page == NOT_FOUND else 200, 'text/html; charset=utf-8')
         except FieldError as error:
@@ -322,6 +336,42 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(payload.decode('utf-8-sig'), parse_constant=invalid_constant)
             if not isinstance(body, dict):
                 raise ValueError('请求必须是 JSON 对象')
+            if getattr(self.server,'rk',False):
+                rk = self.server.field_operations
+                try:
+                    if path == '/api/field/execute-record':
+                        self.reply(rk.execute_record(self.server.task_records,body,received_ns))
+                        return
+                    if CAS_TASK.fullmatch(path):
+                        match=CAS_TASK.fullmatch(path)
+                        records=self.server.task_records
+                        with rk.lock,dispatch.lock:
+                            if match[2]:
+                                if dispatch.db.execute('SELECT 1 FROM rk_jobs WHERE id=?',(match[2],)).fetchone():
+                                    raise FieldError('任务已提交，原记录不可更改')
+                                item=records.change(match[2],body,archive=bool(match[3]),kind=match[1])
+                            else:
+                                item=records.create(body,kind=match[1])
+                            if match[1]=='chain':
+                                rk.persist(**{'chain_'+item['id']:[item['revision'],rk.mid]})
+                        self.reply(item)
+                        return
+                    if path == '/api/field/controller':
+                        self.reply(rk.operate(body))
+                        return
+                    if path == '/api/field/fleet/tasks':
+                        self.reply(rk.request(body,received_ns))
+                        return
+                    if path == '/api/field/map-application':
+                        self.reply(rk.apply(body.get('id')))
+                        return
+                    if path not in ('/api/map-selection','/api/maps') and not re.fullmatch(r'/api/maps/[0-9]+/(edit|archive)',path):
+                        raise FieldError('本部署禁止使用其他执行通道',403)
+                except (KeyError, TypeError, ValueError, OSError, sqlite3.Error) as exc:
+                    if isinstance(exc,sqlite3.Error):
+                        rk.error='运行库异常，停止派单'
+                    self.reply({'error':str(exc)},409)
+                    return
             if getattr(self.server, 'robokit_lab', False):
                 if getattr(self.server, 'robokit_pair', False):
                     if path != '/api/field/fleet/tasks':
@@ -491,6 +541,8 @@ def main():
     parser.add_argument('--field-endpoints', type=Path, help='ROS 2 话题、动作和服务名 JSON 文件')
     parser.add_argument('--candidate-fleet', type=Path, help='正式调度服务，使用独立本机 ROS 2 候选车端配置')
     parser.add_argument('--field-site-config', type=Path, help='现场单车适配器部署配置 JSON 文件')
+    parser.add_argument('--robokit-config', type=Path, help='部署配置，默认只读')
+    parser.add_argument('--enable-robokit', action='store_true', help='同时要求配置授权')
     parser.add_argument('--robokit-lab', type=int, metavar='BASE', help='本机 TCP 模拟车状态端口，默认只读')
     parser.add_argument('--robokit-pair', type=int, metavar='BASE_B', help='第二台本机 TCP 模拟车，独立双车库')
     parser.add_argument('--robokit-control', action='store_true', help='允许控制本机 RoboKit 模拟车')
@@ -516,6 +568,20 @@ def main():
     parser.add_argument('--fleet-replay', type=Path, help='载入百台联测实际记录以供网页回放')
     parser.add_argument('--open-browser', action='store_true', help='启动后打开控制台')
     args = parser.parse_args()
+    rk = None
+    if args.robokit_config:
+        if (args.mode!='field' or args.field_site_config or args.candidate_fleet or args.field_ros
+                or args.debug_target or args.ros_status_target or args.vehicle_address_binding
+                or args.robokit_lab is not None or args.field_warehouse):
+            parser.error('RoboKit 需单独部署')
+        from field.robokit_site import configuration
+        try:
+            rk = configuration(args.robokit_config)
+        except (ValueError,OSError) as exc:
+            parser.error(str(exc))
+        args.field_warehouse = rk['warehouse']
+    elif args.enable_robokit:
+        parser.error('请提供 --robokit-config')
     lab = args.robokit_lab is not None
     pair = args.robokit_pair is not None
     if pair and (not lab or not 20000 <= args.robokit_pair <= 65438
@@ -616,6 +682,8 @@ def main():
             parser.error(f'--vehicle-address-binding 无效：{error}')
     profile = ('robokit-lab' if lab else 'field-candidate' if args.candidate_fleet else 'field-site' if args.field_site_config else f'field-{args.field_ros}' if args.field_ros
                else 'lightweight' if args.lightweight else 'sim-jog' if sim_debug_targets else args.mode)
+    if rk:
+        profile = 'rk-'+rk['mode']
     if pair:
         profile = 'robokit-pair'
     default_file = (f'forklift-cross-100-{args.fleet_benchmark_seed}.sqlite3' if args.fleet_benchmark_seed is not None
@@ -630,12 +698,13 @@ def main():
     site_lock = None
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        if args.field_site_config or lab:
+        if args.field_site_config or lab or rk:
             from field.site_execution import lock_site_database
 
             site_lock = lock_site_database(db_path)
         claim_database(db_path, profile)
         server.mode = args.mode
+        server.rk = bool(rk)
         server.robokit_lab = lab
         server.robokit_pair = pair
         server.site_profile = bool(args.field_site_config)
@@ -665,7 +734,10 @@ def main():
             server.fleet = server.telemetry = None
             server.vehicles = FieldVehicles(server.dispatch, debug_targets, ros_status_targets,
                                              address_bindings=address_bindings)
-            if pair:
+            if rk:
+                from field.robokit_fleet import RoboKitFleet
+                server.field_operations = RoboKitFleet(server.dispatch,rk,args.enable_robokit)
+            elif pair:
                 from field.robokit_pair import PairLab
                 server.field_operations = PairLab(server.dispatch, args.robokit_lab, args.robokit_pair,
                                                    args.robokit_version or 2, args.robokit_control)
@@ -716,6 +788,8 @@ def main():
         server.server_close()
         parser.error(str(error))
     entry = 'tasks/fleet' if args.candidate_fleet else 'fleet/replay' if replay else 'fleet' if server.fleet else ''
+    if rk:
+        entry='vehicles'
     if lab:
         entry = 'tasks/fleet' if pair else 'tasks/navigation'
     url = f'http://127.0.0.1:{server.server_port}/{entry}'

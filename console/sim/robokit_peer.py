@@ -202,7 +202,8 @@ class Handler(socketserver.StreamRequestHandler):
                 if len(raw) != 16:
                     break
                 marker, version, seq, size, op, reserved = struct.unpack('>BBHIH6s', raw)
-                if (marker, version, reserved) != (90, self.server.version, bytes(6)) or size > 2_000_000:
+                limit = 16_000_000 if op == 4010 and self.server.channel == 19207 else 2_000_000
+                if (marker, version, reserved) != (90, self.server.version, bytes(6)) or size > limit:
                     break
                 data = json.loads(self.rfile.read(size)) if size else {}
                 if not isinstance(data, dict):

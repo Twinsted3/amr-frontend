@@ -416,7 +416,7 @@ function drawMap(paintOverlay) {
     return;
   }
   if (activePage === 'map-detail') return;
-  const feeds = [snapshot.telemetry, ...(snapshot.vehicles ?? []).map(item => item.telemetry)];
+  const feeds = snapshot.rk ? [] : [snapshot.telemetry, ...(snapshot.vehicles ?? []).map(item => item.telemetry)];
   const positions = new Map();
   for (const feed of feeds) {
     const reported = feed?.vehicle;
@@ -463,7 +463,7 @@ function drawMapVehicle({canvas, context, project}, pose, label, color = '#43ebd
   context.font = '600 13px Segoe UI, sans-serif';
   const labelOffset = x > canvas.clientWidth / 2 ? -14 : 14;
   context.textAlign = labelOffset < 0 ? 'right' : 'left';
-  context.fillText(label, x + labelOffset, y - 7);
+  context.fillText(label, x + labelOffset, snapshot?.rk ? y+20 : y - 7);
   context.restore();
   return true;
 }

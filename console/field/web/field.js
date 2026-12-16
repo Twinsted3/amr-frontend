@@ -88,9 +88,10 @@
 
   function renderContext() {
     const vehicle = state?.vehicle;
-    const source = state ? profiles[state.profile] ?? 'ROS 适配器' : '联调状态暂不可用';
+    const source = state?.profile==='rk' ? (state.simulated?'RoboKit TCP 模拟车':'RoboKit TCP') : state ? profiles[state.profile] ?? 'ROS 适配器' : '联调状态暂不可用';
     write('field-source', source);
-    write('field-vehicle-id', state?.profile === 'robokit-pair' ? 'LAB-TCP-A / B' :
+    write('field-vehicle-id', state?.profile==='rk' && Object.keys(state.vehicles).length>1 ?
+      Object.keys(state.vehicles).length+' 台' : state?.profile === 'robokit-pair' ? 'LAB-TCP-A / B' :
       vehicle?.id ?? ($('vehicle-position-state') || $('field-vehicle-pose') ? '尚未配置' : '—'));
     write('field-active-map', state ? namedMap(state.active_map_id, state.active_map_name) : '暂不可读');
     write('field-vehicle-online', !state ? '状态待确认' : vehicle?.online ? '在线' :
@@ -264,6 +265,14 @@
       title = lab ? `TCP 模拟车 ${vehicle.id}` : `ROS 车辆 ${vehicle.id}`;
       detail = `${flag(vehicle.stopped, '停稳', '未确认停稳')} · ${currentTaskText(vehicle)}`;
     }
+    if(state?.profile==='rk'){
+      title = activeOverviewMap() ? 'RoboKit 车队' : '等待车队图版确认';
+      detail = state.error || state.hold || '已确认生效地图';
+      const legend=document.querySelector('.field-map-symbol.ros')?.parentNode;
+      if(legend) legend.lastChild.textContent='RoboKit 车辆及朝向';
+      const tcp=document.querySelector('.field-map-symbol.tcp')?.parentNode;
+      if(tcp)tcp.hidden=true;
+    }
     if (state?.profile === 'robokit-pair') {
       title = activeOverviewMap() ? '双车共享路网' : '等待两车图版确认';
       detail = state.hold || state.tasks.find(t => t.grant && inProgress.has(t.state))?.id || '无活动授权';
@@ -274,7 +283,7 @@
 
   document.addEventListener('field-overview-draw', event => {
     renderOverview();
-    if (state?.profile === 'robokit-pair' && activeOverviewMap()) {
+    if (['robokit-pair','rk'].includes(state?.profile) && activeOverviewMap()) {
       Object.values(state.vehicles).forEach((car, i) => {
         const pose = reportedPose(car);
         if (pose) drawMapVehicle(event.detail, pose, car.id, i ? '#e6a847' : '#43ebd9');
@@ -400,7 +409,7 @@
     const canApply = Boolean(state?.capabilities?.apply_map);
     renderBadge('field-map-status', mapBusy ? ['等待应用回执', 'accepted'] :
       mapStates[current?.state] ?? (state?.active_map_id != null ? mapStates.active : ['尚未确认', 'paused']));
-    const readiness = mapBusy ? '正在等待调度端和 ROS 导航端确认版本。' : canApply ?
+    const readiness = mapBusy ? '正在等待调度端和车端确认版本。' : canApply ?
       '车辆满足申请条件。请核对版本后选择应用到导航。' :
       state?.capabilities?.apply_map_reason || '等待 ROS 车辆与地图服务。';
     write('field-map-readiness', readiness);

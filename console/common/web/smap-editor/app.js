@@ -392,7 +392,15 @@ function updateProperties() {
   $("#selectionType").textContent=p?"站点":c?"路径":"未选择";
   if (p) loadWorkcell(p);
   if (p) { $("#stationName").value=p.instanceName; $("#stationClass").value=p.className; $("#stationX").value=p.pos.x; $("#stationY").value=p.pos.y; $("#stationHeading").value=((p.dir||0)*180/Math.PI).toFixed(1); $("#stationIgnoreDir").checked=!!p.ignoreDir; }
-  if (c) { const reverse=pathPair(c); $("#pathStart").value=c.startPos.instanceName; $("#pathEnd").value=c.endPos.instanceName; $("#pathDirection").value=reverse?"both":"forward"; $("#pathClass").value=c.className||"DegenerateBezier"; }
+  if (c) { const reverse=pathPair(c);
+    if (window.parent.document.body.dataset.runtime?.startsWith("RoboKit")) {
+      $("#driveLabel").hidden=false;
+      $("#backLabel").hidden=!reverse;
+      const drive=e=>String(e?.property?.find(item=>item.key==="direction")?.int32Value??0);
+      $("#driveGear").value=drive(c);
+      $("#backGear").value=drive(reverse);
+    }
+    $("#pathStart").value=c.startPos.instanceName; $("#pathEnd").value=c.endPos.instanceName; $("#pathDirection").value=reverse?"both":"forward"; $("#pathClass").value=c.className||"DegenerateBezier"; }
 }
 
 function updateStation(field) {
@@ -420,6 +428,18 @@ function updateStation(field) {
   }
   markDirty(); updateProperties(); draw();
 }
+
+function selectGear(control, reverse) {
+  const edge=selectedCurve();
+  const target=edge && (reverse ? pathPair(edge) : edge);
+  if(!target)return;
+  snapshot();
+  target.property=(target.property||[]).filter(p=>p.key!=="direction");
+  target.property.push({key:"direction",type:"int",value:btoa(control.value),int32Value:Number(control.value)});
+  markDirty();draw();
+}
+$("#driveGear").onchange=e=>selectGear(e.target,false);
+$("#backGear").onchange=e=>selectGear(e.target,true);
 
 function updatePathDirection() {
   let c=selectedCurve(); if(!c)return; snapshot();

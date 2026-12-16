@@ -63,9 +63,9 @@
     }
     checking = true;
     try {
-      if (runtime === 'RoboKit 隔离模拟') {
+      if (runtime.startsWith('RoboKit')) {
         const state = await readState('/api/field/state');
-        const connected = state.profile === 'robokit-pair' ?
+        const connected = ['robokit-pair','rk'].includes(state.profile) ?
           Object.values(state.vehicles).every(car => car.online) : state.vehicle?.online === true;
         badge.textContent = connected ? 'TCP 已连接' : 'TCP 待核对';
         badge.classList.toggle('teal', connected);
@@ -86,7 +86,7 @@
         badge.classList.toggle('teal', connected);
       }
     } catch {
-      badge.textContent = runtime === 'RoboKit 隔离模拟' ? 'TCP 状态不可读' : 'ROS 状态不可读';
+      badge.textContent = runtime.startsWith('RoboKit') ? 'TCP 状态不可读' : 'ROS 状态不可读';
       badge.classList.remove('teal');
     } finally {
       checking = false;

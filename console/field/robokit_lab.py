@@ -50,6 +50,22 @@ def statuses(data):
     return result
 
 
+def check_route(data, segments, states):
+    """Preserve the reported execution order. Only compare current endpoints on active reports."""
+    view = statuses(data)
+    active = [(s['task_id'], code) for s, code in zip(segments, states) if code in (1, 2, 3)]
+    actual = [(key, value) for key, value in view.items() if value in (1, 2, 3)]
+    if actual != active:
+        return False
+    package = data.get('task_status_package', data)
+    for segment, code in zip(segments, states):
+        if code in (2, 3):
+            for key, field in [('source_name', 'source_id'), ('target_name', 'id')]:
+                if package.get(key) not in (None, '', segment[field]):
+                    raise ValueError('车端当前执行路径与已发授权不符')
+    return True
+
+
 def check_permits(values):
     for key in ('emergency', 'driver_emc', 'soft_emc', 'blocked', 'charging', 'auto_charge', 'manual_charge'):
         require(values.get(key) is False, f'{key} 异常或缺失')
@@ -168,7 +184,8 @@ class LabOperations(SiteOperations):
             require(math.dist(pose[:2], pushed_pose[:2]) < .08 and push.get('current_station') == position
                     and abs(math.remainder(pose[2] - pushed_pose[2], math.tau)) < .1, '停稳位姿尚未一致')
         package = statuses(push)
-        queue = statuses(call(1110))
+        report = call(1110)
+        queue = statuses(report)
         ids = [s['task_id'] for s in task['segments']] if task else []
         require(all(s in (1, 2, 3, 4, 5, 6) and (s in (4, 5, 6) or uid in ids)
                     for view in (queue, package) for uid, s in view.items()), '存在外来任务或未决状态')
@@ -177,6 +194,7 @@ class LabOperations(SiteOperations):
             result = statuses(call(1110, {'task_ids': ids}))
             require(set(result) == set(ids), '未返回完整的逐段结果')
             segment_states = [result[i] for i in ids]
+        aligned = not task or all(check_route(v, task['segments'], segment_states) for v in (report, push))
         reason = ''
         try:
             check_permits(push)
@@ -207,7 +225,7 @@ class LabOperations(SiteOperations):
                     goal_task_id=task['id'] if task else None, fault=reason, statuses=segment_states,
                     push_count=count, push_time=stamp, queue=queue, pushed=package,
                     battery_percent=self.feed['vehicle']['battery_percent'],
-                    protocol=wire.version)
+                    protocol=wire.version, aligned=aligned)
 
     def _pending(self):
         with self.dispatch.lock:
@@ -376,8 +394,9 @@ class LabOperations(SiteOperations):
     def _aligned(task, car):
         active = {s['task_id']: status for s, status in zip(task['segments'], car['statuses'])
                   if status in (1, 2, 3)}
-        return bool(active) and all(active == {k: v for k, v in view.items() if v in (1, 2, 3)}
-                                    for view in (car['queue'], car['pushed']))
+        return bool(active) and car.get('aligned', False) and all(
+            list(active.items()) == [(k, v) for k, v in view.items() if v in (1, 2, 3)]
+            for view in (car['queue'], car['pushed']))
 
     def action(self, uid, operation):
         with self.operations_lock:

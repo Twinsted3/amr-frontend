@@ -1,0 +1,216 @@
+"""RoboKit endpoint, field isolation, lost receipts and resource regression."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+import random
+
+from common.dispatch import Dispatch
+from field.robokit_fleet import RoboKitFleet
+from field.robokit_lab import check_route
+from field.robokit_site import configuration
+from field.robokit_tcp import frame
+from sim.robokit_controller import Station, scan_map
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
+from robokit_trial import roster,layout,wait
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_order_and_current_path(self):
+        segments=[dict(task_id=str(i),source_id=a,id=b) for i,(a,b) in enumerate(zip('AMN','MNC'))]
+        rows=[dict(task_id=str(i),status=code) for i,code in enumerate((2,1,1))]
+        state=dict(task_status_list=rows,source_name='A',target_name='M')
+        self.assertTrue(check_route(state,segments,[2,1,1]))
+        self.assertFalse(check_route(dict(state,task_status_list=[rows[0],rows[2],rows[1]]),segments,[2,1,1]))
+        with self.assertRaises(ValueError):
+            check_route(dict(state,target_name='X'),segments,[2,1,1])
+
+    def test_map_body_limit(self):
+        body=dict(data='a'*2_100_000)
+        self.assertGreater(len(frame(2,1,4010,body)),2_000_000)
+        with self.assertRaises(ValueError):
+            frame(2,1,3066,body)
+
+    def test_config_isolation(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'config'
+            cfg=roster(2)
+            for k,v in [('base',24004),('device','DEV-1'),('host','192.168.50.1'),('version',True)]:
+                row=cfg['vehicles'][1]
+                original=row[k]
+                row[k]=v
+                p.write_text(json.dumps(cfg))
+                with self.assertRaises(ValueError):
+                    configuration(p)
+                row[k]=original
+
+
+class SiteTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base=random.randrange(35000,46000)
+        self.peers=[]
+        self.site=None
+        self.addCleanup(self.close)
+        self.db=Dispatch(Path(self.temp.name)/'console.db',None,local_executor=False)
+
+    def close(self):
+        if self.site:
+            self.site.close()
+        for s in self.peers:
+            s.close()
+        self.db.db.close()
+
+    def start(self,n=1,write=True,speed=16,drop=False,auto=False):
+        self.cfg=roster(n,self.base)
+        self.cfg['auto_charge']=auto
+        for i in range(n):
+            self.peers.append(Station(self.base+100*i,i+1,speed=speed,drop_reply=drop))
+        self.peer=self.peers[0].peer
+        self.site=RoboKitFleet(self.db,self.cfg,write)
+        wait(lambda:self.site.health()['online']==n)
+        if write:
+            self.acquire()
+
+    def acquire(self):
+        for name in self.site.units:
+            self.op('acquire',name)
+        wait(lambda:all(x['owned'] for x in self.site.snapshot()['vehicles'].values()))
+
+    def op(self,op,vehicle='V1',**args):
+        return self.site.operate(dict(op=op,vehicle=vehicle,**args))
+
+    def add(self,doc):
+        return self.db.add_map(doc,allow_empty=True,warehouse='DEMO')['id']
+
+    def provision(self,n=1,shared=False):
+        self.mid=self.add(layout(n,shared))
+        self.site.apply(self.mid)
+        for i in range(1,n+1):
+            self.op('locate',f'V{i}',station=f'A{i}',angle=.1,map_id=self.mid)
+        wait(lambda:self.site.health()['dispatch_ready'])
+
+    def submit(self,*orders):
+        self.site.request(dict(orders=list(orders),map_id=self.mid),time.perf_counter_ns())
+
+    def task(self,state,key='test',timeout=10):
+        return wait(lambda:next((j for j in self.site.snapshot()['tasks']
+                                  if j['id']==key and j['state']==state),None),timeout)
+
+    def control(self,op):
+        self.site.request(dict(id='test',operation=op),time.perf_counter_ns())
+
+    def test_read_only(self):
+        self.start(write=False)
+        self.assertEqual(self.op('maps')['maps'],[])
+        for op in ['scan','acquire','soft_stop','jog','fork','release']:
+            with self.assertRaises(ValueError):
+                self.op(op)
+        self.assertFalse(self.peer.owner)
+        self.assertEqual(self.peer.calls[4005],0)
+
+    def test_no_map_scan_and_readback(self):
+        self.start()
+        self.op('scan')
+        self.op('finish')
+        raw=self.op('result')
+        self.assertTrue(raw['scan_draft'])
+        with self.assertRaises(ValueError):
+            self.site.apply(raw['id'])
+        self.provision()
+        self.assertEqual(self.op('maps')['maps'],['plant'])
+        self.assertEqual(self.op('download',name='plant')['name'],'plant')
+
+    def test_load_and_charge(self):
+        self.start()
+        self.provision()
+        self.submit(dict(id='test',type='transport',target='D',pickup='P',exit='B1'))
+        self.task('succeeded')
+        self.assertEqual([op for _,op in self.peer.operations],['ForkLoad','ForkUnload'])
+        self.assertEqual(self.peer.station,'B1')
+        self.submit(dict(id='power',type='charge',target='CP',exit='B1'))
+        self.task('succeeded','power')
+        self.assertFalse(self.peer.attached)
+        self.assertGreater(self.peer.soc,.89)
+        self.assertEqual(self.peer.calls[6005],2)
+
+    def test_auto_charge(self):
+        self.start(auto=True)
+        self.peer.soc=.18
+        self.provision()
+        wait(lambda:any(j['state']=='succeeded' and j['kind']=='charge' for j in self.site.snapshot()['tasks']),16)
+        self.assertEqual(self.peer.station,'B1')
+
+    def test_partial_map_load_and_recovery(self):
+        self.start(n=2)
+        self.provision(n=2)
+        other=layout(2)
+        other['header']['mapName']='second'
+        self.peers[1].peer.maps['second']=scan_map()
+        mid=self.add(other)
+        with self.assertRaises(ValueError):
+            self.site.apply(mid)
+        self.assertIsNone(self.site.map_state()['active_map_id'])
+        with self.assertRaises(ValueError):
+            self.submit(dict(id='test',target='B1'))
+        self.site.apply(self.mid)
+        self.assertEqual(self.site.map_state()['active_map_id'],self.mid)
+
+    def test_restart_paused_lost_reply(self):
+        self.start(drop=True,speed=2.5)
+        self.provision()
+        self.submit(dict(id='test',target='B1'))
+        first=self.task('executing')
+        self.control('pause')
+        self.task('paused')
+        self.site.close()
+        self.site=RoboKitFleet(self.db,self.cfg,True)
+        wait(lambda:self.site.health()['online']==1 and self.peer.owner is None)
+        self.acquire()
+        self.task('paused')
+        self.control('resume')
+        self.assertEqual(first['grant'],self.task('succeeded')['grant'])
+        self.assertEqual(self.peer.calls[3066],1)
+
+    def test_cycle_and_safe_cancel(self):
+        self.start(n=2,speed=5)
+        self.provision(2,True)
+        self.submit(dict(id='test',robot='V1',target='A2'),dict(id='other',robot='V2',target='A1'))
+        wait(lambda:self.site.snapshot()['cycles']==[['V1','V2']])
+        self.assertEqual(self.peer.calls[3066],0)
+        self.control('cancel')
+        self.submit(dict(id='go',robot='V1',target='B1'))
+        self.task('executing','go')
+        wait(lambda:self.peer.x>9)
+        self.site.request(dict(id='go',operation='cancel'),time.perf_counter_ns())
+        self.task('cancelled','go')
+        wait(lambda:'清场' in self.site.hold)
+        self.assertEqual(self.peers[1].peer.calls[3066],0)
+
+    def test_atomic_and_duplicate(self):
+        self.start()
+        self.provision()
+        order=dict(id='test',target='B1')
+        with self.assertRaises(ValueError):
+            self.submit(order,dict(id='bad',target='absent'))
+        self.assertFalse(self.site.open_jobs())
+        self.submit(order,order)
+        self.task('succeeded')
+        self.submit(order)
+        with self.assertRaises(ValueError):
+            self.submit(dict(order,target='A1'))
+        self.assertEqual(self.peer.calls[3066],1)
+
+    def test_disconnected_unknown(self):
+        self.start(speed=2)
+        self.provision()
+        self.submit(dict(id='test',target='B1'))
+        self.task('executing')
+        self.peer.push_enabled=False
+        self.task('unknown')
+        self.peer.push_enabled=True
+        self.task('succeeded')
+        self.assertEqual(self.peer.calls[3066],1)

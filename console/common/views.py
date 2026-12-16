@@ -61,7 +61,7 @@ def find_page(path, mode='sim'):
     return NOT_FOUND, None
 
 
-def render_page(page, record_id=None, mode='sim', *, lightweight=False, robokit=False):
+def render_page(page, record_id=None, mode='sim', *, lightweight=False, robokit=False, rk_field=False):
     name, active, title, subtitle = page
     pages = mode_pages(mode)
     navigation = []
@@ -87,6 +87,8 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False, robokit=
     stylesheets = [stylesheet] if stylesheet else []
     if name in ('vehicle-debug', 'cas-tasks'):
         stylesheets.append(f'{name}.css')
+    if name == 'rk-console':
+        stylesheets.append('rk-console.css')
     if name == 'vehicles':
         stylesheets.append('cas-vehicles.css')
     if name == 'maps':
@@ -98,7 +100,7 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False, robokit=
         page=name, record_id=record_id or '', title=title, subtitle=subtitle,
         navigation=''.join(navigation), content=content,
         mode=mode, mode_suffix='（仿真）' if mode == 'sim' else '',
-        environment=('RoboKit 隔离模拟' if robokit else '候选车端联测' if name == 'candidate-fleet' else '仿真回放' if name == 'fleet-replay' else '轻量仿真' if lightweight
+        environment=('RoboKit 现场' if rk_field else 'RoboKit 隔离模拟' if robokit else '候选车端联测' if name == 'candidate-fleet' else '仿真回放' if name == 'fleet-replay' else '轻量仿真' if lightweight
                      else '仿真调度' if mode == 'sim' else '实车调度'),
         page_scripts=scripts, page_styles=styles,
     ).encode('utf-8')

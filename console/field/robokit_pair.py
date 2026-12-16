@@ -21,6 +21,10 @@ for folder in (ROOT, ROOT / 'warehouse_dispatch_ws_20261104/src/warehouse_sim'):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
+wheel = ROOT / 'warehouse_dispatch_ws_20261104/vendor/networkx-3.4.2-py3-none-any.whl'
+if wheel.is_file():
+    sys.path.append(str(wheel))
+
 from dispatch_core.assignment import match_jobs
 from warehouse_sim.route_graph import RouteGraph
 from warehouse_sim.traffic_authority import TrafficAuthority

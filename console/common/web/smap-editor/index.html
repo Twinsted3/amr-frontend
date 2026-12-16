@@ -114,7 +114,13 @@
             <option value="reverse">终点 → 起点</option>
           </select>
         </label>
-        <label>路径形状
+        <label id="driveLabel" hidden>起点到终点
+            <select id="driveGear"><option value="0">正走</option><option value="1">倒走</option></select>
+          </label>
+          <label id="backLabel" hidden>终点到起点
+            <select id="backGear"><option value="0">正走</option><option value="1">倒走</option></select>
+          </label>
+          <label>路径形状
           <select id="pathClass">
             <option value="DegenerateBezier">直线路径</option>
             <option value="BezierPath">贝塞尔曲线</option>
