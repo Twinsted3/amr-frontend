@@ -271,15 +271,22 @@ class SiteOperations:
                 pose = [x, y, math.remainder(yaw, 2 * math.pi)]
                 task = {**spec, 'warehouse': binding['warehouse'], 'vehicle_id': self.vehicle_id,
                         'created_at': now(), 'sent_at': time.time(), 'pose': pose}
+                self._prepare_goal(task, vehicle, geometry)
                 self._write_task(task, 'accepting', '已登记任务，等待车端回执')
                 state['site_goal'] = task_id
                 self.dispatch.store_state(state)
-            try:
-                receipt = self.adapter.send_goal(task_id, pose, binding['warehouse'], map_id)
-            except (OSError, ValueError, RuntimeError):
-                receipt = None
-            self._observe_goal(task, receipt, self._vehicle())
+            self._submit_goal(task)
             return self._public(task)
+
+    def _prepare_goal(self, task, vehicle, geometry):
+        """Allow a routed executor to persist its exact intent before any send."""
+
+    def _submit_goal(self, task):
+        try:
+            receipt = self.adapter.send_goal(task['id'], task['pose'], task['warehouse'], task['map_id'])
+        except (OSError, ValueError, RuntimeError):
+            receipt = None
+        self._observe_goal(task, receipt, self._vehicle())
 
     def _observe_goal(self, task, receipt, vehicle):
         matched = (isinstance(receipt, dict) and receipt.get('task_id') == task['id']

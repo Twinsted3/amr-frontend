@@ -1,0 +1,27 @@
+{
+  "header": {"mapName":"tcp-bridge-v1","version":"1.0"},
+  "normalPosList": [
+    {"x":0,"y":0},
+    {"x":36,"y":22}
+  ],
+  "advancedPointList": [
+    {"instanceName":"A","className":"LocationMark","pos":{"x":3,"y":3},"ignoreDir":true},
+    {"instanceName":"B","className":"LocationMark","pos":{"x":3,"y":19},"ignoreDir":true},
+    {"instanceName":"M","className":"LocationMark","pos":{"x":12,"y":11},"ignoreDir":true},
+    {"instanceName":"N","className":"LocationMark","pos":{"x":24,"y":11},"ignoreDir":true},
+    {"instanceName":"C","className":"LocationMark","pos":{"x":33,"y":3},"ignoreDir":true},
+    {"instanceName":"D","className":"LocationMark","pos":{"x":33,"y":19},"ignoreDir":true}
+  ],
+  "advancedCurveList": [
+    {"startPos":{"instanceName":"A"},"endPos":{"instanceName":"M"},"controlPos1":{"x":5.25,"y":5},"controlPos2":{"x":9.75,"y":9}},
+    {"startPos":{"instanceName":"M"},"endPos":{"instanceName":"A"},"controlPos1":{"x":9.75,"y":9},"controlPos2":{"x":5.25,"y":5}},
+    {"startPos":{"instanceName":"B"},"endPos":{"instanceName":"M"},"controlPos1":{"x":5.25,"y":17},"controlPos2":{"x":9.75,"y":13}},
+    {"startPos":{"instanceName":"M"},"endPos":{"instanceName":"B"},"controlPos1":{"x":9.75,"y":13},"controlPos2":{"x":5.25,"y":17}},
+    {"startPos":{"instanceName":"M"},"endPos":{"instanceName":"N"},"controlPos1":{"x":15,"y":11},"controlPos2":{"x":21,"y":11}},
+    {"startPos":{"instanceName":"N"},"endPos":{"instanceName":"M"},"controlPos1":{"x":21,"y":11},"controlPos2":{"x":15,"y":11}},
+    {"startPos":{"instanceName":"N"},"endPos":{"instanceName":"C"},"controlPos1":{"x":26.25,"y":9},"controlPos2":{"x":30.75,"y":5}},
+    {"startPos":{"instanceName":"C"},"endPos":{"instanceName":"N"},"controlPos1":{"x":30.75,"y":5},"controlPos2":{"x":26.25,"y":9}},
+    {"startPos":{"instanceName":"N"},"endPos":{"instanceName":"D"},"controlPos1":{"x":26.25,"y":13},"controlPos2":{"x":30.75,"y":17}},
+    {"startPos":{"instanceName":"D"},"endPos":{"instanceName":"N"},"controlPos1":{"x":30.75,"y":17},"controlPos2":{"x":26.25,"y":13}}
+  ]
+}

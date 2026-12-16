@@ -1,5 +1,43 @@
 # AMR 调度控制台
 
+## RoboKit TCP 双车共享通道联测
+
+在完整工程根目录开三个终端，依次运行以下三个独立进程。控制台使用工程现有的 NetworkX 匹配算法，Windows 本轮使用 NetworkX 3.4.2。无需启动 ROS 2。双车与单车的库、车号和地图互不通用。
+
+```sh
+python -B console/sim/robokit_peer.py --slot A --base 30204 --speed 4
+python -B console/sim/robokit_peer.py --slot B --base 30304 --speed 4
+python -B console/app.py --mode field --robokit-lab 30204 --robokit-pair 30304 --robokit-control --db runtime/robokit-pair/demo.sqlite3 --port 18645 --open-browser
+```
+
+打开 [双车调度](http://127.0.0.1:18645/tasks/fleet)，核对 A、B 两车位置和控制权，点击“提交双车通行示例”。A 先从 A 经 M、N 到 C，B 在 B 等待。A 停稳且清场后，B 从 B 经 M、N 到 D。再次点击可返程。暂停期间继续占用通道。去掉控制台的 `--robokit-control` 只读观察。任务可指定车号或自动分配，排队时可加急、恢复普通优先级或撤回。
+
+- 实验图只允许 A、B、C、D 停车。M 和 N 属同一个容量为 1 的资源，全程预留到放行终点。两车同时互换起点会显示互等，没有安全路线时保留队列。可另下达一笔去空闲 C 或 D 的任务，观察让路后原单继续。
+- 只停控制台可验证重启后按原编号恢复。保留两台模拟车进程与原数据库。若车在路中取消、定位失效或车端历史丢失，不允许新车进入。模拟车重启会丢失内存历史。另做一次独立实验请停三个进程后换用全新的实验库，保留原库供复查。
+- 在 `console` 目录运行 `python -B -m unittest -v test_robokit_pair`。在完整工程根目录运行 `python -B tools/robokit_browser_smoke.py --pair` 复验浏览器和服务重启，需 Playwright 与 Edge。该范围只覆盖双车空载合成场景。
+
+## RoboKit TCP 单车隔离联测
+
+在完整工程根目录开两个终端，用 Python 3.10+ 分别启动下列进程。Windows 使用 `python`，Linux 使用 `python3`。服务只面向本机，不需要 ROS 2。默认协议版本 2。
+
+```sh
+python console/sim/robokit_peer.py --base 29204
+```
+
+```sh
+python console/app.py --mode field --robokit-lab 29204 --robokit-control --port 18646 --db runtime/robokit-lab/demo.sqlite3 --open-browser
+```
+
+去掉 `--robokit-control` 即为只读。开启后只允许控制本机模拟车，使用专用数据库，不能混入现场配置、ROS 网关或候选车队。只在该模式下，任务管理和车辆管理分别显示单车任务和模拟车状态。模拟车监听 127.0.0.1，状态端口为 BASE，导航、配置和推送端口分别为 BASE+2、BASE+3、BASE+97。两端可同时改用协议 v1，分别加 `--version 1` 与 `--robokit-version 1`，另用新库。
+
+1. 打开 [单车任务](http://127.0.0.1:18646/tasks/navigation)。等到可以下发，输入名称，选择 AP13，查看 LM7 → LM8 → AP13、两段 ID 和状态。试暂停、继续。查看 [车辆状态](http://127.0.0.1:18646/vehicles) 与 [地图](http://127.0.0.1:18646/)。
+2. 终点和停稳确认后，向 LM7 下返程单并取消。路中取消后无法自动从路中起步。无未决单时先停控制台再停模拟车，重新启动两端可回到 LM7。退出用 Ctrl+C。
+3. 验证断线时，在模拟车命令加 `--drop-reply`。模拟车接收首单后断开导航连接，服务器按原段号核对。暂停后可只重启控制台，用原库核对恢复。模拟车历史在内存中，重启模拟车会丢失历史。未知结果保留占用，不能通过重发或改库清理未决单。另开独立演示可同时换端口和数据库。
+
+本机实验只支持内置合成地图、独占单车和空载到站。不接现场设备，不验证物理停车。协议支持范围见 [TCP 客户端](field/robokit_tcp.py) 与 [隔离执行层](field/robokit_lab.py)。
+
+在 `console` 下运行 `python -B -m unittest -v test_robokit`。完整工程根目录下运行 `python -B tools/robokit_browser_smoke.py --version 2` 或改为版本 1。后者需要 Python Playwright 和 Edge，会自启两进程、丢弃首单应答、在暂停中重启控制台、核验到站和返程取消，测试结束后自行退出。
+
 ## 当前车辆与任务管理
 
 实车和仿真使用同一套车辆与任务页面。实车按同一现场 IP、端口配置

@@ -63,7 +63,13 @@
     }
     checking = true;
     try {
-      if (document.body.dataset.mode === 'sim') {
+      if (runtime === 'RoboKit 隔离模拟') {
+        const state = await readState('/api/field/state');
+        const connected = state.profile === 'robokit-pair' ?
+          Object.values(state.vehicles).every(car => car.online) : state.vehicle?.online === true;
+        badge.textContent = connected ? 'TCP 已连接' : 'TCP 待核对';
+        badge.classList.toggle('teal', connected);
+      } else if (document.body.dataset.mode === 'sim') {
         const fleet = await readState('/api/fleet/state');
         const profiles = typeof snapshot === 'undefined' ? [] : (snapshot?.vehicles || []);
         const connected = fleet.connected === true || profiles.some(item =>
@@ -80,7 +86,7 @@
         badge.classList.toggle('teal', connected);
       }
     } catch {
-      badge.textContent = 'ROS 状态不可读';
+      badge.textContent = runtime === 'RoboKit 隔离模拟' ? 'TCP 状态不可读' : 'ROS 状态不可读';
       badge.classList.remove('teal');
     } finally {
       checking = false;
