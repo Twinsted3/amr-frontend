@@ -78,6 +78,27 @@
         </div>
         <label>朝向 / °<input id="stationHeading" type="number" step="1"></label>
         <label class="check"><input id="stationIgnoreDir" type="checkbox">到站时忽略朝向</label>
+        <details id="workcellSettings">
+          <summary>精细作业工位</summary>
+          <label class="check"><input type="checkbox" id="wcEnabled">绑定当前站点</label>
+          <div id="wcFields" class="property-form hidden">
+            <label>工序<select id="wcKind"><option value="transfer">取卸通用</option><option value="pickup">仅取货</option><option value="dropoff">仅卸货</option></select></label>
+            <label>执行方式<select id="wcAdapter"><option value="staged">分阶段</option><option value="action">完整作业 Action</option></select></label>
+            <small>以逗号分隔站名。首点等待，机动末点衔接倒入首点。方向按有向路径设置。</small>
+            <label>机动轨迹（可空）<input id="wcManeuver"></label>
+            <label>倒车入位（含本站）<input id="wcIngress"></label>
+            <label>正向驶离（至清场点）<input id="wcEgress"></label>
+            <label>取货高度 m<input id="wcPickup" type="number" step=".001"></label>
+            <label>卸货高度 m<input id="wcDropoff" type="number" step=".001"></label>
+            <label>托盘 mm<select id="wcPallet"><option>1000x1200</option><option>800x1200</option><option>1000x1000</option></select></label>
+            <label>载重上限 kg<input id="wcPayload" type="number"></label>
+            <label>超时 s<input id="wcTimeout" type="number"></label>
+            <label class="check"><input id="wcRecognize" type="checkbox">要求栈板识别</label>
+            <label>几何、容差与时长 JSON<textarea rows="6" id="wcExtra" style="width:100%;box-sizing:border-box"></textarea></label>
+            <button type="button" id="wcApply">写入当前草图</button>
+            <small>保存新版时校验曲率、朝向、叉高和清场。未确认停稳、载态或清场时保持占用。</small>
+          </div>
+        </details>
         <label class="check"><input id="stationGateway" type="checkbox"><span id="stationGatewayLabel">附加衔接点（可选）</span></label>
         <p class="note">自动模式会识别路线端点，在外侧生成导航衔接位置；可选中其他已连接站点增加衔接位置。孤立任务站点可以不连路径。</p>
         <p class="note">拖动地图中的圆点可直接改变坐标。</p>

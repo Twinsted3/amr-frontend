@@ -3,6 +3,7 @@ import argparse
 from collections import defaultdict
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import tempfile
 import time
@@ -10,6 +11,7 @@ import time
 from forklift_replay import FleetReplay
 from shared_fleet_acceptance import api, console, peak_rss_mib
 from sim.lightweight import LightweightFleet
+from warehouse_sim.traffic_policy import wait_cycles
 from warehouse_sim.charge_benchmark import compare_charge_runs
 from warehouse_sim.cross_warehouse import prepare_forklifts
 
@@ -43,10 +45,66 @@ def isolate_two_trucks(engine):
     return first, second
 
 
-def exercise(server, seed, *, optimized=True, max_ticks=800, verbose=False, fixed_horizon=False, replay=None):
+class TrafficMeasurements:
+    def __init__(self):
+        self.waits = {}
+        self.episodes = []
+        self.cycles = []
+        self.open_cycles = set()
+        self.grants = {}
+        self.empty_m = self.extra_m = 0.
+        self.active_ticks = self.zone_ticks = self.capacity_ticks = 0
+
+    def observe(self, engine):
+        tick = engine.tick
+        for name in self.waits.keys() - engine.waiting.keys():
+            self.episodes.append(tick-self.waits.pop(name))
+        for name in engine.waiting:
+            self.waits.setdefault(name, tick)
+        groups = set(engine.recovery_plans)
+        groups.update(tuple(group) for group in wait_cycles(engine.waiting)
+                      if engine.recovery_members.isdisjoint(group))
+        for group in sorted(groups - self.open_cycles):
+            injected = all((engine.fleet.robots[n].job or '').startswith('interlock-') for n in group)
+            self.cycles.append(dict(id=len(self.cycles)+1, tick=tick, robots=list(group), injected=injected))
+        self.open_cycles = groups
+        self.active_ticks += len(engine.active)
+        for _, _, users, capacity in engine.zone_usage().values():
+            self.zone_ticks += len(users)
+            self.capacity_ticks += capacity
+        for name, segment in engine.active.items():
+            if self.grants.get(name) == segment.grant_id:
+                continue
+            self.grants[name] = segment.grant_id
+            if not any(c.get('location') == name for c in engine.cargo.values()):
+                self.empty_m += segment.length
+            self.extra_m += max(0., segment.length-engine.graph.distance(segment.nodes[0], segment.nodes[-1]))
+
+    def report(self, engine):
+        waits = sorted(self.episodes)
+        return dict(wait_episodes=waits, unfinished_waits={n:engine.tick-t for n,t in self.waits.items()},
+                    mean_wait_ticks=sum(waits)/len(waits) if waits else 0,
+                    p95_wait_ticks=waits[math.ceil(.95*len(waits))-1] if waits else None,
+                    max_wait_ticks=max(waits, default=None), cycles=self.cycles,
+                    empty_granted_m=self.empty_m, excess_over_shortest_segment_m=self.extra_m,
+                    zone_slot_utilization=self.zone_ticks/max(1,self.capacity_ticks),
+                    grant_vehicle_tick_fraction=self.active_ticks/(engine.tick*len(engine.positions)))
+
+
+def exercise(server, seed, *, optimized=True, max_ticks=800, verbose=False, fixed_horizon=False, replay=None,
+             traffic_strategy=None, resource_policy=False):
+    def activate(fleet):
+        if resource_policy:
+            from dataclasses import replace
+            fleet.rolling_policy = replace(fleet.rolling_policy, resource_windows=True, risk_limited_orders=True)
+            fleet.joint_charging = True
     app = server.fleet
     engine = app.execution
+    if traffic_strategy:
+        engine.traffic_strategy = traffic_strategy
+    traffic_samples = TrafficMeasurements()
     metrics = prepare_forklifts(engine, optimized=optimized)
+    activate(engine.fleet)
     for index in (3, 4, 8, 9):
         engine.configure({'operation': 'set_traffic_zone', 'zone': f'aisle-{index}',
                           'capacity': 3, 'stations': [f'J_{index * 5 + i}' for i in range(5)]})
@@ -133,6 +191,7 @@ def exercise(server, seed, *, optimized=True, max_ticks=800, verbose=False, fixe
                                    resume_db=app.resume_db, benchmark_seed=seed)
             server.fleet = app
             engine = app.execution
+            activate(engine.fleet)
             restarted = dict(tick=tick, retained_outages=sorted(engine.feedback_unavailable),
                              active_claims=sum(bool(record[-2]) for record in claims.values()),
                              cargo_claims=sum(bool(record[3]) for record in claims.values()),
@@ -169,6 +228,7 @@ def exercise(server, seed, *, optimized=True, max_ticks=800, verbose=False, fixe
             replay.observe(engine, len(dispatches), 0)
         app.step()
         metrics.observe(engine)
+        traffic_samples.observe(engine)
         for name, key in engine.fleet.finished_at.items():
             if engine.fleet.jobs[key].kind == 'charge':
                 charged.add(name)
@@ -262,24 +322,28 @@ def exercise(server, seed, *, optimized=True, max_ticks=800, verbose=False, fixe
                 all_plugs_busy_wait_ticks=full_plug_wait_ticks,
                 unresolved_hold_ticks=unresolved_hold_ticks, recovered_groups=sorted(recovered),
                 cycles=engine.recent_cycles, checks=checks,
-                traffic=dict(engine.stats),
+                traffic=dict(engine.stats), traffic_strategy=engine.traffic_strategy,
+                traffic_measurements=traffic_samples.report(engine),
                 outstanding=[{'id': key, 'state': engine.fleet.jobs[key].state, 'reason': engine.fleet.jobs[key].reason,
                               'robot': engine.fleet.jobs[key].robot} for key in remaining[:20]],
                 waits={key: engine.waiting[key] for key in list(engine.waiting)[:12]},
                 peak_rss_mib=peak_rss_mib())
 
 
-def run(seed, optimized, max_ticks, verbose, fixed_horizon=False, *, replay_output=None):
+def run(seed, optimized, max_ticks, verbose, fixed_horizon=False, *, replay_output=None, traffic_strategy=None, resource_policy=False):
     with tempfile.TemporaryDirectory() as directory, console(100, Path(directory), restart=True,
                                                              benchmark_seed=seed) as server:
         started = time.perf_counter()
+        cpu_started = time.process_time()
         replay = None
         if optimized and replay_output is not None:
             app = server.fleet
             map_name = server.dispatch.map(app.map_id, raw=True)['header']['mapName']
             replay = FleetReplay(app.execution, map_name, seed, sum(map(len, app.batches)))
         result = exercise(server, seed, optimized=optimized, max_ticks=max_ticks, verbose=verbose,
-                          fixed_horizon=fixed_horizon, replay=replay)
+                          fixed_horizon=fixed_horizon, replay=replay, traffic_strategy=traffic_strategy, resource_policy=resource_policy)
+        result['resource_policy'] = resource_policy
+        result['cpu_s'] = time.process_time() - cpu_started
         result['wall_s'] = time.perf_counter() - started
         return (result, replay) if replay_output is not None else result
 
@@ -292,18 +356,25 @@ def main():
     parser.add_argument('--replay', type=Path, help='将实际优化组联测记录保存为可交互回放文件')
     parser.add_argument('--compare-charging', action='store_true')
     parser.add_argument('--verbose-progress', action='store_true')
+    parser.add_argument('--traffic-strategy', choices=('baseline', 'aging', 'windows'))
+    parser.add_argument('--resource-policy',action='store_true')
+    parser.add_argument('--fixed-window',action='store_true')
+    parser.add_argument('--nearest',action='store_true')
     args = parser.parse_args()
+    if args.nearest and (args.replay or args.compare_charging or args.resource_policy):
+        parser.error('nearest is a separate baseline')
     if args.max_ticks < 1:
         parser.error('--max-ticks 必须至少为 1')
     if args.report is not None and args.replay is not None and args.report.resolve() == args.replay.resolve():
         parser.error('--report 和 --replay 必须使用不同文件')
-    run_result = run(args.seed, True, args.max_ticks, args.verbose_progress, args.compare_charging,
-                     replay_output=args.replay)
+    run_result = run(args.seed, not args.nearest, args.max_ticks, args.verbose_progress, args.compare_charging or args.fixed_window,
+                     resource_policy=args.resource_policy,
+                     replay_output=args.replay, traffic_strategy=args.traffic_strategy)
     optimized, replay = run_result if args.replay is not None else (run_result, None)
     if args.compare_charging:
         if args.verbose_progress:
             print(f'optimized checks: {optimized["checks"]}', flush=True)
-        baseline = run(args.seed, False, args.max_ticks, args.verbose_progress, True)
+        baseline = run(args.seed, False, args.max_ticks, args.verbose_progress, True, traffic_strategy=args.traffic_strategy)
         comparison = compare_charge_runs(baseline['charging'], optimized['charging'])
         reduction = comparison['charging_unavailability_reduction_pct']
         on_target = reduction is not None and reduction >= 25 and optimized['business_done'] >= baseline['business_done']

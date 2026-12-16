@@ -64,7 +64,7 @@ def ring_order(vehicles, waits):
 
 
 def rotate_ring(graph, vehicles, stops, reserved_nodes, reserved_edges, reserved_cells,
-                deadline, max_attempts, waits, closed_edges, trajectory, geometry, blocked_by, entry_exclusions):
+                deadline, max_attempts, waits, closed_edges, trajectory, geometry, blocked_by, entry_exclusions, capacity_ok):
     """Try a single-vacancy rotation. Validate every move before returning any."""
     sequence = ring_order(vehicles, waits)
     if not sequence:
@@ -102,7 +102,7 @@ def rotate_ring(graph, vehicles, stops, reserved_nodes, reserved_edges, reserved
             swept = lane_cells | parking(start) | destination_cells
             final_yaw = None
         swept = frozenset(swept | footprints[vehicle.name])
-        if not swept.isdisjoint(occupied):
+        if not swept.isdisjoint(occupied) or (capacity_ok and not capacity_ok(vehicle.name, path, positions, footprints, swept)):
             raise RouteError('rotation would conflict with traffic')
         positions[vehicle.name] = destination
         footprints[vehicle.name] = destination_cells
@@ -141,7 +141,7 @@ def rotate_ring(graph, vehicles, stops, reserved_nodes, reserved_edges, reserved
 
 def plan_cycle(graph, vehicles, stops, reserved_nodes, reserved_edges, reserved_cells,
                *, max_vehicles=100, max_moves=None, max_states=192, budget_s=.35, waits=None,
-               closed_edges=(), trajectory=None, geometry=None, blocked_by=None, entry_exclusions=None):
+               closed_edges=(), trajectory=None, geometry=None, blocked_by=None, entry_exclusions=None, capacity_ok=None):
     """Return an ordered, collision-checked plan or a reason the search stopped."""
     if len(vehicles) > max_vehicles:
         return (), 'search_limit'
@@ -155,7 +155,7 @@ def plan_cycle(graph, vehicles, stops, reserved_nodes, reserved_edges, reserved_
             rotation_deadline = min(deadline, time.monotonic() + budget_s * .65)
             moves, status = rotate_ring(graph, vehicles, stops, reserved_nodes, reserved_edges,
                                         reserved_cells, rotation_deadline, max_states, waits, closed_edges,
-                                        trajectory, geometry, blocked_by, entry_exclusions)
+                                        trajectory, geometry, blocked_by, entry_exclusions, capacity_ok)
             if moves:
                 return moves, status
     if max_moves is None:
@@ -212,7 +212,8 @@ def plan_cycle(graph, vehicles, stops, reserved_nodes, reserved_edges, reserved_
             depth_limited = True
             continue
         expanded += 1
-        vehicle_positions = {vehicle.name: station for vehicle, station in zip(vehicles, positions)} if entry_exclusions else None
+        vehicle_positions = {vehicle.name: station for vehicle, station in zip(vehicles, positions)} if entry_exclusions or capacity_ok else None
+        parked_by_robot = {v.name: f for v,f in zip(vehicles, footprints)} if capacity_ok else None
         for index, vehicle in enumerate(vehicles):
             start, goal = positions[index], goals[index]
             if start == goal:
@@ -272,6 +273,8 @@ def plan_cycle(graph, vehicles, stops, reserved_nodes, reserved_edges, reserved_
                     travel = sweep(nodes) | arrival
                 travel |= starting_cells
                 if not travel.isdisjoint(occupied) or not travel.isdisjoint(reserved_cells):
+                    continue
+                if capacity_ok and not capacity_ok(vehicle.name, nodes, vehicle_positions, parked_by_robot, travel):
                     continue
                 after = positions[:index] + (station,) + positions[index+1:]
                 arrival_headings = headings[:index] + (heading,) + headings[index+1:]

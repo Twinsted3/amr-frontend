@@ -550,7 +550,8 @@
       if (receipt.event === 'request_accepted' && response.ok) {
         if (command.id) selected = command.id;
         if (['task-new','task-edit'].includes(document.body.dataset.view)) {
-          window.location.assign(`/tasks/detail?job=${encodeURIComponent(command.id)}`);
+          window.location.assign(command.operation === 'submit_batch'
+            ? '/tasks/queue' : `/tasks/detail?job=${encodeURIComponent(command.id)}`);
         }
         if (!command.operation && $('fleet-job-id')) $('fleet-job-id').value = newId('WEB');
         if (command.operation === 'submit_batch' && Object.keys(receipt.admission ?? {}).length) {

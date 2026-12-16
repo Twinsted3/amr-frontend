@@ -60,6 +60,36 @@ def circular_graph(size, *, charger=False, exits=False, reverse_refuge=False):
 
 
 class CycleRecoveryTests(unittest.TestCase):
+    def test_existing_order_uses_detour_after_directed_closure(self):
+        graph = straight_graph({'A': (0,0), 'B': (8,0), 'D': (16,0),
+                                'C': (8,9), 'CP_1': (22,0)},
+                               [('A','B'), ('B','D'), ('A','C'), ('C','D'), ('D','CP_1')])
+        for closed, expected in [(False,'B'), (True,'C')]:
+            with self.subTest(closed=closed), tempfile.TemporaryDirectory() as directory:
+                positions = {'car':'A'}
+                fleet = Fleet(graph, positions)
+                service = DurableDispatch(fleet, Path(directory)/'state.db', 'detour')
+                try:
+                    execution = LightweightExecution(service, positions, TrafficStops(frozenset(),frozenset(),frozenset()))
+                    service.request(dict(id='delivery',type='move',goal='D',robot='car'),0)
+                    self.assertEqual(list(graph.route('A','D')), ['A','B','D'])
+                    if closed:
+                        execution.closed_edges.add(('A','B'))
+                    granted = set()
+                    for _ in range(20):
+                        execution.step()
+                        for segment in execution.active.values():
+                            granted.update(zip(segment.nodes,segment.nodes[1:]))
+                        if fleet.jobs['delivery'].state=='DONE':
+                            break
+                    self.assertEqual(fleet.jobs['delivery'].state,'DONE')
+                    self.assertIn(('A',expected),granted)
+                    self.assertFalse(granted & execution.closed_edges)
+                    self.assertEqual(execution.stats['closure_alternate_paths']>0,closed)
+                    self.assertEqual(execution.overlap_cells,0)
+                finally:
+                    service.close()
+
     @classmethod
     def setUpClass(cls):
         cls.graph = RouteGraph(ROOT/'src/warehouse_sim/maps/warehouse.smap')
@@ -272,7 +302,7 @@ class CycleRecoveryTests(unittest.TestCase):
 
 
     def test_large_rings_hold_then_execute_recovery(self):
-        for size in (6, 100):
+        for size in (6, 12, 100):
             with self.subTest(size=size):
                 self.exercise_ring_execution(size)
 

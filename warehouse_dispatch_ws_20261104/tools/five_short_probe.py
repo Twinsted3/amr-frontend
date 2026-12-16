@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Five real robots, two short waves. No charging or handling completion claim."""
+import argparse
 import json,time,math
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +36,9 @@ def benchmark_metrics(jobs, traces):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--second-goal', default='LM_DOCK_12', help='second outbound holding point')
+    args = parser.parse_args()
     out=Path('simulation_runs')/(time.strftime('%Y%m%dT%H%M%S')+'_short');out.mkdir(parents=True)
     prefix='SHORT-'+time.strftime('%H%M%S');started=time.monotonic();traces=[];checks={};report={}
     try:
@@ -48,7 +52,7 @@ def main():
         else:raise RuntimeError('requires five healthy idle vehicles at their homes; initial charging must finish')
         session=s.get('execution_adapter',{}).get('session')
         ids=[];outids=[]
-        for phase,goals in [('OUT',['LM_DOCK_06','LM_DOCK_12','LM_DOCK_18','LM_DOCK_24','LM_63_49']),('HOME',list(HOMES.values()))]:
+        for phase,goals in [('OUT',['LM_DOCK_06',args.second_goal,'LM_DOCK_18','LM_DOCK_24','LM_63_49']),('HOME',list(HOMES.values()))]:
             tasks=[dict(id=f'{prefix}-{phase}-{i}',type='standby',goal=g,priority=0) for i,g in enumerate(goals)]
             code,receipt=submit(dict(operation='submit_batch',tasks=tasks))
             if code!=200 or receipt.get('event')!='request_accepted':raise RuntimeError(str(receipt))
