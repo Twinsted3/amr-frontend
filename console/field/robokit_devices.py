@@ -1,0 +1,650 @@
+"""Named, deployment-scoped device operations. Never accept a port, raw RPC number or arbitrary file path."""
+import base64
+import json
+import re
+import time
+
+from field.robokit_contract import BY_NAME, RPC
+from field.robokit_evidence import require, load_matches, scan_state, statuses
+from field.robokit_tcp import Rejected
+from field.site_operations import finite
+
+NAME = re.compile(r'[a-zA-Z0-9_-]{1,64}')
+AUDIO = re.compile(r'[a-zA-Z0-9_()\[\]<> -]{1,20}')
+RESOURCE = re.compile(r'(?:maps|shelf|pallet|rawmaps)/[A-Za-z0-9_-]{1,64}\.(?:smap|shelf|pallet|zip)')
+SCRIPT = re.compile(r'[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+\.py')
+FILES = {'maps', 'shelf', 'pallet', 'rawmaps'}
+# Keys are the actual data keys, * marks a required field. Extra keys are rejected.
+FIELDS = {
+    1009: 'return_beams3D',
+    1040: 'motor_names',
+    1071: '4x',
+    1100: 'keys return_laser return_beams3D',
+    1101: 'return_laser',
+    1105: 'sensors*',
+    1303: 'source_id* target_id*',
+    1310: 'stations*',
+    1400: 'plugin param',
+    1506: 'type*',
+    1507: 'type*',
+    1508: 'type* relative_path*',
+    1665: 'index* num*',
+    1675: 'type* fileName* points',
+    1676: 'type* fileExtension filesName recoModelPath',
+    1760: 'id',
+    1798: 'path*',
+    1799: 'file_path*',
+    1800: 'file_path*',
+    3051: 'id*',
+    3053: 'id* return_stations',
+    3101: 'task_list_name with_robot_status',
+    3106: 'name*',
+    4009: 'error_codes',
+    4012: 'map_name*',
+    4091: 'interval* included_fields excluded_fields persistent',
+    4151: 'motor_name*',
+    4352: 'name*',
+    4353: 'start*',
+    4356: 'object*',
+    4357: 'object_path*',
+    4800: 'msg*',
+    4802: 'msg*',
+    6000: 'name* loop',
+    6001: 'id* status*',
+    6003: 'status*',
+    6020: 'id* status*',
+    6030: 'name*',
+    6031: 'name*',
+    6034: 'name* language',
+    6049: 'id data peripheral_data',
+    6086: '4x*',
+    6801: 'goods_id*',
+    6802: 'container_name*',
+    6804: 'goods_id* container_name* desc*',
+    6900: 'signal*',
+    6901: 'seq*',
+    6910: 'api_type* filename timestamp',
+    9300: 'interval* included_fields excluded_fields',
+}
+RECT = 'name* x1* y1* x2* y2* x3* y3* x4* y4*'
+FIELDS.update({4350: RECT, 4351: RECT})
+SERVICE_OPS = {4009, 9300}
+# These must be controlled by their owning business workflows, never through the
+# maintenance entry point. This includes autonomous route selection for dispatch.
+OWNED = {2003, 2025, 3059, 3068}
+MIN_VERSION = {
+    1803: (3, 4, 6, 2),
+    1310: (3, 4, 7, 1002),
+    1303: (3, 4, 5, 26),
+    3059: (3, 4, 6, 13),
+    6086: (3, 4, 6, 14),
+}
+PROBE_KEYS = {
+    'vehicle_id',
+    'create_on',
+    'x',
+    'y',
+    'angle',
+    'confidence',
+    'loc_state',
+    'current_map',
+    'current_map_md5',
+    'current_station',
+    'current_lock',
+    'reloc_status',
+    'loadmap_status',
+    'is_stop',
+    'vx',
+    'vy',
+    'w',
+    'battery_level',
+    'manual_charge',
+    'auto_charge',
+    'charging',
+    'emergency',
+    'driver_emc',
+    'soft_emc',
+    'blocked',
+    'fatals',
+    'errors',
+    'warnings',
+    'notices',
+    'fork',
+    'task_status_package',
+    'slam_status',
+}
+
+
+def firmware(value):
+    matched = re.match(r'^v?(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?', value)
+    return tuple(int(n or 0) for n in matched.groups()) if matched else ()
+
+
+def columns(params, schema):
+    require(isinstance(params, dict), '参数应为对象')
+    fields = schema.split()
+    required = {name[:-1] for name in fields if name.endswith('*')}
+    require(required <= set(params) <= {name.rstrip('*') for name in fields}, '字段必填项或范围不符')
+
+
+def integer(n, lo, hi):
+    return type(n) is int and lo <= n <= hi
+
+
+def strings(value):
+    return (
+        isinstance(value, list)
+        and 0 < len(value) <= 256
+        and all(isinstance(x, str) and 1 <= len(x) <= 128 and x.isascii() for x in value)
+    )
+
+
+def validate_rectangle(p):
+    columns(p, RECT)
+    require(NAME.fullmatch(p['name']), '障碍物名称不合法')
+    coords = [(p['x' + str(i)], p['y' + str(i)]) for i in range(1, 5)]
+    require(all(finite(v) and abs(v) < 1e5 for row in coords for v in row), '矩形坐标无效')
+    sides = [(a - x, b - y) for (x, y), (a, b) in zip(coords, coords[1:] + coords[:1])]
+    require(
+        all(x * x + y * y > 1e-8 for x, y in sides)
+        and all(abs(x * a + y * b) < 1e-7 for (x, y), (a, b) in zip(sides, sides[1:] + sides[:1])),
+        '障碍物须为按顺序排列的非退化矩形',
+    )
+
+
+def encode_device(op, args, attachment, unit):
+    """Translate a typed business operation into the wire body. No wire passthrough."""
+    if op in (4350, 4351, 4352, 6002) and isinstance(args, list):
+        require(0 < len(args) <= 32 and attachment is None, '批量设备参数越界')
+        records = [encode_device(6001 if op == 6002 else op, row, None, unit)[0] for row in args]
+        key = 'id' if op == 6002 else 'name'
+        require(len(set(x[key] for x in records)) == len(records), '同一设备批次不允许重复标识')
+        return records, None
+    require(op != 6002, '批量 DO 须为数组')
+    columns(args, FIELDS.get(op, ''))
+    d = args.copy()
+    raw = None
+    if op in (1799, 6030, 6034):
+        require(isinstance(attachment, str) and len(attachment) <= 8_000_000, '缺少或超出资源大小限制')
+        raw = base64.b64decode(attachment, validate=True)
+        require(raw, '资源为空')
+    else:
+        require(attachment is None, '此操作不接受二进制附件')
+    for k in (
+        'return_beams3D',
+        'return_laser',
+        'return_stations',
+        'with_robot_status',
+        'loop',
+        'start',
+        'status',
+        'persistent',
+    ):
+        if k in d:
+            require(type(d[k]) is bool, k + ' 应为布尔值')
+    for k in ('keys', 'stations', 'motor_names', 'included_fields', 'excluded_fields', 'filesName'):
+        if k in d:
+            require(strings(d[k]), k + ' 应为非空字符串列表')
+    for k in ('motor_name', 'goods_id', 'container_name', 'map_name', 'task_list_name', 'plugin'):
+        if k in d:
+            require(NAME.fullmatch(d[k]), k + ' 标识无效')
+    if op in (1009, 1100, 1101):
+        if op != 1009:
+            d.setdefault('return_laser', False)
+    if op in (1071, 6086):
+        regs = d.get('4x')
+        if op == 6086:
+            require(
+                isinstance(regs, dict) and regs and all(integer(v, 0, 65535) for v in regs.values()), '写值越界'
+            )
+        else:
+            require(isinstance(regs, list) and regs, '需显式选取寄存器')
+        require(all(str(x).isdigit() and 110 <= int(x) <= 199 for x in regs), '仅测试 110–199 地址')
+    if op == 1105:
+        columns(d['sensors'], 'depth_cameras*')
+        require(strings(d['sensors']['depth_cameras']), '深度相机列表无效')
+    if op in (1303, 3051, 3053):
+        require(all(NAME.fullmatch(d[k]) for k in d if k != 'return_stations'), '站点名称无效')
+    if op == 1400:
+        require(d.get('plugin') == 'MoveFactory' and d.get('param') in ('MaxAcc', ['MaxAcc']), '限已核定运行参数')
+    if op in (1506, 1507, 1508):
+        require(
+            d['type'] in ('module', 'genetic') and (op != 1508 or SCRIPT.fullmatch(d['relative_path'])),
+            '脚本类别或路径无效',
+        )
+    if op == 1665:
+        require(integer(d['index'], 0, 100000) and integer(d['num'], 1, 256), '标签查询范围无效')
+    if op == 1675:
+        require(
+            d['type'] in ('getImage', 'setPoints') and d['fileName'] == 'pallet/local.pallet', '识别模板不在清单内'
+        )
+        if d['type'] == 'setPoints':
+            pts = d['points']
+            require(
+                isinstance(pts, list)
+                and 3 <= len(pts) <= 256
+                and all(set(pt) == {'x', 'y'} and all(finite(float(v)) for v in pt.values()) for pt in pts),
+                '投影多边形无效',
+            )
+            d['points'] = [{k: str(v) for k, v in pt.items()} for pt in pts]
+        else:
+            require('points' not in d, '查询不得改模板')
+    if op == 1676:
+        require(
+            d['type'] == 'getRecoFilesName'
+            and d.get('fileExtension') in ('pcd', 'jpg')
+            and len(d) == 2
+            or d['type'] == 'recoFromFile'
+            and d.get('filesName') == ['bin.pcd']
+            and d.get('recoModelPath') == 'pallet/local.pallet'
+            and len(d) == 3,
+            '未核准的离线识别样本',
+        )
+    if op in (1798, 1799, 1800):
+        require(d.get('path') in FILES if op == 1798 else RESOURCE.fullmatch(d['file_path']), '限用户区地图或工位资源')
+        d['type'] = 'users'
+    if op == 3106:
+        require(d['name'] == 'station_check', '仅允许已核定的原地检查链')
+    if op == 4009 and d:
+        codes = d['error_codes']
+        require(isinstance(codes, list) and codes and all(integer(c, 50000, 59999) for c in codes), '错误码列表无效')
+    if op in (4091, 9300):
+        require(integer(d['interval'], 50, 300), '调度推送间隔限 50–300 ms')
+        require('included_fields' not in d or 'excluded_fields' not in d, '推送字段不能同时包含及排除')
+        require(
+            PROBE_KEYS <= set(d.get('included_fields', PROBE_KEYS))
+            and not PROBE_KEYS.intersection(d.get('excluded_fields', [])),
+            '不得过滤调度凭据',
+        )
+    if op in (4350, 4351):
+        validate_rectangle(d)
+    if op == 4352:
+        require(NAME.fullmatch(d['name']), '只允许具名解除')
+    if op == 4356:
+        require(
+            unit.row.get('shape_target') == d['object'] and d['object'] in ('shelf', 'goods'),
+            '当前能力不适用此 4356 语义',
+        )
+        d = {}
+    if op == 4357:
+        require(RESOURCE.fullmatch(d['object_path']) and d['object_path'].endswith('.shelf'), '货架资源路径无效')
+    if op in (4800, 4802):
+        require(re.fullmatch('[ -~]{1,120}', d['msg']) and d['msg'].strip(), '告警需为可打印英文')
+    if op in (6000, 6030, 6031, 6034):
+        require(AUDIO.fullmatch(d['name']) and d['name'].strip(), '音频名不合法')
+        if raw:
+            require(raw.startswith(b'RIFF') and raw[8:12] == b'WAVE', '仅接受 WAV')
+            if op == 6030:
+                return raw + d['name'].encode('ascii').ljust(20, b'\0'), None
+            require(
+                d.get('language', 'zhCn')
+                in 'zhCn enUs enUk koKr thTh viVn hiIn idId arSa frFr deDe itIt plPl esEs ptBr ruRu jaJp'.split(),
+                '音频语言未知',
+            )
+    if op in (6001, 6020):
+        require(integer(d['id'], 0, 7), '测试 I/O 端口越界')
+    if op == 6049:
+        rows = d.get('peripheral_data', [d])
+        require(
+            isinstance(rows, list)
+            and 1 <= len(rows) <= 16
+            and all(
+                set(v) == {'id', 'data'} and integer(v['id'], 0, 15) and integer(v['data'], 0, 65535)
+                for v in rows
+            )
+            and ('peripheral_data' not in d or len(d) == 1),
+            '外设参数不符',
+        )
+    if op == 6804:
+        require(isinstance(d['desc'], str) and len(d['desc']) <= 128, '料箱说明过长')
+    if op == 6900:
+        require(isinstance(d['signal'], dict) and len(json.dumps(d)) <= 4096, '透传仅限小型工位信号')
+    if op == 6901:
+        require(integer(d['seq'], 0, 2**53 - 1), '检测序号无效')
+    if op == 6910:
+        require(
+            d['api_type'] in ('record_start', 'record_end', 'replay', 'replay_end')
+            and (d['api_type'] != 'replay' or d.get('filename') == 'fixture')
+            and ('timestamp' not in d or isinstance(d['timestamp'], str)),
+            '限本机采集的复盘样本',
+        )
+    return d or None, raw
+
+
+def expected_feedback(op, d, unit):
+    """Only compare channels that actually provide a matching device observation."""
+    call = unit.wire.call
+    if op in (4800, 4801, 4802, 4803, 4009):
+        key = 'warnings' if op in (4802, 4803) else 'errors'
+        alarms = call(1050).get(key)
+        require(isinstance(alarms, list), '报警未上报')
+        if op == 4009:
+            cleared = (
+                not alarms
+                if not d
+                else not any(set(a).intersection(map(str, d['error_codes'])) for a in alarms)
+            )
+            return cleared, alarms
+        code = '54900' if key == 'warnings' else '52900'
+        return any(code in a for a in alarms) == (op in (4800, 4802)), alarms
+    if op in (6001, 6002, 6020):
+        rows = d if op == 6002 else [d]
+        ports = call(1013)['DI' if op == 6020 else 'DO']
+        by_id = {
+            r['id']: r.get('status')
+            for r in ports
+            if op != 6020 or r.get('source') == 'virtual' and r.get('valid') is True
+        }
+        return all(by_id.get(v['id']) is v['status'] for v in rows), ports
+    if op == 6086:
+        actual = call(1071, {'4x': list(d['4x'])})['4x']
+        return actual == d['4x'], actual
+    if op == 6049:
+        registers = call(1100, {'keys': ['peripheral_data'], 'return_laser': False})['peripheral_data']
+        return all(registers[v['id']] == v['data'] for v in d.get('peripheral_data', [d])), registers
+    if op == 6900:
+        actual = call(1900)
+        return actual.get('signal') == d['signal'], actual
+    if op == 6901:
+        actual = call(1803)
+        return (
+            actual.get('header', {}).get('seq') == d['seq'] and isinstance(actual.get('bins'), list),
+            actual,
+        )
+    if op in (4350, 4351, 4352):
+        objects = call(1019)['user_objects']
+        names = {o['name'] for o in objects}
+        records = d if isinstance(d, list) else [d]
+        return all((row['name'] in names) == (op != 4352) for row in records), objects
+    if op in (6801, 6802, 6803, 6804):
+        containers = call(1020)['containers']
+        check_slots = {c['container_name']: c for c in containers}
+        require(check_slots and len(containers) == len(check_slots), '料箱反馈不完整')
+        if op == 6804:
+            slot = check_slots[d['container_name']]
+            ok = slot['goods_id'] == d['goods_id'] and slot['has_goods'] is True
+        elif op == 6802:
+            ok = check_slots[d['container_name']]['has_goods'] is False
+        elif op == 6801:
+            ok = all(c['goods_id'] != d['goods_id'] for c in containers)
+        else:
+            ok = all(c['has_goods'] is False for c in containers)
+        return ok, containers
+    if op == 4012:
+        names = call(1300)['maps']
+        return d['map_name'] not in names, names
+    if op in (6000, 6010, 6011, 6012):
+        result = call(1850)
+        return result.get('status') == {6000: 1, 6010: 2, 6011: 1, 6012: 0}[op], result
+    if op == 4151:
+        motors = call(1040, {'motor_names': [d['motor_name']]})['motor_info']
+        return len(motors) == 1 and motors[0].get('error_code') == 0, motors
+    if op == 4353:
+        actual = call(1100, {'keys': ['3DTAG_slam_status'], 'return_laser': False})
+        return actual.get('3DTAG_slam_status') is d['start'], actual
+    if op == 6080:
+        sample = call(1028)
+        return load_matches(sample), sample
+    return None, None
+
+
+def extension_names(u):
+    return [
+        RPC[op].name
+        for op in sorted(u.wire.ports)
+        if op not in OWNED
+        and (RPC[op].group != 'core' or op in SERVICE_OPS)
+        and (
+            not RPC[op].writes
+            or u.wire.writable
+            and ('clear_errors' if op == 4009 else 'maintenance') in u.caps.enabled
+        )
+    ]
+
+
+def as_json(value):
+    if isinstance(value, bytes):
+        return dict(bytes=len(value), base64=base64.b64encode(value).decode('ascii'))
+    return value
+
+
+class DeviceOperations:
+    def verify_device(self, unit, ticket):
+        """Reconcile a previous movement without reissuing it, also after restart."""
+        item = self.device_intent
+        require(
+            item and item['ticket'] == ticket and unit.name == item['vehicle'] and self.mid == item['map_id'],
+            '调试会话已变化',
+        )
+        p = unit.guard()
+        self.verify_map(unit, p)
+        self.verify_active(unit)
+        require(
+            self.at(p, item['target'])
+            and self.at(unit.wire.call(1004), item['target'])
+            and load_matches(p['fork'])
+            and load_matches(unit.wire.call(1028)),
+            '调试停车或载态未核实',
+        )
+        if item['action'] == 'single_test':
+            live = unit.wire.call(1110, {'task_ids': [ticket]})
+            require(statuses(live) == {ticket: 4} and statuses(p).get(ticket) == 4, '调试段未确认结束')
+        else:
+            live = unit.wire.call(3101, {'task_list_name': item['name']})['tasklist_status']
+            require(
+                live['taskListName'] == item['name'] and live['taskListStatus'] == 4 and item.get('accepted'),
+                '未核实本次预存任务链的受理和完成',
+            )
+        self.persist(rk_device={})
+        self.device_intent = {}
+        self.event(unit.name, 'device-confirmed', ticket)
+        return dict(confirmed=True, ticket=ticket, feedback=live)
+
+    def device(self, u, body):
+        action = body.get('action')
+        require(isinstance(action, str) and action in extension_names(u), '未授权、能力不适用或需从业务入口执行')
+        op = BY_NAME[action]
+        rpc = RPC[op]
+        if op in MIN_VERSION:
+            require(firmware(u.info['version']) >= MIN_VERSION[op], '此版本未支持该接口')
+        data, binary = encode_device(op, body.get('parameters', {}), body.get('attachment'), u)
+        call = u.wire.call
+        if not rpc.writes:
+            result = call(op, data)
+            if op == 1008:
+                require(
+                    type(result.get('brake', result.get('barke'))) is bool
+                    and (
+                        'brake' not in result or 'barke' not in result or result['brake'] is result['barke']
+                    ),
+                    '抱闸字段缺失或冲突',
+                )
+            return dict(action=action, api=op, sequence=u.wire.exchange[1], result=as_json(result))
+        ticket = body.get('ticket')
+        require(
+            self.writable
+            and body.get('confirm') is True
+            and isinstance(ticket, str)
+            and NAME.fullmatch(ticket)
+            and body.get('map_id') == self.mid
+            and body.get('revision') == self.revision,
+            '写操作须确认车号、图版、清单修订和单次编号',
+        )
+        require(
+            not self.pending and not self.scan and not self.fork_request and not self.device_intent,
+            '存在未核对的设备或地图操作',
+        )
+        clearing = op in (4009, 4801, 4803, 4151)
+        if not clearing:
+            self.fence()
+        else:
+            require(
+                not self.busy
+                and all(
+                    not j.get('vehicle') or j['vehicle'] == u.name and j['state'] == 'unknown'
+                    for j in self.open_jobs()
+                ),
+                '当前授权未核实，禁止清错',
+            )
+        p = u.guard(permit=not clearing)
+        require(
+            scan_state(p) == 0
+            and p.get('charging') is False
+            and p.get('manual_charge') is False
+            and p.get('auto_charge') is False,
+            '请核实扫描或接桩状态',
+        )
+        if not clearing:
+            require(load_matches(p['fork']) and load_matches(call(1028)), '设备维护仅在确认空载后进行')
+        if op == 4012:
+            maps = call(1300)
+            require(
+                data['map_name'] in maps['maps']
+                and maps['current_map'] != data['map_name']
+                and p.get('current_map') != data['map_name'],
+                '不得删除当前地图',
+            )
+        if op == 4151:
+            require(1040 in u.wire.ports, '清错须同时启用电机回读')
+        if op == 4009:
+            require(
+                self.supports('clear_errors', u.name)
+                and isinstance(body.get('reason'), str)
+                and 0 < len(body['reason'].strip()) <= 160,
+                '人工复核故障后填写处理记录',
+            )
+        movement = op in (3051, 3106)
+        if movement:
+            require(
+                self.motion
+                and len(self.roster) == 1
+                and self.supports('manual_motion', u.name)
+                and self.mid
+                and self.at(p, p['current_station']),
+                '仅允许单车独占调试',
+            )
+            self.verify_map(u, p)
+            self.verify_active(u)
+            start = p['current_station']
+            target = data['id'] if op == 3051 else start
+            if op == 3051:
+                require(
+                    start in self.roads().transit
+                    and target in self.roads().transit
+                    and (start, target) in self.roads().edges
+                    and not getattr(self, 'closures', {}),
+                    '自主调试限单一直接相连的普通站点',
+                )
+                data.update(source_id=start, task_id=ticket)
+            else:
+                require(data['name'] in call(3115)['tasklists'], '预存检查链不存在')
+            intent = dict(
+                ticket=ticket,
+                vehicle=u.name,
+                map_id=self.mid,
+                action=action,
+                target=target,
+                name=data.get('name'),
+                start=start,
+            )
+        with self.dispatch.lock, self.db:
+            require(
+                not self.db.execute('SELECT 1 FROM rk_device_ops WHERE ticket=?', (ticket,)).fetchone(),
+                '设备操作编号已使用，请核对原结果',
+            )
+            self.db.execute(
+                'INSERT INTO rk_device_ops(ticket,vehicle,action,api,at,detail) VALUES(?,?,?,?,?,?)',
+                (ticket, u.name, action, op, time.time(), str(body.get('reason', ''))[:160]),
+            )
+            if movement:
+                state = self.dispatch.state()
+                state['rk_device'] = intent
+                self.dispatch.store_state(state)
+        if movement:
+            self.device_intent = intent
+        self.event(u.name, 'device-intent', f'{ticket} {action} {op}')
+        try:
+            if op == 9300:
+                u.wire.configure_push(
+                    data['interval'],
+                    included=data.get('included_fields'),
+                    excluded=data.get('excluded_fields'),
+                )
+                require(u.wire.configured.wait(1.6), '本连接推送配置未核实')
+                result = {}
+                sequence = None
+            else:
+                result = call(op, data, binary=binary) if binary is not None else call(op, data)
+                sequence = u.wire.exchange[1]
+        except Rejected as exc:
+            self.event(u.name, 'device-rejected', f'{ticket} {exc.code}')
+            if movement and exc.code in (40000, 40001, 40002, 40003, 40101, 40202):
+                self.persist(rk_device={})
+                self.device_intent = {}
+            raise
+        confirmed, feedback = None, None
+        if movement:
+            if op == 3106:
+                status = call(3101, {'task_list_name': data['name']})['tasklist_status']
+                require(
+                    status['taskListName'] == data['name'] and status['taskListStatus'] == 2,
+                    '尚未核实本次预存任务链正在执行',
+                )
+                intent['accepted'] = True
+                self.persist(rk_device=intent)
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                time.sleep(0.1)
+                try:
+                    feedback = self.verify_device(u, ticket)
+                    confirmed = True
+                    break
+                except ValueError:
+                    continue
+            require(confirmed, '调试动作未决，请按原编号核对')
+        elif op == 1799:
+            confirmed = call(1800, data) == binary
+        elif op in (6030, 6034):
+            name = (data.get('language', '') + '/' if op == 6034 and data.get('language') else '') + body[
+                'parameters'
+            ]['name']
+            confirmed = call(6031, dict(name=name)) == (binary if op == 6034 else data[:-20])
+        elif op != 9300:
+            confirmed, feedback = expected_feedback(op, data, u)
+        if confirmed and op in (4800, 4801, 4802, 4803, 4009):
+            # Reconcile the post-command stream as well as 1050. A pre-clear
+            # packet can still be in flight when the acknowledgement arrives.
+            key = 'warnings' if op in (4802, 4803) else 'errors'
+
+            def codes(rows):
+                return {k for row in rows for k in row if k.isdecimal()}
+
+            end = time.monotonic() + 1.5
+            confirmed = False
+            while time.monotonic() < end:
+                observed = u.observe()
+                if (
+                    observed['create_on'] != p['create_on']
+                    and isinstance(observed.get(key), list)
+                    and codes(observed[key]) == codes(feedback)
+                    and u.owned(observed.get('current_lock'))
+                ):
+                    confirmed = True
+                    break
+                time.sleep(0.035)
+        status = 'verified' if confirmed else 'mismatch' if confirmed is False else 'acknowledged'
+        with self.dispatch.lock, self.db:
+            self.db.execute(
+                'UPDATE rk_device_ops SET state=?,sequence=? WHERE ticket=?', (status, sequence, ticket)
+            )
+        self.event(u.name, 'device-' + status, ticket)
+        return dict(
+            ticket=ticket,
+            action=action,
+            api=op,
+            sequence=sequence,
+            result=as_json(result),
+            confirmed=confirmed,
+            feedback=feedback,
+            state=status,
+        )

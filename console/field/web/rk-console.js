@@ -96,7 +96,7 @@
     const points=state.stations.filter(s=>state.point_types[s]==='ChargePoint');
     options('rk-cp',points);
     options('rk-leave',state.stations.filter(s=>state.point_types[s]==='LocationMark'));
-    const blocked=!state.motion||!state.simulated||pending||!car.owned;
+    const blocked=!state.motion||!car.features?.includes('charge')||pending||!car.owned;
     $('rk-charge').disabled=blocked||!!job||!registry().enabled||!points.length||!state.active_map_id;
     $('rk-unplug').disabled=blocked||!job||job.power!=='starting'||!car.charging;
     $('rk-power').textContent=(car.attached?'桩位已接触':car.attached===false?'未接触桩位':'接触状态未知')+
@@ -225,7 +225,7 @@
     for(const id of ['rk-pick','rk-target','rk-exit']) options(id,state.stations);
     const car=state.vehicles[$('rk-vehicle').value];
     if(!tasks){rosterView(car);powerView(car);preview();locationView(car);}
-    $('rk-debug-motion').hidden=!state.simulated;
+    $('rk-debug-motion').hidden=!car.features?.includes('manual_motion');
     $('rk-nav').textContent=({0:'空闲',2:'运动中',4:'已结束',5:'异常',6:'已取消'})[car.navigation]||'待核对';
     $('rk-lock').textContent=car.owned?'已持有控制权':car.owner?'其他控制方 '+car.owner:'未持有控制权';
     $('rk-map').textContent=state.active_map_name||'未确认生效地图';
@@ -243,7 +243,8 @@
     setMarkup($('rk-jobs'),table(['订单','车辆','途经站点','状态','详情','操作'],state.tasks.map(j=>
       '<tr data-order="'+escape(j.id)+'">'+[j.id,j.vehicle||j.spec.robot||'自动',(j.gate&&j.leg===0?[j.gate,j.spec.target]:j.goals).join(' → '),
        labels[j.state]+(j.spec.work?.repeats>1?' · '+(j.rounds_done||0)+'/'+j.spec.work.repeats:''),j.detail||'—'].map(v=>'<td>'+escape(v)+'</td>').join('')+'<td>'+buttons(j)+'</td></tr>')));
-    for(const option of $('rk-kind').options)option.disabled=!state.simulated&&option.value!=='move';
+    for(const option of $('rk-kind').options)option.disabled=option.value!=='move'&&
+      !cars.some(c=>c.features?.includes(option.value)&&(!$('rk-robot').value||c.id===$('rk-robot').value));
     $('rk-submit').disabled=pending||!state.motion||!state.active_map_id||!!state.error;
     for(const b of document.querySelectorAll('.rk button[data-op],.rk button[data-dir],.rk button[data-act]')){
       const op=b.dataset.op;
@@ -254,7 +255,8 @@
         ||(['locate','locate_xy','cancel_loc'].includes(op)&&!state.active_map_id)
         ||((b.dataset.dir||['fork','raise','lower','translate','rotate','arc'].includes(op))&&!state.motion)||(!state.writable&&!['maps','status','download','verify'].includes(op))
         ||(op==='acquire'?car.owned:(!b.dataset.act&&!['status','maps','download','verify'].includes(op)&&!car.owned))
-        ||(['fork','raise','lower','soft_reset'].includes(op)&&!state.simulated);
+        ||(['fork','raise','lower'].includes(op)&&!car.features?.includes('height'))
+        ||(op==='soft_reset'&&!car.features?.includes('reset'));
     }
   }
   $('rk-vehicle').onchange=()=>{clearMark();options('rk-source',[]);render();};

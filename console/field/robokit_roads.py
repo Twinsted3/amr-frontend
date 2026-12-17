@@ -91,3 +91,104 @@ class Roads:
                 prev[b] = a
                 heapq.heappush(todo, (alt, b))
         return None
+
+
+class RoadOperations:
+    """3059 is a per-controller change. Freeze admissions until every readback agrees."""
+
+    def routing_graph(self):
+        key = self.mid, tuple(self.closures), self.reference
+        if getattr(self, 'route_key', None) != key:
+            names = {}
+            edges = []
+            ordinary = {
+                p['instanceName'] for p in self.doc['advancedPointList'] if p['className'] == 'LocationMark'
+            }
+            for raw, edge in zip(self.doc['advancedCurveList'], self.geometry['edges']):
+                if self.reference and not {edge['from'], edge['to']} <= ordinary:
+                    continue
+                name = raw.get('instanceName') or edge['from'] + '-' + edge['to']
+                require(isinstance(name, str) and name and name not in names, '路线标识缺失或重名')
+                names[name] = (edge['from'], edge['to'])
+                if name not in self.closures:
+                    edges.append(edge)
+            require(set(self.closures) <= set(names), '禁用线路不属于当前地图')
+            self.edge_names = names
+            self.routing = dict(self.geometry, edges=edges)
+            self.route_key = key
+        return self.routing
+
+    @staticmethod
+    def disabled_paths(unit):
+        result = unit.wire.call(3059, ['getDisablePath'])
+        if result == 'No disabled path.':
+            return set()
+        require(
+            isinstance(result, list)
+            and all(isinstance(x, str) and x for x in result)
+            and len(result) == len(set(result)),
+            '控制器未返回有效禁行表',
+        )
+        return set(result)
+
+    def verify_roads(self, u):
+        if 'routes' in u.caps.interfaces:
+            require(self.disabled_paths(u) == set(self.closures), '控制器禁行表与本地图版不符')
+        else:
+            require(not self.closures, '无法核实已关闭线路')
+
+    def change_path(self, body):
+        from field.robokit_devices import firmware
+
+        require(
+            self.mid
+            and body.get('map_id') == self.mid
+            and body.get('confirm') is True
+            and not self.pending
+            and not self.scan
+            and not self.fork_request
+            and not self.device_intent,
+            '切换路线须核对图版和调试状态',
+        )
+        require(
+            len(self.units) == len(self.roster)
+            and all(
+                'routes' in u.caps.interfaces and self.supports('closures', u.name)
+                for u in self.units.values()
+            ),
+            '未核准全车队线路切换',
+        )
+        require(not self.busy and not any(j.get('vehicle') for j in self.open_jobs()), '请等待既有授权清场，禁止改写在途路线')
+        self.routing_graph()
+        name = body.get('path')
+        require(name in self.edge_names, '线路不属于当前图版')
+        disable = body['operation'] == 'close_path'
+        change = {'map_id': self.mid, 'path': name, 'disabled': disable}
+        require(not self.closure_pending or self.closure_pending == change, '请先核对未完成的线路切换')
+        before = set(self.closures)
+        after = before | {name} if disable else before - {name}
+        require(before != after, '线路已是该状态')
+        self.persist(rk_path_pending=change)
+        self.closure_pending = change
+        self.event('*', 'path-intent', change)
+        for u in self.units.values():
+            with u.serial:
+                p = u.guard(permit=False)
+                self.verify_map(u, p)
+                require(firmware(u.info['version']) >= (3, 4, 6, 13), '3059 版本不适用')
+                actual = self.disabled_paths(u)
+                # A previous reply may have been lost. Never re-send to a peer that already changed.
+                require(actual in (before, after), '控制器存在未知封路，保留冻结')
+                if actual != after:
+                    response = u.wire.call(3059, {'disablePath' if disable else 'enablePath': {'id': name}})
+                    require(response is True or response == 'True', '未确认切换应答')
+                require(self.disabled_paths(u) == after, '线路切换回读不一致')
+                require(u.owned(u.wire.call(1060)), '线路切换期间失权')
+                self.event(u.name, 'path-verified', change)
+        self.persist(rk_closures=sorted(after), rk_path_pending={})
+        self.closures = sorted(after)
+        self.closure_pending = {}
+        self.cache.clear()
+        self.road_map = self.graph_id = None
+        self.arrival.set()
+        return {'closed': self.closures, 'verified': sorted(self.units)}

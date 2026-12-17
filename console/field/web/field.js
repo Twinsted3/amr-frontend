@@ -414,6 +414,7 @@
       state?.capabilities?.apply_map_reason || '等待 ROS 车辆与地图服务。';
     write('field-map-readiness', readiness);
     write('field-map-detail', current?.detail === readiness ? '' : current?.detail ?? '');
+    if($('reference-choice'))$('reference-choice').hidden=!(state?.profile==='rk'&&state.simulated);
     for (const button of document.querySelectorAll('[data-field-map-apply]')) {
       button.disabled = mapBusy || !canApply || Number(button.dataset.fieldMapApply) === state?.active_map_id;
     }
@@ -537,11 +538,13 @@
     if (!button || button.disabled || mapBusy || !state?.capabilities?.apply_map) return;
     const id = Number(button.dataset.fieldMapApply);
     const name = button.closest('tr')?.querySelector('.record-link')?.textContent;
-    if (!window.confirm('应用地图「' + namedMap(id, name) + '」到车端导航？')) return;
+    const reference=!!(state?.profile==='rk'&&state.simulated&&$('map-reference')?.checked);
+    if (!window.confirm('应用地图「' + namedMap(id, name) + '」到车端导航？'+(reference?'仅限普通站点空载通行。':''))) return;
     mapBusy = true;
     renderMap();
     try {
-      await request('/api/field/map-application', {id});
+      await request('/api/field/map-application', reference?{id,reference}:{id});
+      if($('map-reference'))$('map-reference').checked=false;
       await refreshField();
       if (state?.active_map_id === id) notify('调度端和车端已确认地图 #' + id);
       else notify('已提交地图应用请求，请核对版本确认回执。');

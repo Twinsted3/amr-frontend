@@ -1,0 +1,59 @@
+"""Sequential Edge/CAS checks in separate loopback deployments. Keep the first failure, run independent cases."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+CASES = {
+    'zero': ('commission', []),
+    'business': ('commission', ['--business']),
+    'finish': ('commission', ['--finish-cycle']),
+    'profiles': ('operator', ['--profiles']),
+    'registry': ('operator', []),
+    'actions': ('operator', ['--actions']),
+    'holding': ('operator', ['--holding']),
+}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('folder', type=Path)
+    p.add_argument('--reference', type=Path, help='可选的本地只读 SMAP，须有 LM1、LM2 和待核工艺点')
+    p.add_argument('--cases', nargs='+', choices=list(CASES))
+    args = p.parse_args()
+    folder = args.folder.resolve()
+    folder.mkdir(parents=True)
+    tests = {k: CASES[k] for k in (args.cases or CASES)}
+    if args.reference:
+        tests['reference'] = ('reference', [str(args.reference.resolve(strict=True))])
+    result = {
+        'revision': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+        'changes': subprocess.check_output(
+            ['git', 'status', '--porcelain', '-uall'], cwd=ROOT, text=True
+        ).splitlines(),
+        'cases': {},
+    }
+    for case, (name, extra) in tests.items():
+        cmd = [sys.executable, '-B', '-u', f'tools/robokit_{name}_browser.py', str(folder / case), *extra]
+        start = time.monotonic()
+        with (folder / (case + '.log')).open('xb') as log:
+            status = subprocess.run(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=False)
+        row = dict(
+            exit_code=status.returncode,
+            seconds=round(time.monotonic() - start, 3),
+            tool=cmd[3],
+            options=extra,
+        )
+        result['cases'][case] = row
+        (folder / 'summary.json').write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding='utf8'
+        )
+        print(case, row, flush=True)
+    return int(any(item['exit_code'] for item in result['cases'].values()))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

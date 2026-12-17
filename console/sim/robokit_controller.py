@@ -1,9 +1,9 @@
 """Independent RoboKit commissioning peer. Only simulated appliances on loopback."""
 import argparse
-import hashlib
 import json
 import math
 import os
+import re
 from http.server import BaseHTTPRequestHandler
 import struct
 import zlib
@@ -15,8 +15,10 @@ from collections import deque
 
 if __package__:
     from .robokit_peer import Handler, Vehicle
+    from .robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token
 else:
     from robokit_peer import Handler, Vehicle
+    from robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token
 
 
 def scan_map():
@@ -72,6 +74,30 @@ class Controller(Vehicle):
         self.nav = 0
         self.stations = []
         self.audit = None
+        self.equipment = Equipment()
+        self.edge_names = {}
+        self.stock = set()
+        self.unsupported = set(DRAFT)
+        self.shape_target = ''
+        self.push_options = {}
+        self.push_id = 19301
+        self.needs_location_confirmation = False
+        self.scan_type = 0
+        self.omit = set()
+
+    def note_unlock(self):
+        (host, port), name = self.owner
+        self.equipment.history.append(
+            dict(
+                ip=host,
+                port=port,
+                nick_name=name,
+                type=0,
+                desc='',
+                time_t=self.equipment.lock_at,
+                time_t_unlock=int(time.time()),
+            )
+        )
 
     def tasks(self, ids=None):
         reply = super().tasks(ids)
@@ -119,6 +145,7 @@ class Controller(Vehicle):
             length = math.hypot(x - self.x, y - self.y)
             bearing = math.atan2(y - self.y, x - self.x)
             self.angle = math.remainder(bearing + (math.pi if key in self.reverse else 0), math.tau)
+            self.equipment.distance += min(distance, length)
             if distance < length:
                 self.x += distance * math.cos(bearing)
                 self.y += distance * math.sin(bearing)
@@ -141,6 +168,10 @@ class Controller(Vehicle):
             if op in ('ForkLoad', 'ForkUnload'):
                 self.operations.append((segment['task_id'], op))
                 self.load = op == 'ForkLoad'
+                if self.load:
+                    self.stock.discard(self.station)
+                else:
+                    self.stock.add(self.station)
                 self.fork.update(
                     fork_height=segment['end_height'], fork_pressure_actual=250.0 if self.load else 0.0
                 )
@@ -159,31 +190,49 @@ class Controller(Vehicle):
             charging=self.charging,
             auto_charge=self.attached,
             current=20.0 if self.charging else 0.0,
-            voltage=48.0,
+            voltage=24.0,
         )
-        s[1020] = dict(task_type=7 if self.nav else 0, task_status=self.nav)
+        s[1020] = dict(
+            task_type=7 if self.nav else 0, task_status=self.nav, containers=self.equipment.loaded_bins()
+        )
+        if self.queue:
+            first = self.queue[0]
+            s[1020].update(task_type=3, task_status=self.history[first['task_id']], target_id=first['id'])
         if self.debug:
             s[1005].update(is_stop=False, vx=self.debug['vx'], w=self.debug['turn'])
         if self.jog_until > time.monotonic():
             s[1005].update(is_stop=False, vx=self.velocity, w=self.turn)
-        s[1025] = {'slam_status': int(self.scanning)}
+        s[1025] = {'slam_status': self.scan_type if self.scanning else 0}
         return s
 
     def push(self):
         with self.lock:
-            return dict(
-                super().push(),
-                slam_status=int(self.scanning),
+            data = super().push()
+            data.update(
+                slam_status=self.scan_type if self.scanning else 0,
                 task_type=7 if self.nav else 0,
                 task_status=self.nav,
             )
+            if self.queue:
+                data.update(task_type=3, task_status=self.history[self.queue[0]['task_id']])
+            for key in self.omit:
+                data.pop(key, None)
+            return data
 
     def enqueue(self, moves):
         if (
             not self.reloc_status
             or self.scanning
             or self.charging
-            or self.emergency['soft_emc']
+            or any(self.emergency.values())
+            or self.alarms['fatals']
+            or self.alarms['errors']
+            or self.fork.get('fork_auto_flag') is not True
+            or self.reloc_status != 1
+            or self.loadmap_status != 1
+            or self.equipment.chain_end > time.monotonic()
+            or self.debug
+            or time.monotonic() < self.jog_until
             or self.blocked
             or not isinstance(moves, list)
             or not moves
@@ -202,6 +251,7 @@ class Controller(Vehicle):
                 or uid in self.history
                 or m.get('source_id') != start
                 or (start, target) not in self.edges
+                or self.edge_names.get((start, target)) in self.equipment.disabled
             ):
                 return {'ret_code': 40001}
             direction = 'backward' if (start, target) in self.reverse else 'forward'
@@ -250,7 +300,42 @@ class Controller(Vehicle):
             time.sleep(self.delay)
         with self.lock:
             self.tick()
+            if op in READS or (op == 3059 and data == ['getDisablePath']):
+                self.calls[op] += 1
+                if op == 3059:
+                    return self.equipment.write(self, op, data)
+                return self.equipment.read(self, op, data)
+            if op in WRITES:
+                self.calls[op] += 1
+                if (
+                    not self.owner
+                    or self.owner[0][0] != address[0]
+                    or (channel == 19207 and self.owner[0] != address)
+                ):
+                    return {'ret_code': 40020}
+                if (
+                    self.queue or self.debug or self.charging or self.jog_until > time.monotonic()
+                ) and op != 3068:
+                    return {'ret_code': 40102}
+                return self.equipment.write(self, op, data)
+            if op in (4005, 4006):
+                if op == 4005 and (set(data) != {'nick_name'} or not isinstance(data['nick_name'], str)):
+                    return dict(ret_code=40002)
+                if op == 4006 and self.owner and self.owner[0] == address and not self.queue:
+                    self.note_unlock()
+                result = super().request(channel, op, data, address)
+                if op == 4005 and result.get('ret_code') == 0:
+                    self.equipment.lock_at = int(time.time())
+                return result
+            if op == 1110 and 'task_ids' in data:
+                ids = data['task_ids']
+                check(isinstance(ids, list) and all(isinstance(x, str) and x for x in ids))
+            if op in (1007, 1020) and data.get('simple') is True:
+                key = 'battery_level' if op == 1007 else 'task_status'
+                self.calls[op] += 1
+                return {key: self.status()[op][key]}
             if channel == 19204 and op == 1025:
+                self.calls[op] += 1
                 result = self.status()[1025]
                 if data.get('return_resultmap'):
                     result['resultmap'] = (
@@ -258,7 +343,22 @@ class Controller(Vehicle):
                     )
                 return result
             if channel == 19207 and op == 4011:
+                self.calls[op] += 1
                 return self.maps.get(data.get('map_name'), {'ret_code': 40051})
+            if op == 3051:
+                self.calls[op] += 1
+                if not self.owner or self.owner[0][0] != address[0]:
+                    return dict(ret_code=40020)
+                start = self.station
+                check(
+                    start
+                    and data.get('source_id', start) == start
+                    and set(data) <= {'source_id', 'id', 'task_id'}
+                )
+                path = self.equipment.route(self, start, data['id'])
+                key = data.get('task_id') or 'local-' + str(time.time_ns())
+                check(isinstance(key, str) and len(path) == 1)
+                return self.enqueue([dict(source_id=start, id=path[0], task_id=key)])
             if channel == 19206 and op in (3055, 3056, 3058, 3003):
                 if not self.owner or self.owner[0][0] != address[0] or self.queue:
                     return {'ret_code': 40020}
@@ -282,13 +382,18 @@ class Controller(Vehicle):
                 self.debug = dict(left=duration, turn=w, vx=vx)
                 self.nav = 2
                 return {}
-            if channel == 19204 or op in (4005, 4006) or channel == 19206:
+            if channel == 19204 or channel == 19206:
                 return super().request(channel, op, data, address)
             self.calls[op] += 1
             bad = {'ret_code': 40001}
-            if not self.owner or self.owner[0][0] != address[0]:
+            if (
+                not self.owner
+                or self.owner[0][0] != address[0]
+                or (channel == 19207 and self.owner[0] != address)
+            ):
                 return {'ret_code': 40020}
             if channel == 19210 and op == 6004:
+                check(type(data['status']) is bool)
                 self.emergency['soft_emc'] = data['status']
                 self.jog_until = 0
                 self.height_target = None
@@ -304,54 +409,30 @@ class Controller(Vehicle):
                 and not self.scanning
                 and data in ({'slam_type': 1, 'real_time': False}, {'slam_type': 2, 'real_time': True})
             ):
+                self.scan_type = data['slam_type']
                 self.scan_start = time.monotonic()
                 self.scanning, self.build_at = True, 0
             elif channel == 19210 and op == 6101 and self.scanning:
                 self.scanning, self.build_at = False, time.monotonic() + 0.35
-            elif channel == 19207 and op == 4010 and 'header' in data:
+            elif op in (4010, 2025) and isinstance(data, dict) and 'header' in data:
                 name = data['header']['mapName']
+                check(isinstance(name, str) and re.fullmatch('[A-Za-z0-9_-]+', name))
                 if self.scanning or name in self.maps:
                     return bad
                 self.maps[name] = data
+                if op == 2025:
+                    self.load_map(name)
             elif channel == 19205 and op == 2022 and data.get('map_name') in self.maps:
                 name = data['map_name']
-                doc = self.maps[name]
-                self.points = {
-                    p['instanceName']: (p['pos']['x'], p['pos']['y']) for p in doc['advancedPointList']
-                }
-                self.angles = {p['instanceName']: p.get('dir', 0) for p in doc['advancedPointList']}
-                self.stations = [dict(id=k, x=x, y=y, r=self.angles[k]) for k, (x, y) in self.points.items()]
-                self.types = {p['instanceName']: p['className'] for p in doc['advancedPointList']}
-                self.tracks = {
-                    (e['startPos']['instanceName'], e['endPos']['instanceName']): trajectory(e)
-                    for e in doc['advancedCurveList']
-                }
-                self.reverse = {
-                    (e['startPos']['instanceName'], e['endPos']['instanceName'])
-                    for e in doc['advancedCurveList']
-                    if any(
-                        p.get('key') == 'direction' and p.get('int32Value') == 1
-                        for p in e.get('property', [])
-                    )
-                }
-                self.edges = {
-                    (e['startPos']['instanceName'], e['endPos']['instanceName'])
-                    for e in doc['advancedCurveList']
-                }
-                self.identity.update(
-                    current_map=name,
-                    current_map_md5=hashlib.md5(
-                        json.dumps(doc, sort_keys=True).encode(), usedforsecurity=False
-                    ).hexdigest(),
-                )
-                self.station, self.loadmap_status, self.reloc_status = '', 1, 0
+                self.load_map(name)
             elif channel == 19205 and op == 2002 and self.points:
                 xy = (data.get('x', self.x), data.get('y', self.y))
                 key = min(self.points, key=lambda k: math.dist(xy, self.points[k]))
                 if math.dist(xy, self.points[key]) > 0.09:
                     return bad
                 self.x, self.y = self.points[key]
-                self.angle, self.station, self.reloc_status = data.get('angle', self.angles[key]), key, 1
+                self.angle, self.station = data.get('angle', self.angles[key]), key
+                self.reloc_status = 2 if self.needs_location_confirmation else 1
             elif channel == 19205 and op == 2004:
                 self.reloc_status = 0
             elif channel == 19205 and op == 2000:
@@ -364,10 +445,37 @@ class Controller(Vehicle):
             elif channel == 19210 and op == 6041:
                 self.height_target = None
             elif channel == 19210 and op == 6005 and self.attached:
+                check(
+                    type(data['status']) is bool and (not data['status'] or not any(self.emergency.values()))
+                )
                 self.charging = data['status']
             else:
                 return bad
             return {'ret_code': 0}
+
+    def load_map(self, name):
+        doc = self.maps[name]
+        points = {p['instanceName']: (p['pos']['x'], p['pos']['y']) for p in doc['advancedPointList']}
+        angles = {p['instanceName']: p.get('dir', 0) for p in doc['advancedPointList']}
+        types = {p['instanceName']: p['className'] for p in doc['advancedPointList']}
+        stations = [dict(id=k, x=x, y=y, r=angles[k], type=types[k]) for k, (x, y) in points.items()]
+        tracks, names, reverse = {}, {}, set()
+        for e in doc['advancedCurveList']:
+            pair = (e['startPos']['instanceName'], e['endPos']['instanceName'])
+            check(pair not in tracks and all(k in points for k in pair))
+            tracks[pair] = trajectory(e)
+            names[pair] = e.get('instanceName', '-'.join(pair))
+            if any(
+                prop.get('key') == 'direction' and prop.get('int32Value') == 1
+                for prop in e.get('property', [])
+            ):
+                reverse.add(pair)
+        self.points, self.angles, self.stations, self.types = points, angles, stations, types
+        self.tracks, self.reverse, self.edge_names, self.edges = tracks, reverse, names, set(tracks)
+        self.stock = {k for k in points if types[k] == 'ActionPoint' and k.startswith('P')}
+        self.identity.update(current_map=name, current_map_md5=map_token(doc))
+        self.station, self.loadmap_status, self.reloc_status = '', 1, 0
+        self.equipment.disabled.clear()
 
 
 def scan_png(peer):
@@ -472,8 +580,14 @@ if __name__ == '__main__':
     parser.add_argument('--charge-rate', type=float, default=0.12, help='模拟每秒电量增幅')
     parser.add_argument('--drop-reply', action='store_true')
     parser.add_argument('--accept-log', help='独立记录本进程控制器接单时刻')
+    parser.add_argument('--wire-log', help='按连接记录独立模拟器收到和发出的完整帧，仅用于隔离协议复核')
     parser.add_argument('--drain', type=float, default=0.001)
     parser.add_argument('--start-low', action='store_true', help='每四车第三辆以低电启动')
+    parser.add_argument('--without', type=int, nargs='+', default=[], help='模拟未安装的接口编号')
+    parser.add_argument('--omit', nargs='+', default=[], help='19301 省略字段，主动查询仍保留')
+    parser.add_argument('--push-id', type=int, choices=(19301, 9301), default=19301)
+    parser.add_argument('--draft', choices=('goods', 'shelf'), help='显式选取争议页候选，并指定 4356 的清除对象')
+    parser.add_argument('--legacy-location', action='store_true', help='旧版定位等待 2003 确认')
     args = parser.parse_args()
     if not 0 < args.drain <= 0.004:
         parser.error('模拟每段耗电量无效')
@@ -486,7 +600,16 @@ if __name__ == '__main__':
         for i in range(args.count)
     ]
     audit = open(args.accept_log, 'x', encoding='utf8') if args.accept_log else None
+    trace = open(args.wire_log, 'x', encoding='utf8') if args.wire_log else None
     for station in peers:
+        station.peer.trace_output = trace
+        if args.draft:
+            station.peer.unsupported.clear()
+            station.peer.shape_target = args.draft
+        station.peer.unsupported.update(args.without)
+        station.peer.omit.update(args.omit)
+        station.peer.push_id = args.push_id
+        station.peer.needs_location_confirmation = args.legacy_location
         if args.start_low and int(station.peer.identity['vehicle_id'][1:]) % 4 == 3:
             station.peer.soc = 0.18
         station.peer.drain = args.drain

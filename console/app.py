@@ -285,6 +285,8 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(self.server, 'rk', False):
                 if page[0] == 'field-tasks' or path == '/tasks/fleet':
                     page = ('rk-console', 'tasks', '任务管理', 'RoboKit · '+field.cfg['warehouse'])
+                elif page[0] == 'maps':
+                    page = ('maps','maps','地图管理','管理 SMAP 版本、浏览器预览及 RoboKit 车队载图。')
                 elif page[0] == 'field-ros-debug':
                     page, record_id = find_page('/vehicles', self.server.mode)
             if getattr(self.server, 'robokit_lab', False):
@@ -395,7 +397,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(rk.request(body,received_ns))
                         return
                     if path == '/api/field/map-application':
-                        self.reply(rk.apply(body.get('id')))
+                        self.reply(rk.apply(body.get('id'),reference=body.get('reference',False)))
                         return
                     if path not in ('/api/map-selection','/api/maps') and not re.fullmatch(r'/api/maps/[0-9]+/(edit|archive)',path):
                         raise FieldError('本部署禁止使用其他执行通道',403)

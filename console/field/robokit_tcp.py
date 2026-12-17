@@ -105,7 +105,7 @@ def unpack_body(body, kind):
                 return error
         if not body:
             raise ValueError('二进制响应为空')
-        return body
+        return bytes(body)
     if kind == 13059 and body in (b'True', b'No disabled path.'):
         return body.decode('ascii')
     value = parse_json(body) if body else {}

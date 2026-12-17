@@ -79,7 +79,7 @@ class Registry:
                 record['alias'] = alias.strip()
             elif op == 'connect':
                 require(record and not unit, '车辆未登记或已连接')
-                replacement = Unit(self.catalog[name], self.writable)
+                replacement = Unit(self.catalog[name], self.writable, self.cfg['mode'])
                 record.update(connected=True, enabled=False)
             elif op == 'remove':
                 require(

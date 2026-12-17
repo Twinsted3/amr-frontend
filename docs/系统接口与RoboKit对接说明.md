@@ -1,0 +1,52 @@
+# 服务器与 RoboKit 接口
+
+适用于完整仓库的配置车队。所有示例只使用本机回环和独立运行库。现场控制、设备维护和对外发布仍需另行授权。[启动与复验](../README.md) · [逐项登记表](../console/field/robokit_contract.py) · [端到端用例](../tools/robokit_protocol_trial.py)
+
+## 入口与数据方向
+
+浏览器通过本地 HTTP 访问 `console/app.py --mode field`。服务器以 TCP 客户端连接每台控制器，控制器监听，推送和请求各用自己的通道。配置 `mode=loopback` 时只允许 127.0.0.1，端口按 `base + 标准端口 − 19204` 计算。预览图使用 `base+9`，对应协议定义的 HTTP 9301。浏览器不传 TCP 地址、端口、裸指令或控制器脚本。端口仅开放给本机测试进程。
+
+| HTTP 入口 | 操作与判据 |
+|---|---|
+| GET /api/health | ready 检查线程及库可读，dispatch_ready 还看在线、地图、空闲合格车与阻断状态。具体任务仍须重新校验 |
+| GET /api/state、/api/field/state | 档案与实时业务快照。按车辆 ID 选取 vehicles 中的项。features 为获准功能，interfaces 为扩展组，operations 为具名操作，status_queries 为当帧补查 |
+| GET /api/field/events | 最近 100 条事件，完整历史在本地库。未决时按任务号、车辆、授权和段号复核 |
+| POST /api/field/roster | 提交 op、id 和当前 revision，登记或修改使用 alias 和 profile。陈旧修订拒绝。已获准的备用设备来自 reserve |
+| POST /api/field/controller | vehicle 和 op 必填。查询、申请、释放、扫图、点动、重定位、叉高、软急停等由服务器再次核准。扩展操作见下文 |
+| GET /api/field/scan.png?vehicle=V1 | 仅本次受控扫描期间读取指定车 PNG。没有图像不等于扫描结束 |
+| POST /api/field/map-application | id 为地图库内部版本号。所有车辆核对载图成功才切换。隔离环境可显式传 reference=true，仅用于普通站空载通行，不允许搬运和充电 |
+| POST /api/field/execute-record | 提交草稿 id、kind、revision、map_id；循环作业另传 repeats。工艺字段由服务器按已保存版本转换 |
+| POST /api/field/fleet/tasks | 批次传 map_id 和 orders。重复相同内容不重新发车。同号异单或任一非法行拒绝整批。执行控制按 operation、id 和当前阶段校验 |
+| POST /api/field/fleet/tasks 的线路操作 | close_path / open_path 须提供 map_id、path 和 confirm=true。等待当前授权清场，按 3059 逐车回读。部分切换失败时维持冻结，以原操作重新核对 |
+| 同入口 stop_after | 仅已暂停停稳的普通移动，另传原 grant 与中间段 task_id。3068 截停省略点位动作，须确认取消后续段并核实实际停车点 |
+
+示例订单为 `{"map_id":2,"orders":[{"id":"demo1","type":"move","target":"LM2","priority":0}]}`。替换为当前已核实的图版和合法站点。返回 received 表示已处理请求数。终态和货态从 state 与实际回读核实。搬运用 transport、pickup、target 和 exit，补能用 charge、target 和 exit。车型要求可传 model，预计载荷为 weight_kg。指定车用 robot，不指定时交由调度分配。
+
+## 线协议
+
+16 字节大端头依次为同步字节 5A、版本字节、16 位序号、32 位数据长度、16 位类型和 6 字节内部区。版本 1/2 对应 3.4/3.5 报文。JSON 请求用 ASCII 转义，接收 UTF-8。长度按字节计算。1799 和多语言试验音频的 JSON 路由长度在帧偏移 12–13，后接二进制。常规数据上限 2,000,000 字节，大图等为 16,000,000；HTTP 入站体上限 12,000,000。默认不压缩，显式支持 gzip 和 zlib 的双向或单向组合，压缩前后均检查大小。未支持的方式拒绝。
+
+| 端口 | 主要用途 |
+|---|---|
+| 19204 | 1000 身份、1004–1007 车况、1012 急停、1021/1022 定位载图、1025 扫描、1028 货叉、1050 报警、1060 当前锁、1110 按段状态、1300–1303 地图与路径。该端口也有写操作，不能按端口整体授予读取权限 |
+| 19205 | 2000/2010 限时开环，2002/2003/2004 定位，2022 或已配置的 2025 载图 |
+| 19206 | 3066 直连连续的指定路径，3001/3002 暂停继续，3067 清队列，3068 受控截停，3059 线路开关。3051 只用于已核准的隔离单车试验 |
+| 19207 | 4005/4006 控制权，4009 人工处理后清错，4010/4011 上传下载，4091 全局推送配置。启动不重写全局配置 |
+| 19210 | 6004 软急停，6005 充电继电器，6040/6041 货叉，6100/6101 扫描和 17002 二进制日志 |
+| 19301 | 19301 主动推送及本连接 9300/19300。另链 9301 报文仅按试验配置解释，与 HTTP 端口分开 |
+
+1000 的版本 1、序号 1 空体请求样例为 `5A 01 00 01 00 00 00 00 03 E8 00 00 00 00 00 00`。应答类型 11000，车名 vehicle_id、设备 id、model 和 version 需核实。1060 必须确认本连接端点和昵称；推送及主动查询不一致时停止放行。状态推送时间按带时区的 create_on 校验，接收年龄上限 650 ms，车辆时间与本机偏差须小于 950 ms。缺少压力或称重传布尔值不能判为空载。控制器电量 0–1，距离和叉高为 m，速度 m/s，角度通常 rad，3058 的 rot_degree 为度，称重为 kg。
+
+响应缺省 ret_code 或值为 0 仅说明调用未报告错误。40000 不可用、40001 缺少参数、40002 类型不符、40003 参数非法、40020 控制权异常、40051 地图不存在、40102 设备忙。收到明确拒绝时保留会话。常规请求等待约 0.8 s，大图约 10 s。超时、错序、断线或数据区不合法时终止该通道，重新连接不隐式重发写操作。1110 省略 task_ids 查询最近完成及所有未完成，空数组只查询空集。状态 4、5、6 分别为完成、失败、取消，0、7、404 不能当作清场证明。
+
+## 能力与反馈
+
+在车辆条目中按需填写 interfaces 数组。只填写所需类别。features 缺省使用部署原有许可上限，显式空数组可用于缺能力反例。capacity_kg 上限 2000，min_height 和 max_height 在 0.085–1.60 m 内。firmware 可以绑定明确的版本字符串。配置与库绑定，能力配置不同的试验用独立库。legacy_location 配合 localization 在旧版核对坐标后调用 2003，map_transfer=combined 使用 2025，map_suffix 可设 .smap。现场配置拒绝试验写能力。
+
+具名操作使用 `POST /api/field/controller`。例如在已配置 diagnostics 的本机虚拟车上查询 `{"vehicle":"V1","op":"device","action":"runtime","parameters":{}}`。响应包含 api、sequence 和 result。写入还须传本次唯一 ticket、confirm=true、map_id、清单 revision，清错须附 reason。二进制附件使用 attachment 的 Base64。按[字段校验](../console/field/robokit_devices.py)限制路径、大小、类型和操作范围。状态 acknowledged 只证明收到应答，verified 表示完成规定的本机回读，mismatch 表示回读冲突。设备未决时保留原 ticket，不换号盲发。试验使用合成素材、站点、传感器和无位移的 station_check 预存链，不能推断现场设备实际安装了这些模块。
+
+涉及协议歧义的 4356、1665、1676、4353、6034 只在显式开启对应 draft 组选项时测试。4356 还须选定唯一 shape_target。附加 9301 也须显式选择 push_id。模拟验证仅说明该解释可互通。没有向现场开放这些候选，也不允许在调度中使用安全输入屏蔽、未核实的标零或任意脚本部署。
+
+## 复验
+
+在仓库根运行 `python3 -B tools/robokit_protocol_trial.py runtime/typed-probe-01`。须选择未使用的目录。测试启动本机隔离服务器、独立控制器和能力缺失的对照控制器，保存 HTTP 结果及按连接记录的帧。summary.json 列出实际收到的编号，vectors.json 为首个匹配字节样例，rejections.jsonl 为从受控拒绝配置收到的结果。详见[操作指南](../手动操作指南.md)。完整运行数据留在本地。

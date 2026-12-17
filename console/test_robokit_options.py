@@ -1,0 +1,81 @@
+"""Operation-level tests that do not turn a real address into a local device."""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+
+from field.robokit_capabilities import capabilities
+from field.robokit_contract import RPC
+from field.robokit_devices import encode_device, firmware
+from field.robokit_site import configuration, same_map
+from sim.robokit_wire import CHANNELS
+
+
+class OptionsTest(unittest.TestCase):
+    def test_separate_protocol_registers(self):
+        # Completeness only. The protocol trial also checks actual accepted byte streams.
+        entries = {op: (port, response) for port, table in CHANNELS.items() for op, response in table.items()}
+        self.assertEqual(entries, {op: (spec.channel, spec.reply) for op, spec in RPC.items()})
+        self.assertEqual(len(set(r.name for r in RPC.values())), len(RPC))
+        for blocked in (4130, 4451, 4140, 4200, 6201, 4400):
+            self.assertNotIn(blocked, RPC)
+
+    def test_real_profile_cannot_elevate(self):
+        row = dict(id='unit', device='serial', model='fixture', host='192.0.2.5', base=19204, version=2)
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder) / 'read-only.json'
+
+            def parse(r):
+                file.write_text(
+                    json.dumps(dict(mode='field', warehouse='TEST', vehicles=[r])), encoding='utf8'
+                )
+                return configuration(file)
+
+            profile = capabilities(parse(row)['vehicles'][0], 'field')
+            self.assertEqual(profile.enabled, frozenset())
+            for extra in [
+                dict(features=['multi']),
+                dict(interfaces=['signals']),
+                dict(interfaces=['routes']),
+                dict(interfaces=['draft_shape'], shape_target='shelf'),
+                dict(push_id=9301),
+                dict(max_height=9.5),
+                dict(capacity_kg=True),
+                dict(host='127.0.0.1'),
+            ]:
+                with self.assertRaises(ValueError):
+                    parse(dict(row, **extra))
+            with self.assertRaises(ValueError):
+                capabilities(dict(row, base=24004), 'loopback')
+
+    def test_firmware_and_resource_boundaries(self):
+        self.assertEqual(firmware('v3.4.7.1002'), (3, 4, 7, 1002))
+        self.assertLess(firmware('3.4.7.9'), firmware('3.4.7.1002'))
+        u = SimpleNamespace(row={'shape_target': 'shelf'})
+        for op, message, raw in [
+            (1799, dict(file_path='../maps/a.smap'), 'YXNk'),
+            (1799, dict(file_path='maps/a.py'), 'YXNk'),
+            (1799, dict(file_path='maps/a.smap', type='app'), 'YXNk'),
+            (1800, dict(file_path='C:/app/secret'), None),
+            (6002, [dict(id=0, status=True), dict(id=0, status=False)], None),
+            (6001, dict(id=True, status=True), None),
+            (6049, dict(id=16, data=1), None),
+            (6086, {'4x': {'111': -1}}, None),
+            (4356, dict(object='goods'), None),
+            (4091, dict(interval=100, included_fields=['x']), None),
+            (9300, dict(interval=100, excluded_fields=['fork']), None),
+            (3106, dict(name='go'), None),
+        ]:
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                encode_device(op, message, raw, u)
+        self.assertEqual(encode_device(4356, dict(object='shelf'), None, u), (None, None))
+
+    def test_immutable_map_comparison(self):
+        points = [dict(instanceName='P', x=0.0), dict(instanceName='Q', x=1.0)]
+        doc = dict(advancedPointList=points, unknown=dict(extension=[1, 2, 3]))
+        self.assertTrue(same_map(doc, dict(doc, advancedPointList=points[::-1])))
+        self.assertFalse(same_map(doc, dict(doc, advancedPointList=[points[0]] * 2)))
+        self.assertFalse(same_map(doc, dict(doc, unknown=dict(extension=[3, 2, 1]))))
+        self.assertFalse(same_map(doc, dict(doc, advancedPointList=[dict(points[0], x=False), points[1]])))
+        self.assertFalse(same_map(doc, dict(doc, unknown={})))

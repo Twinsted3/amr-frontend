@@ -1,6 +1,8 @@
 """Controller-side TCP implementation. Does not import the client or dispatch rules."""
 from collections import defaultdict
 import gzip
+import base64
+import threading
 import json
 import select
 import socket
@@ -124,6 +126,7 @@ CHANNELS = {
         6010: 16010,
         6011: 16011,
         6012: 16012,
+        6020: 16020,
         6030: 16030,
         6031: 16031,
         6033: 16033,
@@ -147,6 +150,7 @@ CHANNELS = {
 }
 REPLIES = {op: reply for table in CHANNELS.values() for op, reply in table.items()}
 LIMIT = 16_000_000
+TRACE_LOCK = threading.Lock()
 
 
 def invalid(value):
@@ -196,6 +200,21 @@ def push_options(data):
 
 
 class Handler(socketserver.StreamRequestHandler):
+    def trace(self, direction, packet):
+        peer = self.server.peer
+        output = getattr(peer, 'trace_output', None)
+        if output:
+            row = {
+                'time_ns': time.perf_counter_ns(),
+                'port': self.server.channel,
+                'vehicle': peer.identity['vehicle_id'],
+                'client': self.client_address[1],
+                'direction': direction,
+                'frame': base64.b64encode(packet).decode('ascii'),
+            }
+            with TRACE_LOCK:
+                print(json.dumps(row), file=output, flush=True)
+
     # Avoid reading bytes from the next request into a private buffer before select().
     rbufsize = 0
 
@@ -218,13 +237,16 @@ class Handler(socketserver.StreamRequestHandler):
             body = gzip.compress(body)
         elif codec == 2:
             body = zlib.compress(body)
-        self.wfile.write(
+        packet = (
             struct.pack('>BBHIHHHBB', 90, self.server.version, seq, len(body), op, request, 0, codec, 0)
             + body
         )
+        self.wfile.write(packet)
+        self.trace('tx', packet)
 
     def read_request(self):
-        marker, version, seq, size, op, _, route, codec, _ = struct.unpack('>BBHIHHHBB', self.read_bytes(16))
+        header = self.read_bytes(16)
+        marker, version, seq, size, op, _, route, codec, _ = struct.unpack('>BBHIHHHBB', header)
         limit = LIMIT if op in (1799, 2025, 4010, 6030, 6034) else 2_000_000
         if (
             marker != 90
@@ -234,6 +256,8 @@ class Handler(socketserver.StreamRequestHandler):
         ):
             raise EOFError
         raw = self.read_bytes(size)
+        if getattr(self.server.peer, 'trace_output', None):
+            self.trace('rx', header + raw)
         if codec in (1, 2, 201, 202):
             inflater = zlib.decompressobj(31 if codec % 100 == 1 else 15)
             raw = inflater.decompress(raw, limit + 1)
@@ -266,6 +290,9 @@ class Handler(socketserver.StreamRequestHandler):
             number, op, data, codec = self.read_request()
             if op != 9300:
                 return
+            if 9300 in getattr(peer, 'unsupported', ()):
+                self.send(number, 19300, {'ret_code': 40000}, op, codec)
+                continue
             if not push_options(data) or 'persistent' in data:
                 self.send(number, 19300, {'ret_code': 40003}, op, codec)
                 continue

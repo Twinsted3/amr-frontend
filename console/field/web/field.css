@@ -82,6 +82,8 @@ body[data-mode="field"] {
 .field-map-symbol { display: inline-block; flex: none; width: 9px; height: 9px; }
 .field-map-symbol.ros { background: #15998e; clip-path: polygon(0 0, 100% 50%, 0 100%); }
 .field-map-symbol.tcp { background: #8a58b2; border-radius: 50%; }
+#reference-choice:not([hidden]) { display:inline-flex; align-items:center; gap:6px; margin-top:6px; font-size:13px; font-weight:400; }
+#reference-choice input { width:14px; height:14px; min-height:0; margin:0; accent-color:#409eff; }
 .field-debug-note {
   margin-block: 0 12px;
   padding: 10px 12px;

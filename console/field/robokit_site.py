@@ -11,12 +11,30 @@ import time
 from common.telemetry import now, invalid_constant, finite_float, normalize
 from field.robokit_evidence import load_matches, scan_state, require, stationary, statuses, check_permits
 from field.robokit_tcp import Connection
+from field.robokit_capabilities import OPTION_KEYS, capabilities, validate_device
+from field.robokit_devices import DeviceOperations, extension_names
 from field.robokit_registry import Registry
 from field.site_operations import finite, valid_pose
 
 
 def decode(raw):
     return json.loads(raw, parse_constant=invalid_constant, parse_float=finite_float)
+
+
+def same_map(left, right, key=''):
+    """Compare SMAP values, accepting only order changes in uniquely named collections."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(same_map(left[k], v, k) for k, v in right.items())
+    if isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            return False
+        if key in ('advancedPointList', 'advancedCurveList') and all(
+            isinstance(a, dict) and isinstance(a.get('instanceName'), str) for a in left + right
+        ):
+            a, b = ({row['instanceName']: row for row in items} for items in (left, right))
+            return len(a) == len(left) and len(b) == len(right) and same_map(a, b)
+        return all(same_map(a, b) for a, b in zip(left, right))
+    return (type(left) is type(right) or finite(left) and finite(right)) and left == right
 
 
 def configuration(path):
@@ -82,7 +100,8 @@ def configuration(path):
     addresses, ids, devices = set(), set(), set()
     for r in robots:
         require(
-            isinstance(r, dict) and set(r) == {'id', 'device', 'host', 'base', 'model', 'version'},
+            isinstance(r, dict)
+            and set(r) - OPTION_KEYS == {'id', 'device', 'host', 'base', 'model', 'version'},
             '车辆须填写 id/device/host/base/model/version',
         )
         require(
@@ -93,6 +112,7 @@ def configuration(path):
             '车辆标识无效',
         )
         host = IPv4Address(r['host'])
+        validate_device(r, cfg['mode'] == 'loopback')
         port = r['base']
         require(type(port) is int and type(r['version']) is int and r['version'] in (1, 2), '协议或端口错误')
         if cfg['mode'] == 'loopback':
@@ -133,11 +153,17 @@ QUERY_FIELDS = {
 
 
 class Unit:
-    def __init__(self, row, writable):
+    def __init__(self, row, writable, mode):
         self.row = row
         self.name = row['id']
+        self.caps = capabilities(row, mode)
         self.wire = Connection(
-            lambda p: (row['host'], row['base'] + p - 19204), row['version'], writable, commissioned=True
+            lambda p: (row['host'], row['base'] + p - 19204),
+            row['version'],
+            writable,
+            commissioned=True,
+            groups=self.caps.interfaces,
+            push_id=row.get('push_id', 19301),
         )
         self.serial = threading.RLock()
         self.info = {}
@@ -182,8 +208,7 @@ class Unit:
                 queries.append(code)
                 p[key] = live.get(key, live) if code == 1110 else live
         if queries:
-            require(age + time.monotonic() - started < 0.65 and abs(time.time() - source) < 0.95,
-                    '补查期间推送已过期')
+            require(age + time.monotonic() - started < 0.65 and abs(time.time() - source) < 0.95, '补查期间推送已过期')
         self.queries = queries
         self.stamp, self.resolved = (source, count), p
         return p
@@ -199,6 +224,7 @@ class Unit:
             and info['version'],
             '控制器身份或车型不符',
         )
+        require(info['version'] == self.row.get('firmware', info['version']), '控制器软件版本与配置不符')
         self.info = info
         self.verified = time.monotonic()
         return info
@@ -239,6 +265,10 @@ class Unit:
     def public(self, expected_token=None):
         result = dict(
             id=self.name,
+            features=sorted(self.caps.enabled),
+            interfaces=sorted(self.caps.interfaces),
+            operations=extension_names(self),
+            map_log=dict(count=self.wire.log_count, bytes=self.wire.log_bytes),
             host=self.row['host'],
             version=self.info.get('version'),
             online=False,
@@ -286,12 +316,15 @@ class Unit:
         return result
 
 
-class Commissioning(Registry):
+class Commissioning(Registry, DeviceOperations):
     def __init__(self, dispatch, cfg, enable):
         self.dispatch, self.db, self.cfg = dispatch, dispatch.db, cfg
         self.lab = cfg['mode'] == 'loopback'
         self.writable = enable and cfg.get('write', False)
         self.motion = self.writable and cfg.get('allow_motion', False)
+        self.profiles = {
+            r['id']: capabilities(r, cfg['mode']) for r in cfg['vehicles'] + cfg.get('reserve', [])
+        }
         require(self.lab or not self.motion or len(cfg['vehicles']) == 1, '现场多车运动尚未核定')
         self.lock = threading.RLock()
         self.stop = threading.Event()
@@ -306,6 +339,8 @@ class Commissioning(Registry):
                 """
                 CREATE TABLE IF NOT EXISTS rk_events(seq INTEGER PRIMARY KEY, at TEXT, vehicle TEXT,
                     job TEXT, event TEXT, detail TEXT);
+                CREATE TABLE IF NOT EXISTS rk_device_ops(ticket TEXT PRIMARY KEY,vehicle TEXT,action TEXT,
+                    api INTEGER,at REAL,detail TEXT,state TEXT DEFAULT 'pending',sequence INTEGER);
                 CREATE TABLE IF NOT EXISTS rk_jobs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE,
                     state TEXT, priority INTEGER, body TEXT);
                 CREATE TABLE IF NOT EXISTS rk_intents(
@@ -326,15 +361,26 @@ class Commissioning(Registry):
             self.pending = state.get('rk_pending')
             self.scan = state.get('rk_scan', {})
             self.fork_request = state.get('rk_fork', {})
+            self.device_intent = state.get('rk_device', {})
+            self.closures = state.get('rk_closures', [])
+            self.closure_pending = state.get('rk_path_pending', {})
+            self.reference = state.get('rk_reference', False)
             self.fork_sample = None
             self.tokens = state.get('rk_tokens', {})
             self.geometry = dispatch.map(self.mid) if self.mid else None
             self.doc = dispatch.map(self.mid, raw=True) if self.mid else None
         self.units = {
-            n: Unit(self.catalog[n], self.writable) for n, r in self.roster.items() if r['connected']
+            n: Unit(self.catalog[n], self.writable, cfg['mode'])
+            for n, r in self.roster.items()
+            if r['connected']
         }
         self.pool = ThreadPoolExecutor(max_workers=min(len(self.catalog), 16), thread_name_prefix='rk')
         self.busy = set()
+
+    def supports(self, feature, name=None):
+        if name:
+            return name in self.profiles and feature in self.profiles[name].enabled
+        return any(feature in self.profiles[n].enabled for n in self.roster)
 
     def event(self, name, action, detail='', job=''):
         with self.dispatch.lock, self.db:
@@ -351,6 +397,8 @@ class Commissioning(Registry):
 
     def fence(self):
         require(not self.stop.is_set() and not self.error, self.error or '服务已停止')
+        require(not self.closure_pending, '请先核实全车队禁行表')
+        require(not self.device_intent, '原单车调试未决，按原编号重新核对')
         require(self.writable, '只读部署')
         require(not self.busy and not self.open_jobs(), '请先核对未结束任务')
         require(not self.fork_request, '货叉指令尚未核实，禁止继续操作')
@@ -366,11 +414,14 @@ class Commissioning(Registry):
                     mid = None
             return dict(
                 active_map_id=mid,
+                reference=self.reference,
                 active_map_name=self.geometry['name'] if mid else None,
                 active_warehouse=self.cfg['warehouse'],
                 map_status=dict(
                     state='applied' if mid else 'uncertain' if self.mid or self.pending else 'unapplied',
-                    detail='已核对载图，派单另核定位' if mid else '待载图核对或重新应用',
+                    detail=('已核对参考图，仅限普通站点之间空载通行' if self.reference else '已核对载图，派单另核定位')
+                    if mid
+                    else '待载图核对或重新应用',
                 ),
             )
 
@@ -402,15 +453,22 @@ class Commissioning(Registry):
         identity = u.identify()
         loaded = u.wire.call(1300)
         for data in (identity, loaded):
-            require(data.get('current_map', self.geometry['name']) == self.geometry['name']
-                    and data.get('current_map_md5', self.tokens[u.name]) == self.tokens[u.name],
-                    '身份和载图回读冲突')
+            require(
+                data.get('current_map', self.geometry['name']) == self.geometry['name']
+                and data.get('current_map_md5', self.tokens[u.name]) == self.tokens[u.name],
+                '身份和载图回读冲突',
+            )
         loc = u.wire.call(1021).get('reloc_status')
         status = u.wire.call(1022).get('loadmap_status')
-        require(loaded.get('current_map') == self.geometry['name']
-                and loaded.get('current_map_md5') == self.tokens[u.name]
-                and type(loc) is int and loc == 1 and type(status) is int and status == 1,
-                '控制器载图或定位已变化')
+        require(
+            loaded.get('current_map') == self.geometry['name']
+            and loaded.get('current_map_md5') == self.tokens[u.name]
+            and type(loc) is int
+            and loc == 1
+            and type(status) is int
+            and status == 1,
+            '控制器载图或定位已变化',
+        )
         require(u.owned(u.wire.call(1060)), '失去控制权')
 
     def vehicles(self):
@@ -458,11 +516,14 @@ class Commissioning(Registry):
             maps = call(1300).get('maps')
             require(isinstance(maps, list), '缺少控制器地图清单')
             request = {'map_name': name}
+            combined = name not in maps and u.row.get('map_transfer') == 'combined'
             if name not in maps:
-                call(4010, doc)
-            require(call(4011, request) == doc, '同名地图内容不符，禁止覆盖')
+                call(2025 if combined else 4010, doc)
+            stored = call(4011, request)
+            require(same_map(stored, doc), '同名地图内容不符，禁止覆盖')
             u.guard()
-            call(2022, request)
+            if not combined:
+                call(2022, request)
             end = time.monotonic() + 8
             while time.monotonic() < end:
                 time.sleep(0.1)
@@ -477,6 +538,18 @@ class Commissioning(Registry):
                     or p.get('loadmap_status') != 1
                 ):
                     continue
+                filename = name + u.row.get('map_suffix', '')
+                rows = call(1302, {'map_names': [filename]}).get('map_info')
+                require(
+                    isinstance(rows, list)
+                    and len(rows) == 1
+                    and isinstance(rows[0], dict)
+                    and rows[0].get('name') == filename
+                    and rows[0].get('md5') == token
+                    and isinstance(token, str)
+                    and token.strip(),
+                    '控制器存图与载图版本不一致',
+                )
                 points = {a['instanceName']: a for a in doc['advancedPointList']}
                 stations = call(1301).get('stations')
                 require(isinstance(stations, list) and len(stations) == len(points), '站点数量不一致')
@@ -484,6 +557,7 @@ class Commissioning(Registry):
                     a = points.pop(s['id'], None)
                     require(
                         a
+                        and s.get('type', a['className']) == a['className']
                         and finite(s.get('r'))
                         and all(finite(s.get(k)) for k in ('x', 'y'))
                         and math.dist([s['x'], s['y']], [a['pos']['x'], a['pos']['y']]) < 0.001
@@ -494,13 +568,15 @@ class Commissioning(Registry):
                         ),
                         '站点坐标或朝向不符',
                     )
+                u.identify()
                 require(u.owned(call(1060)), '切图期间失权')
                 return token
             raise ValueError('载图未确认')
 
-    def apply(self, mid):
+    def apply(self, mid, *, reference=False):
         with self.lock:
             self.fence()
+            require(not self.closures, '请先核对和解除当前图版的封路')
             require(len(self.units) == len(self.roster), '请先连接全部已登记车辆')
             require(not self.scan and type(mid) is int, '扫图尚未结束或地图编号错误')
             with self.dispatch.lock:
@@ -508,7 +584,8 @@ class Commissioning(Registry):
                 geo = self.dispatch.map(mid)
                 require(self.dispatch.map_warehouse(mid) == self.cfg['warehouse'], '地图站场不一致')
             require(re.fullmatch('[A-Za-z0-9_-]+', geo['name']), '控制器图名限英文字母、数字、下划线与短横线')
-            self.validate_graph(doc, geo)
+            require(type(reference) is bool and (not reference or self.lab), '参考图通行仅限隔离验证')
+            self.validate_graph(doc, geo, reference=reference)
             self.pending = mid
             self.persist(rk_pending=mid, map_cutover={'old': self.mid, 'target': mid})
             self.event('*', 'map-staged', mid)
@@ -520,8 +597,18 @@ class Commissioning(Registry):
                 except Exception as exc:
                     errors.append(f'{k} {exc}')
             require(not errors, '切图未完成，冻结派单。可重新应用已核对版本。' + ' / '.join(errors[:3]))
-            self.persist(map_id=mid, preview_map_id=mid, rk_tokens=results, rk_pending=None, map_cutover=None)
+            self.persist(
+                map_id=mid,
+                preview_map_id=mid,
+                rk_tokens=results,
+                rk_pending=None,
+                map_cutover=None,
+                rk_reference=reference,
+            )
             self.mid, self.geometry, self.doc, self.tokens, self.pending = mid, geo, doc, results, None
+            self.reference = reference
+            self.graph_id = self.road_map = None
+            self.cache.clear()
             self.event('*', 'map-confirmed', mid)
             return self.map_state()
 
@@ -552,12 +639,13 @@ class Commissioning(Registry):
         # Read after the command. Never retry a write because the feedback timed out.
         soft = {'soft_stop': True, 'soft_reset': False}.get(op)
         seen = None
-        for _ in range(10):
+        for _ in range(16):
             time.sleep(0.055)
             p = u.observe()
             if not (
                 u.owned(p.get('current_lock'))
                 and stationary(p)
+                and (op!='cancel_debug' or p.get('task_status')==6)
                 and (soft is None or p.get('soft_emc') is soft)
             ):
                 seen = None
@@ -595,6 +683,11 @@ class Commissioning(Registry):
                     identity_matches=matches, device=info, lock=call(1060), scan=call(1025), tasks=call(1110)
                 )
             u.identify()
+            if op == 'device':
+                return self.device(u, body)
+            if op == 'verify_device':
+                require(self.writable, '只读部署')
+                return self.verify_device(u, body.get('ticket'))
             if op == 'verify':
                 p = u.observe()
                 return dict(
@@ -686,9 +779,7 @@ class Commissioning(Registry):
                 check_permits(p)
                 u.live_permits(p)
                 if op == 'scan':
-                    require(
-                        not self.scan and not self.pending and scan_state(call(1025)) == 0, '扫图或切图未决'
-                    )
+                    require(not self.scan and not self.pending and scan_state(call(1025)) == 0, '扫图或切图未决')
                     self.scan = {'vehicle': name, 'state': 'starting'}
                     self.persist(rk_scan=self.scan)
                     self.event(name, op)
@@ -726,7 +817,7 @@ class Commissioning(Registry):
                 self.persist(rk_scan=self.scan)
                 return self.scan
             if op == 'jog':
-                require(self.motion and len(self.units) == 1 and not self.pending, '仅开放单车调试')
+                require(self.motion and len(self.roster) == 1 and not self.pending, '仅开放单车调试')
                 p = u.guard(permit=False)
                 check_permits(p)
                 u.live_permits(p)
@@ -759,21 +850,31 @@ class Commissioning(Registry):
                 return call(2010, dict(vx=vx, w=w, duration=250))
             require(not self.scan and not self.pending, '请完成扫图和地图核对')
             if op == 'soft_reset':
-                require(self.lab and body.get('confirm') is True, '现场复位未核准')
+                require(self.supports('reset', name) and body.get('confirm') is True, '复位未核准')
                 u.guard(permit=False)
                 self.event(name, op)
                 call(6004, {'status': False})
                 return self.stop_feedback(u, op)
             if op == 'cancel_debug':
-                require(self.lab and u.debug and idle_queue(call(1110)), '仅取消本会话模拟调试')
+                require(
+                    self.supports('manual_motion', name) and u.debug and idle_queue(call(1110)), '仅取消本会话调试'
+                )
                 nav = call(1020)
                 require(nav.get('task_type') == 7 and nav.get('task_status') == 2, '当前没有调试运动')
                 self.event(name, op)
                 call(3003)
+                result=call(1020)
+                require(result.get('task_type')==7 and result.get('task_status')==6,
+                        '调试终态未确认，禁止重新下发')
+                stopped=self.stop_feedback(u,op)
+                require(stopped['confirmed'],'调试已取消，等待停稳和控制权复核')
                 u.debug = None
-                return call(1020)
+                return dict(result, **stopped)
             if op in ('translate', 'rotate', 'arc'):
-                require(self.lab and self.motion and len(self.units) == 1, '仅限隔离单车调试')
+                require(
+                    self.supports('manual_motion', name) and self.motion and len(self.roster) == 1,
+                    '只允许经核准的单车调试',
+                )
                 p = u.guard()
                 self.verify_map(u, p)
                 value = body.get('amount')
@@ -807,7 +908,9 @@ class Commissioning(Registry):
                     current = call(1028).get('fork_height')
                     require(finite(current), '无法读取当前叉高')
                     height = round(current + (0.05 if op == 'raise' else -0.05), 3)
-                require(self.lab and self.motion and finite(height) and 0.085 <= height <= 1.6, '仅模拟车支持限定高度')
+                require(
+                    self.supports('height', name) and self.motion and u.caps.height(height), '调试未授权或超出车型叉高'
+                )
                 p = u.guard()
                 require(load_matches(p.get('fork')) and load_matches(call(1028)), '调试只允许已确认空载')
                 self.fork_request = dict(vehicle=name, height=height)
@@ -852,8 +955,24 @@ class Commissioning(Registry):
             reply = call(1021)
             current = call(1004)
             actual = [current.get(k) for k in ('x', 'y', 'angle')]
+            if u.row.get('legacy_location') and reply.get('reloc_status') == 2:
+                require(
+                    not args.get('isAuto')
+                    and valid_pose(actual)
+                    and finite(current.get('confidence'))
+                    and 0.8 <= current['confidence'] <= 1
+                    and math.dist(actual[:2], [args['x'], args['y']]) < 0.08
+                    and abs(math.remainder(args['angle'] - actual[2], math.tau)) < 0.1,
+                    '旧版确认定位前须独立核实坐标、朝向与置信度',
+                )
+                self.verify_map(u, u.guard(), loc=False)
+                call(2003)
+                reply = call(1021)
+                current = call(1004)
+                actual = [current.get(k) for k in ('x', 'y', 'angle')]
             ok = (
-                reply.get('reloc_status') == 1
+                type(reply.get('reloc_status')) is int
+                and reply.get('reloc_status') == 1
                 and valid_pose(actual)
                 and finite(current.get('confidence'))
                 and current['confidence'] >= 0.8

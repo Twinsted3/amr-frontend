@@ -208,6 +208,7 @@ class Trial:
         self.start_low = False
         self.drain = 0.001
         self.children = []
+        self.controller_args = []
         self.log = (self.folder / 'process.log').open('wb')
 
     def spawn(self, *args):
@@ -286,6 +287,7 @@ class Trial:
                     '--accept-log',
                     self.folder / f'accepted-{i}.jsonl',
                     *(['--drop-reply'] if self.drop else []),
+                    *self.controller_args,
                 )
                 for i in range(0, self.n, 20)
             ]

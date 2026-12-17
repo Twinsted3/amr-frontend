@@ -104,6 +104,16 @@ class ChannelTests(WireRig):
         self.assertRaises(ValueError, call, 1000, compression=255)
         self.assertEqual(call(1000)['id'], 'DEV-1')
 
+    def test_binary_queries_return_immutable_bytes_and_report_errors(self):
+        call = self.connect()
+        frame_data = call(1105, {'sensors': {'depth_cameras': ['camera']}})
+        self.assertIs(type(frame_data), bytes)
+        self.assertEqual(frame_data, b'\x0a\x06camera')
+        self.assertEqual(call(1513), b'\x08\x01\x10\x01')
+        with self.assertRaises(Rejected) as error:
+            call(1800, dict(type='users', file_path='maps/missing.smap'))
+        self.assertEqual(error.exception.code, 40055)
+
     def test_rejection_does_not_close_lock_and_binary_log_coexists(self):
         call = self.connect()
         call(4005, {'nick_name': 'tester'})

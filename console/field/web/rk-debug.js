@@ -28,6 +28,8 @@
   const include=button(tools,'include','纳入调度');
   button(tools,'status','查询控制器');
   button(tools,'verify','复核车况');
+  const diagnosis=button(tools,'diagnose','运行诊断');
+  const clearErrors=button(tools,'clear_errors','复核后清错');
   tools.append(debugHalt);
   debugHalt.dataset.rk='stop';
   debugHalt.textContent='停止点动';
@@ -148,7 +150,11 @@
       '获取建图结果后，在地图管理中编辑站点和路线。';
     sync.hidden=!ownScan||!['starting','building'].includes(scan.state);
     camera(Boolean(own&&data.preview&&active&&[1,2].includes(v.scan)));
-    nav.textContent=data.simulated?'单次点动 250 ms · 导航'+({0:'空闲',2:'运动中',4:'已结束',5:'异常',6:'已取消'})[v.navigation]:
+    const has=key=>Boolean(v.features?.includes(key));
+    diagnosis.hidden=!v.operations?.includes('runtime');
+    clearErrors.hidden=!v.operations?.includes('clear_errors');
+    if(v.fault)status.textContent+=' · '+v.fault;
+    nav.textContent=has('manual_motion')?'单次点动 250 ms · 导航'+({0:'空闲',2:'运动中',3:'已暂停',4:'已结束',5:'异常',6:'已取消'})[v.navigation]:
       '点动限时 250 ms。定量调试未开放。';
     $('debug-fork-feedback').textContent=Number.isFinite(v.fork?.fork_height)?
       '货叉高度 '+v.fork.fork_height.toFixed(3)+' m'+(data.fork_request?.vehicle===name?' · 等待稳定':''):'货叉高度未上报';
@@ -157,7 +163,7 @@
     $('debug-charge-gauge').style.setProperty('--battery-charge',Number.isFinite(v.soc)?100*v.soc+'%':'0%');
     power.textContent=[v.attached?'桩位已接触':v.attached===false?'未接触桩位':'接触状态未知',
       v.charging?'正在补能':v.charging===false?'未充电':'充电状态未知',task?task.id:'无活动充电单',
-      data.energy_wait?.[name],!data.simulated?'实桩接口未核定':''].filter(Boolean).join(' · ');
+      data.energy_wait?.[name],!has('charge')?'当前未核准自动充电':''].filter(Boolean).join(' · ');
     const reading=snapshot?.vehicles.find(p=>p.vehicle_id===name)?.telemetry?.vehicle;
     for(const [key,attr,unit] of [['voltage','charger_voltage',' V'],['current','charger_current',' A'],
       ['temperature','charger_temperature_c',' °C'],['duration','charge_minutes',' min']])
@@ -174,17 +180,20 @@
           exclude:connected&&r.enabled,include:motionAllowed&&map&&!r.enabled})[op];
       }else if(['status','verify','maps','download'].includes(op)){
         ok=connected&&(op==='status'||v.online)&&(op!=='download'||source.value);
-      }else if(op==='acquire')ok=writable&&v.online&&!own&&!v.owner;
+      }else if(op==='diagnose')ok=v.online&&!diagnosis.hidden;
+      else if(op==='clear_errors')ok=ok&&v.stopped&&v.errors?.length&&!clearErrors.hidden;
+      else if(op==='acquire')ok=writable&&v.online&&!own&&!v.owner;
       else if(op==='scan')ok=ok&&!scan.vehicle;
       else if(op==='finish')ok=ok&&ownScan&&scan.state!=='building';
       else if(op==='result')ok=ok&&ownScan&&scan.state==='building';
       else if(op==='jog')ok=motionAllowed&&(!scan.vehicle||active)&&Object.keys(data.vehicles).length===1;
       else if(['locate','locate_xy','cancel_loc'].includes(op))ok=ok&&map&&!scan.vehicle;
-      else if(op==='charge')ok=motionAllowed&&data.simulated&&map&&r.enabled&&cp.value&&leave.value&&!task;
-      else if(op==='stop_charge')ok=motionAllowed&&data.simulated&&task?.power==='starting'&&v.charging;
-      else if(['raise','lower','fork','translate','rotate','arc','cancel_debug'].includes(op))
-        ok=motionAllowed&&data.simulated&&!scan.vehicle&&(!['translate','rotate','arc'].includes(op)||Object.keys(data.vehicles).length===1);
-      else if(op==='soft_reset')ok=ok&&data.simulated;
+      else if(op==='charge')ok=motionAllowed&&has('charge')&&map&&r.enabled&&cp.value&&leave.value&&!task;
+      else if(op==='stop_charge')ok=motionAllowed&&has('charge')&&task?.power==='starting'&&v.charging;
+      else if(['raise','lower','fork'].includes(op))ok=motionAllowed&&has('height')&&!scan.vehicle;
+      else if(['translate','rotate','arc','cancel_debug'].includes(op))
+        ok=motionAllowed&&has('manual_motion')&&!scan.vehicle&&Object.keys(data.vehicles).length===1;
+      else if(op==='soft_reset')ok=ok&&has('reset');
       b.disabled=pending||!ok;
     }
   }
@@ -232,7 +241,22 @@
       'charge','stop_charge'].includes(op)&&!confirm('确认对 '+alias+'（'+name+'）执行「'+b.textContent+'」？'))return;
     pending=true;revision++;paint();show('等待控制器反馈…');
     try{
-      if(['connect','disconnect','include','exclude'].includes(op)){
+      if(op==='diagnose'){
+        const reports={};
+        for(const action of ['runtime','areas','ownership_history','brake','power_summary']){
+          if(!car().operations?.includes(action))continue;
+          const r=await request('/api/field/controller',{vehicle:name,op:'device',action});
+          reports[action]=r.result;
+        }
+        show(JSON.stringify(reports,null,2));
+      }else if(op==='clear_errors'){
+        const reason=prompt('已人工查明并处理故障后，填写处理记录。操作仅清除 Error 报警。');
+        if(!reason?.trim())return;
+        if(!confirm('确认对 '+name+' 清除故障并重新核实报警？'))return;
+        const answer=await request('/api/field/controller',{vehicle:name,op:'device',action:'clear_errors',
+          reason:reason.trim(),confirm:true,map_id:data.active_map_id,revision:data.roster.revision,ticket:crypto.randomUUID()});
+        show(answer.confirmed?'已回读确认故障清除':'故障仍存在，禁止恢复作业',!answer.confirmed);
+      }else if(['connect','disconnect','include','exclude'].includes(op)){
         await request('/api/field/roster',{op,id:name,revision:data.roster.revision});
         show('车辆清单已更新');
       }else if(['charge','stop_charge'].includes(op)){

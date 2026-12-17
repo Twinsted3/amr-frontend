@@ -12,8 +12,16 @@ import time
 import uuid
 
 from field.operations import TASK_ID
-from field.robokit_roads import Roads
-from field.robokit_evidence import load_matches, scan_state, check_route, check_permits, stationary, statuses, require
+from field.robokit_roads import Roads, RoadOperations
+from field.robokit_evidence import (
+    load_matches,
+    scan_state,
+    check_route,
+    check_permits,
+    stationary,
+    statuses,
+    require,
+)
 from field.robokit_site import Commissioning, idle_queue, finite, now
 from common.maps import shortest_edges
 
@@ -49,7 +57,7 @@ def sweep(edges):
     return zone(points)
 
 
-class RoboKitFleet(Commissioning):
+class RoboKitFleet(Commissioning, RoadOperations):
     def __init__(self, dispatch, cfg, enable=False):
         super().__init__(dispatch, cfg, enable)
         self.cache = {}
@@ -76,15 +84,20 @@ class RoboKitFleet(Commissioning):
         self.worker = threading.Thread(target=self.run, daemon=True, name='robokit-coordinator')
         self.worker.start()
 
-    def validate_graph(self, doc, geo):
+    def validate_graph(self, doc, geo, *, reference=False):
         require(geo['edges'] and not doc.get('advancedLineList'), '需先布站并连接有向曲线')
         types = {p['instanceName']: p['className'] for p in doc['advancedPointList']}
+        require(set(types.values()) <= {'LocationMark', 'ActionPoint', 'ChargePoint'}, '未支持的工位类型')
         directions = {}
         seen = set()
+        names = set()
         for point in doc['advancedPointList']:
             require(finite(point.get('dir', 0)), '站点朝向无效')
         for edge, c in zip(geo['edges'], doc['advancedCurveList']):
             pair = edge['from'], edge['to']
+            name = c.get('instanceName') or '-'.join(pair)
+            require(isinstance(name, str) and name not in names, '线路标识重名或无效')
+            names.add(name)
             require(
                 pair not in seen
                 and edge['length'] <= 500
@@ -113,10 +126,13 @@ class RoboKitFleet(Commissioning):
                 not props.get('movestyle') and c.get('drive_reverse', bool(gear)) is bool(gear),
                 '未核定运动属性，禁止自动应用',
             )
-            if types[pair[1]] == 'ActionPoint' or types[pair[0]] == 'ActionPoint':
+            if not reference and 'ActionPoint' in (types[pair[1]], types[pair[0]]):
                 require(gear == int(types[pair[1]] == 'ActionPoint'), 'AP 需要倒入正出')
             directions[pair] = gear
             seen.add(pair)
+        if reference:
+            require(any(types[a] == types[b] == 'LocationMark' for a, b in directions), '参考图没有直连普通站点')
+            return
         for (a, b), gear in directions.items():
             if types[b] == 'ChargePoint':
                 require((b, a) in directions and directions[b, a] != gear, 'CP 需要方向相反的进出路线')
@@ -156,6 +172,37 @@ class RoboKitFleet(Commissioning):
         ids = [s['task_id'] for s in j['segments']]
         return all(k in ids or v in (4, 5, 6) for k, v in statuses(data).items())
 
+    def qualified(self, name, spec):
+        profile = self.profiles[name]
+        kind = spec.get('type', 'move')
+        work = spec.get('work', {})
+        needed = {
+            'inspection': 'human_work',
+            'maintenance': 'human_work',
+            'transport': 'transport',
+            'charge': 'charge',
+        }.get(kind)
+        if len(self.roster) > 1 and 'multi' not in profile.enabled:
+            return '未核准多车运行'
+        if needed and needed not in profile.enabled:
+            return '未配置业务能力 ' + needed
+        if kind == 'chain' and work and 'chain_options' not in profile.enabled:
+            return '未核准任务链附加动作'
+        if spec.get('model') and self.catalog[name]['model'] != spec['model']:
+            return '车型不匹配'
+        if spec.get('weight_kg', 0) > profile.capacity:
+            return '载荷超限'
+        if kind == 'transport':
+            for field, default in (('lift', 0.22), ('down', 0.085), ('travel', 0.22)):
+                if not profile.height(work.get(field, default)):
+                    return '车型叉高受限'
+        if any(
+            'fork_mid_height' in step and not profile.height(step['fork_mid_height'])
+            for step in work.get('options', [])
+        ):
+            return '任务链叉高超限'
+        return ''
+
     def submit(self, orders, mid, received, *, from_record=False, energy=None):
         require(self.motion and not self.error and not self.stop.is_set(), '未开放任务执行')
         require(
@@ -164,6 +211,7 @@ class RoboKitFleet(Commissioning):
             and type(mid) is int
             and not self.pending
             and not self.scan
+            and not self.device_intent
             and not self.fork_request,
             '请核实当前地图及扫图状态',
         )
@@ -174,11 +222,27 @@ class RoboKitFleet(Commissioning):
                 require(
                     isinstance(spec, dict)
                     and set(spec)
-                    <= {'id', 'robot', 'target', 'priority', 'type', 'pickup', 'exit', 'chain', 'work'},
+                    <= {
+                        'id',
+                        'robot',
+                        'target',
+                        'priority',
+                        'type',
+                        'pickup',
+                        'exit',
+                        'chain',
+                        'work',
+                        'model',
+                        'weight_kg',
+                    },
                     '订单字段无效',
                 )
                 key, robot, dest = spec.get('id'), spec.get('robot'), spec.get('target')
                 kind = spec.get('type', 'move')
+                require(
+                    not self.reference or (kind in ('move', 'chain') and not spec.get('work')),
+                    '参考图只可在普通站点之间空载通行',
+                )
                 require(
                     from_record or ('work' not in spec and 'chain' not in spec and kind != 'chain'),
                     '请从任务链原记录执行',
@@ -194,10 +258,23 @@ class RoboKitFleet(Commissioning):
                     dest in kinds
                     and (
                         kind in ('move', 'chain')
-                        or self.lab
-                        and kind in ('transport', 'charge', 'maintenance', 'inspection')
+                        or kind in ('transport', 'charge', 'maintenance', 'inspection')
+                        and self.supports(
+                            'human_work' if kind in ('maintenance', 'inspection') else kind, robot
+                        )
                     ),
                     '未知目标或未开放的业务',
+                )
+                require(
+                    'model' not in spec or isinstance(spec['model'], str) and 0 < len(spec['model']) <= 64,
+                    '要求车型无效',
+                )
+                require(
+                    'weight_kg' not in spec
+                    or kind == 'transport'
+                    and finite(spec['weight_kg'])
+                    and spec['weight_kg'] > 0,
+                    '预计载荷仅用于搬运且须为正数 kg',
                 )
                 goals = [dest]
                 if kind == 'chain':
@@ -265,7 +342,7 @@ class RoboKitFleet(Commissioning):
         )
         if set(step) == {'source_id', 'id'}:
             return {}
-        require(self.lab, '附加属性仅供隔离验证')
+        require(self.supports('chain_options'), '未授权任务链附加属性')
         opts = {}
         if 'method' in step:
             edge = self.roads().edges[step['source_id'], step['id']]
@@ -343,7 +420,7 @@ class RoboKitFleet(Commissioning):
                     down = b['forkHeight'] if b['forkHeight'] is not None else 0.085
                     travel = record['runHeight'] if record['runHeight'] is not None else lift
                     require(
-                        self.lab
+                        self.supports('transport')
                         and all(finite(h) and 0.085 <= h <= 1.6 for h in (lift, down, travel))
                         and lift > down
                         and travel > down,
@@ -360,7 +437,7 @@ class RoboKitFleet(Commissioning):
                         self.path(record['endPoint'], a['station'])
                 elif record['taskType'] in ('maintenance', 'inspection'):
                     require(
-                        self.lab
+                        self.supports('human_work')
                         and repeats == 1
                         and b['operation'] == 'none'
                         and record['runHeight'] is None
@@ -393,11 +470,52 @@ class RoboKitFleet(Commissioning):
         with self.lock:
             require(self.motion and not self.error and not self.stop.is_set(), '调度未开放')
             op = body.get('operation', 'submit')
+            if op in ('close_path', 'open_path'):
+                return self.change_path(body)
             if op == 'submit':
                 self.submit(body.get('orders'), body.get('map_id'), received_ns)
                 return {'received': len(body['orders'])}
             j = next((j for j in self.open_jobs() if j['id'] == body.get('id')), None)
             require(j and j.get('vehicle') not in self.busy, '任务不存在或发送中')
+            if op == 'stop_after':
+                require(
+                    j['state'] == 'paused'
+                    and j['kind'] == 'move'
+                    and not j.get('cut')
+                    and not j.get('gate')
+                    and not j.get('clearance')
+                    and j['grant'] == body.get('grant')
+                    and self.supports('truncation', j['vehicle']),
+                    '只可截断本授权已停稳的普通调度单',
+                )
+                u = self.units[j['vehicle']]
+                require('routes' in u.caps.interfaces, '未配置按段截停')
+                p = u.guard(idle=False)
+                self.verify_map(u, p)
+                require(
+                    stationary(p) and stationary(u.wire.call(1005)) and load_matches(p['fork']), '截停需要确认停车及空载'
+                )
+                states = self.read_segments(u, j, p)
+                idx = next(
+                    (i for i, s in enumerate(j['segments']) if s['task_id'] == body.get('task_id')), None
+                )
+                require(
+                    idx is not None
+                    and idx < len(states) - 1
+                    and states[idx] in (1, 3)
+                    and 3 in states
+                    and not any(s.get('operation') for s in j['segments']),
+                    '只可选本车未结束的中间移动段',
+                )
+                seg = j['segments'][idx]
+                self.save(
+                    j,
+                    'checking',
+                    '已请求截停，继续保留全段授权',
+                    cut=dict(index=idx, target=seg['id'], task_id=seg['task_id']),
+                )
+                u.wire.call(3068, {'task_id': seg['task_id']})
+                return j
             if op == 'cancel' and j['state'] == 'holding':
                 self.confirm_gate(j)
                 self.save(j, 'cancelled', '已核实等待线停稳，取消未下发的后段', end=now())
@@ -405,7 +523,7 @@ class RoboKitFleet(Commissioning):
             if op == 'receipt':
                 note = body.get('note')
                 require(
-                    self.lab
+                    self.supports('human_work', j.get('vehicle'))
                     and j['kind'] in ('inspection', 'maintenance')
                     and j['state'] == 'awaiting_receipt'
                     and j['grant'] == body.get('grant')
@@ -439,7 +557,7 @@ class RoboKitFleet(Commissioning):
                 return j
             if op == 'stop_charge':
                 require(
-                    self.lab
+                    self.supports('charge', j.get('vehicle'))
                     and j['kind'] == 'charge'
                     and j.get('power') == 'starting'
                     and body.get('robot') == j.get('vehicle'),
@@ -487,7 +605,7 @@ class RoboKitFleet(Commissioning):
         # Build once per map. A reverse reachability test is only a filter, never a grant.
         if self.graph_id != self.mid:
             self.predecessors = {s: [] for s in self.geometry['stations']}
-            for edge in self.geometry['edges']:
+            for edge in self.routing_graph()['edges']:
                 self.predecessors[edge['to']].append(edge['from'])
             self.sources = {}
             self.graph_id = self.mid
@@ -508,7 +626,7 @@ class RoboKitFleet(Commissioning):
     def path(self, a, b):
         key = (self.mid, a, b)
         if key not in self.cache:
-            edges = shortest_edges(self.geometry, a, b)
+            edges = shortest_edges(self.routing_graph(), a, b)
             require(edges and len(edges) <= 64, '空路径或超长路径')
             # Do not run through an intervening workcell as though it were a road.
             types = {p['instanceName']: p['className'] for p in self.doc['advancedPointList']}
@@ -535,7 +653,7 @@ class RoboKitFleet(Commissioning):
         k = j['leg']
         segments = [dict(source_id=a, id=b, task_id=uid()) for a, b in j['legs'][k]]
         if j['kind'] == 'chain' and j['spec'].get('work'):
-            require(self.lab and len(segments) == 1, '附加属性只允许模拟直连段')
+            require(self.supports('chain_options', u.name) and len(segments) == 1, '附加属性只允许已授权直连段')
             segments[0].update(j['spec']['work']['options'][k])
         if j['kind'] == 'transport':
             work = j['spec'].get('work', {})
@@ -567,6 +685,7 @@ class RoboKitFleet(Commissioning):
             j['sender_ns'] = time.perf_counter_ns()
         try:
             with u.serial:
+                require(not self.qualified(u.name, j['spec']), '发送前车辆能力不符')
                 leaving = j['kind'] == 'charge' and j['leg'] == 1
                 p = u.guard(permit=not leaving)
                 if leaving:
@@ -588,6 +707,7 @@ class RoboKitFleet(Commissioning):
                     '主动查询起点或定位不符',
                 )
                 self.verify_active(u)
+                self.verify_roads(u)
                 require(not self.stop.is_set() and not self.error, '服务已冻结')
                 if not j.get('output_ns'):
                     j['checked_ns'] = time.perf_counter_ns()
@@ -652,9 +772,15 @@ class RoboKitFleet(Commissioning):
             require((old not in (4, 5, 6) or old == new) and not (old in (2, 3) and new == 1), '任务进度倒退')
         if not all(check_route(data, segments, states) for data in (p, report)):
             raise AwaitPush('等待推送和逐段队列同步')
-        tail = states[states.count(4) :]
+        visible = states
+        last = -1
+        if j.get('cut'):
+            last = j['cut']['index']
+            require(all(code == 6 for code in states[last + 1 :]), '截停后段尚未确认全部取消')
+            visible = states[: last + 1]
+        tail = visible[visible.count(4) :]
         require(
-            states == [4] * states.count(4) + tail
+            visible == [4] * visible.count(4) + tail
             and (
                 not tail
                 or tail[0] in (1, 2, 3)
@@ -664,7 +790,7 @@ class RoboKitFleet(Commissioning):
             '段状态顺序异常',
         )
         if not tail or tail[0] in (5, 6):
-            if not all(statuses(d).get(ids[-1]) == states[-1] for d in (p, report)):
+            if not all(statuses(d).get(ids[last]) == states[last] for d in (p, report)):
                 raise AwaitPush('等待终态交叉核对')
         return states
 
@@ -754,8 +880,16 @@ class RoboKitFleet(Commissioning):
         if j['kind'] != 'transport':
             require(load_matches(p.get('fork')) and load_matches(u.wire.call(1028)), '终态未核实空载')
         if not all(v == 4 for v in states):
+            if j.get('cut'):
+                limit = j['cut']['index'] + 1
+                require(
+                    states[:limit] == [4] * limit and self.at(p, j['cut']['target']) and idle_queue(p),
+                    '截停位置或前段状态不符，保留原占用',
+                )
+                self.save(j, 'cancelled', '已确认截停并取消后续段', progress=states, end=now())
+                return
             if (
-                self.lab
+                self.supports('transfer', u.name)
                 and 5 in states
                 and not j.get('gate')
                 and not j.get('clearance')
@@ -824,7 +958,11 @@ class RoboKitFleet(Commissioning):
                     finite(f.get('fork_pressure_actual'))
                     and finite(f.get('fork_height'))
                     and abs(f['fork_height'] - expected) < 0.005
-                    and (f['fork_pressure_actual'] > 0 if loaded else f['fork_pressure_actual'] == 0),
+                    and (
+                        0 < f['fork_pressure_actual'] <= u.caps.capacity
+                        if loaded
+                        else f['fork_pressure_actual'] == 0
+                    ),
                     '等待货叉高度和载荷核对',
                 )
         if j['kind'] in ('maintenance', 'inspection') and k == len(j['legs']) - 2 and not j.get('receipt'):
@@ -840,7 +978,7 @@ class RoboKitFleet(Commissioning):
         check_permits(p)
         if j.get('clearance') and k == 0:
             require(
-                self.lab
+                self.supports('holding', u.name)
                 and j['kind'] == 'move'
                 and j['clearance'] == end
                 and idle_queue(p)
@@ -889,7 +1027,7 @@ class RoboKitFleet(Commissioning):
 
     def roads(self):
         if self.road_map != self.mid:
-            self.road_index = Roads(self.geometry, self.doc, sweep)
+            self.road_index = Roads(self.routing_graph(), self.doc, sweep)
             self.road_map = self.mid
         return self.road_index
 
@@ -931,7 +1069,7 @@ class RoboKitFleet(Commissioning):
 
     def holding_pose(self, j, u, p):
         require(
-            self.lab
+            self.supports('holding', u.name)
             and j['kind'] == 'move'
             and j['leg'] == 0
             and len(j['legs']) == 1
@@ -995,6 +1133,8 @@ class RoboKitFleet(Commissioning):
         used = {j['spec']['target'] for j in charge_orders}
         for name in sorted(idle, key=lambda n: (idle[n]['battery_level'], n)):
             p = idle[name]
+            if not self.supports('automatic_charge', name) or not self.supports('charge', name):
+                continue
             if any(j['spec'].get('robot') == name for j in charge_orders):
                 continue
             start = p['current_station']
@@ -1006,6 +1146,7 @@ class RoboKitFleet(Commissioning):
                 if (
                     j['kind'] == 'charge'
                     or j['spec'].get('robot') not in (None, name)
+                    or self.qualified(name, j['spec'])
                     or any(old['vehicle'] == name for old in j.get('retired', []))
                 ):
                     continue
@@ -1062,12 +1203,17 @@ class RoboKitFleet(Commissioning):
             for j in jobs
             if j.get('vehicle') and j['state'] not in ('holding', 'paused', 'awaiting_receipt')
         }
-        stops = self.cfg.get('holding_stations', []) if self.lab else []
+        stops = self.cfg.get('holding_stations', []) if self.supports('holding') else []
         pending = [j for j in jobs if j['state'] == 'queued']
         pending_ids = {j['id'] for j in pending}
         self.conflicts = {key: c for key, c in self.conflicts.items() if key in pending_ids}
         self.energy_wait = {}
-        if self.cfg.get('auto_charge') and self.lab and self.plan_energy(idle, areas, pending):
+        if (
+            not self.reference
+            and self.cfg.get('auto_charge')
+            and self.supports('automatic_charge')
+            and self.plan_energy(idle, areas, pending)
+        ):
             pending = [j for j in self.open_jobs() if j['state'] == 'queued']
         pending.sort(
             key=lambda j: (
@@ -1084,6 +1230,10 @@ class RoboKitFleet(Commissioning):
             for name in [selected] if selected in idle else [] if selected else idle:
                 if any(attempt['vehicle'] == name for attempt in j.get('retired', [])):
                     reason = '该车已因执行失败退出本单'
+                    continue
+                condition = self.qualified(name, spec)
+                if condition:
+                    reason = condition
                     continue
                 p = idle[name]
                 start = p['current_station']
@@ -1114,9 +1264,19 @@ class RoboKitFleet(Commissioning):
                             via=legs[0],
                         )
                     replacement = None
-                    if self.lab and self.cfg.get('reroute', True) and j['kind'] == 'move':
+                    if (
+                        self.supports('detour', name)
+                        and self.cfg.get('reroute', True)
+                        and j['kind'] == 'move'
+                    ):
                         replacement = self.roads().alternative(start, j['goals'][0], areas, name)
-                    if not replacement and stops and j['kind'] == 'move' and set(blockers) <= moving:
+                    if (
+                        not replacement
+                        and stops
+                        and self.supports('holding', name)
+                        and j['kind'] == 'move'
+                        and set(blockers) <= moving
+                    ):
                         prefix = self.roads().approach(legs[0], stops, areas, name)
                         if prefix:
                             replacement = (*prefix, distance)
@@ -1139,7 +1299,7 @@ class RoboKitFleet(Commissioning):
             if gate:
                 require(j['kind'] == 'move' and gate in stops, '非指定等待点')
                 j.update(gate=gate, goals=[gate])
-            elif stops and j['kind'] == 'move' and not detoured:
+            elif stops and self.supports('holding', name) and j['kind'] == 'move' and not detoured:
                 # On the original graph, stop beyond the merge before retiring its approach.
                 # The whole remaining route stays reserved until this intermediate stop is confirmed.
                 cuts = self.cfg.get('clearance_stations', [])
@@ -1166,7 +1326,7 @@ class RoboKitFleet(Commissioning):
             j.update(vehicle=name, start=start, legs=legs, leg=0, grant=uid())
             self.dispatch_leg(j, self.units[name])
         self.cycles = wait_cycles(waits)
-        if self.cycles and self.lab and not self.busy:
+        if self.cycles and all(self.supports('yield', n) for n in self.roster) and not self.busy:
             self.resolve_swap(idle, areas, pending)
 
     def resolve_swap(self, idle, areas, pending):
@@ -1239,7 +1399,14 @@ class RoboKitFleet(Commissioning):
 
     def can_run(self):
         return self.motion and not (
-            self.stop.is_set() or self.error or not self.mid or self.pending or self.scan or self.fork_request
+            self.stop.is_set()
+            or self.error
+            or not self.mid
+            or self.pending
+            or self.scan
+            or self.fork_request
+            or self.device_intent
+            or self.closure_pending
         )
 
     def follow_push(self, waiting):
@@ -1314,7 +1481,13 @@ class RoboKitFleet(Commissioning):
                 for n in self.roster
             }
             can = (
-                self.writable and not self.error and not self.scan and not self.busy and not self.open_jobs()
+                self.writable
+                and not self.error
+                and not self.scan
+                and not self.busy
+                and not self.open_jobs()
+                and not self.device_intent
+                and not self.fork_request
             )
             return dict(
                 **self.map_state(),
@@ -1331,6 +1504,10 @@ class RoboKitFleet(Commissioning):
                 motion=self.motion,
                 scan=self.scan,
                 fork_request=self.fork_request,
+                device_intent=self.device_intent,
+                closed_paths=self.closures,
+                path_pending=self.closure_pending,
+                path_names=list(self.edge_names) if self.mid and self.routing_graph() else [],
                 tasks=jobs,
                 stations=list(self.geometry['stations']) if self.mid else [],
                 capabilities=dict(apply_map=bool(can), apply_map_reason='' if can else '请检查控制权限、扫图和未结任务'),
@@ -1366,6 +1543,8 @@ class RoboKitFleet(Commissioning):
                     and not self.pending
                     and not self.scan
                     and not self.fork_request
+                    and not self.device_intent
+                    and not self.closure_pending
                     and not self.hold
                     and online == len(self.units)
                 ),

@@ -24,8 +24,9 @@ class ProtocolTests(unittest.TestCase):
         segments = [dict(task_id='ours', source_id='A', id='B')]
         for code in (0, 7, 404):
             with self.subTest(code=code):
-                state = dict(task_status_list=[dict(task_id='ours', status=4),
-                                               dict(task_id='other', status=code)])
+                state = dict(
+                    task_status_list=[dict(task_id='ours', status=4), dict(task_id='other', status=code)]
+                )
                 self.assertFalse(check_route(state, segments, [4]))
 
     def test_order_and_current_path(self):
@@ -75,7 +76,7 @@ class SiteTests(unittest.TestCase):
             s.close()
         self.db.db.close()
 
-    def start(self, n=1, write=True, speed=16, drop=False, auto=False):
+    def start(self, n=1, write=True, speed=16, drop=False, auto=False, profiles=None):
         for attempt in range(15):
             self.base = random.randrange(20000, 32000)
             try:
@@ -89,6 +90,8 @@ class SiteTests(unittest.TestCase):
                 if exc.errno not in (errno.EADDRINUSE, 10048) or attempt == 14:
                     raise
         self.cfg = roster(n, self.base)
+        for row, options in zip(self.cfg['vehicles'], profiles or []):
+            row.update(options)
         self.cfg['auto_charge'] = auto
         self.peer = self.peers[0].peer
         self.site = RoboKitFleet(self.db, self.cfg, write)
@@ -136,6 +139,106 @@ class SiteTests(unittest.TestCase):
                 self.op(op)
         self.assertFalse(self.peer.owner)
         self.assertEqual(self.peer.calls[4005], 0)
+
+    def test_legacy_location_and_combined_load_require_opt_in(self):
+        self.start(
+            profiles=[
+                dict(
+                    interfaces=['localization'],
+                    map_transfer='combined',
+                    legacy_location=True,
+                    map_suffix='.smap',
+                )
+            ]
+        )
+        self.peer.needs_location_confirmation = True
+        self.provision()
+        self.assertEqual([self.peer.calls[k] for k in (2025, 4010, 2022, 1302, 2003)], [1, 0, 0, 1, 1])
+        self.submit(dict(id='test', target='B1'))
+        self.task('succeeded')
+
+    def test_partial_closure_recovery_without_reapplying_first_vehicle(self):
+        self.start(n=2, profiles=[dict(interfaces=['routes'])] * 2)
+        self.provision(n=2)
+        self.peers[1].peer.unsupported.add(3059)
+        body = dict(operation='close_path', map_id=self.mid, path='A1-B1', confirm=True)
+        with self.assertRaises(ValueError):
+            self.site.request(body, time.perf_counter_ns())
+        self.assertEqual(self.peer.equipment.disabled, {'A1-B1'})
+        self.assertTrue(self.site.snapshot()['path_pending'])
+        self.site.close()
+        self.site = RoboKitFleet(self.db, self.cfg, True)
+        wait(lambda: self.site.health()['online'] == 2 and all(not x.peer.owner for x in self.peers))
+        self.acquire()
+        self.assertFalse(self.site.health()['dispatch_ready'])
+        self.peers[1].peer.unsupported.remove(3059)
+        calls = self.peer.calls[3059]
+        self.site.request(body, time.perf_counter_ns())
+        self.assertEqual(self.peer.calls[3059] - calls, 2)
+        self.submit(dict(id='test', target='B1', robot='V1'))
+        self.task('queued')
+        time.sleep(0.3)
+        self.assertEqual(self.peer.calls[3066], 0)
+        self.site.request(dict(body, operation='open_path'), time.perf_counter_ns())
+        self.task('succeeded')
+
+    def test_3068_truncation_waits_for_confirmed_stop(self):
+        self.start(profiles=[dict(interfaces=['routes'])], speed=3)
+        self.provision(shared=True)
+        self.submit(dict(id='test', target='B1'))
+        self.task('executing')
+        self.control('pause')
+        paused = self.task('paused')
+        cut = paused['segments'][0]
+        body = dict(operation='stop_after', id='test', grant=paused['grant'], task_id=cut['task_id'])
+        with self.assertRaises(ValueError):
+            self.site.request(dict(body, grant='old'), time.perf_counter_ns())
+        self.site.request(body, time.perf_counter_ns())
+        self.task('paused')
+        self.control('resume')
+        job = self.task('cancelled')
+        self.assertEqual(job['progress'], [4, 6, 6])
+        self.assertEqual(self.peer.station, cut['id'])
+        self.assertEqual(self.peer.calls[3068], 1)
+        self.assertFalse(self.peer.calls[3067])
+
+    def test_capability_rejections_and_model_filter(self):
+        self.start(profiles=[dict(features=[], capacity_kg=750)])
+        self.provision()
+        with self.assertRaises(ValueError):
+            self.op('fork', height=0.2)
+        with self.assertRaises(ValueError):
+            self.op('rotate', amount=10)
+        with self.assertRaises(ValueError):
+            self.submit(dict(id='unsafe', type='charge', target='CP', exit='B1'))
+        self.submit(dict(id='test', model='other-model', target='B1'))
+        time.sleep(0.3)
+        self.assertIn('车型', self.task('queued')['detail'])
+        self.assertFalse(any(self.peer.calls[k] for k in (3066, 3056, 6040, 6005)))
+        self.control('cancel')
+        self.submit(dict(id='permitted', target='B1'))
+        self.task('succeeded', 'permitted')
+
+    def test_stored_map_token_and_station_type_are_checked(self):
+        self.start()
+        original = self.peer.equipment.read
+
+        def wrong(p, op, d):
+            response = original(p, op, d)
+            if op == 1302:
+                response['map_info'][0]['md5'] = 'another'
+            return response
+
+        self.peer.equipment.read = wrong
+        mid = self.add(layout(1))
+        with self.assertRaisesRegex(ValueError, '存图'):
+            self.site.apply(mid)
+        self.assertIsNone(self.site.map_state()['active_map_id'])
+        self.peer.equipment.read = original
+        self.peer.station_rows = lambda: [dict(x, type='ChargePoint') for x in self.peer.stations]
+        with self.assertRaisesRegex(ValueError, '站点'):
+            self.site.apply(mid)
+        self.assertFalse(self.peer.calls[3066])
 
     def test_no_map_scan_and_readback(self):
         self.start()
@@ -400,7 +503,10 @@ class SiteTests(unittest.TestCase):
         push = self.peer.push
         omitted = {'blocked', 'manual_charge', 'current_lock', 'soft_emc', 'warnings', 'slam_status'}
         self.peer.push = lambda: {k: v for k, v in push().items() if k not in omitted}
-        wait(lambda: set(self.site.snapshot()['vehicle']['status_queries']) == {1006, 1007, 1012, 1025, 1050, 1060})
+        wait(
+            lambda: set(self.site.snapshot()['vehicle']['status_queries'])
+            == {1006, 1007, 1012, 1025, 1050, 1060}
+        )
         self.peer.blocked = True
         wait(lambda: not self.site.health()['dispatch_ready'])
         self.submit(dict(id='test', target='B1'))
@@ -413,8 +519,12 @@ class SiteTests(unittest.TestCase):
     def test_clock_and_identity_faults_prevent_control(self):
         self.start()
         push = self.peer.push
-        for override in ({'create_on': None}, {'create_on': '2001-01-01T00:00:00Z'},
-                         {'vehicle_id': 'V2'}, {'ret_code': 40020}):
+        for override in (
+            {'create_on': None},
+            {'create_on': '2001-01-01T00:00:00Z'},
+            {'vehicle_id': 'V2'},
+            {'ret_code': 40020},
+        ):
             self.peer.push = lambda: dict(push(), **override)
             time.sleep(0.22)
             self.assertFalse(self.site.snapshot()['vehicle']['online'])
@@ -446,8 +556,10 @@ class SiteTests(unittest.TestCase):
             time.sleep(0.15)
             with self.assertRaises(ValueError):
                 self.op('scan')
-            self.assertEqual(self.op('cancel_debug')['task_status'], 6)
-            time.sleep(0.15)
+            result=self.op('cancel_debug')
+            self.assertEqual(result['task_status'],6)
+            self.assertTrue(result['confirmed'])
+            self.assertTrue(self.site.snapshot()['vehicle']['stopped'])
         self.assertEqual(self.peer.calls[3003], 3)
         self.assertFalse(self.peer.calls[3066])
 
@@ -524,7 +636,7 @@ class SiteTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.site.preview('V1')
         self.op('scan')
-        wait(lambda: self.site.units['V1'].observe().get('slam_status') == 1)
+        wait(lambda: self.site.units['V1'].observe().get('slam_status') == 2)
         with self.assertRaises(ValueError):
             self.site.preview('V2')
         first = self.site.preview('V1')

@@ -205,7 +205,8 @@
         if(operation!=='execute')return '待执行';
         if(!live.motion||!live.active_map_id||live.error)return '请核对执行权限及图版';
         if(row.bucket==='chain')return '';
-        if(!live.simulated||!['transport','charging','maintenance','inspection'].includes(row.taskType))return '作业回执未核定';
+        const required={transport:'transport',charging:'charge',maintenance:'human_work',inspection:'human_work'}[row.taskType];
+        if(!required||!Object.values(live.vehicles).some(v=>v.features?.includes(required)))return '车队未核准该工艺';
         return row.endPoint && row.endPos ? '' : '需填写目标位置和停靠点';
       }
       if(!live.motion)return '只读部署';
