@@ -1266,6 +1266,44 @@ class SiteTests(unittest.TestCase):
         self.assertIn(['X2', 'Y2'], b['legs'][0])
         self.assertLess(b['output_ns'], a['complete_ns'])
 
+    def test_pair_prices_energy_for_both_requests_before_accepting_a_wait(self):
+        # First measured in the 27th batch. Picking the higher-SOC truck for B1 forces
+        # the other truck to wait at H1. Assigning it to B1 leaves X2-Y2 free for B2.
+        self.traffic(2, 'shift', speed=14)
+        with self.site.lock:
+            self.peer.soc = 0.460
+            self.peers[1].peer.soc = 0.616
+            wait(
+                lambda: self.site.units['V1'].observe()['battery_level'] == 0.460
+                and self.site.units['V2'].observe()['battery_level'] == 0.616
+            )
+            self.submit(dict(id='test', target='B1'), dict(id='second', target='B2'))
+        a, b = self.task('succeeded'), self.task('succeeded', 'second')
+        self.assertEqual((a['vehicle'], b['vehicle']), ('V1', 'V2'))
+        decision = a['selection']['paired']
+        self.assertLess(decision['parallel_score'], decision['serial_score'])
+        self.assertNotIn('gate', b)
+        self.assertEqual(b['conflict']['action'], 'detour')
+        self.assertTrue(self.site.roads().held(a).isdisjoint(self.site.roads().held(b)))
+        self.assertLess(b['output_ns'], a['complete_ns'])
+        self.assertEqual([s.peer.calls[3066] for s in self.peers], [1, 1])
+
+    def test_pair_costs_do_not_reassign_an_urgent_move_for_a_normal_one(self):
+        self.traffic(2, 'shift', speed=14)
+        with self.site.lock:
+            self.peer.soc = 0.460
+            self.peers[1].peer.soc = 0.616
+            wait(
+                lambda: self.site.units['V1'].observe()['battery_level'] == 0.460
+                and self.site.units['V2'].observe()['battery_level'] == 0.616
+            )
+            self.submit(dict(id='test', target='B1', priority=100), dict(id='second', target='B2'))
+        a, b = self.task('succeeded'), self.task('succeeded', 'second')
+        self.assertEqual((a['vehicle'], b['vehicle']), ('V2', 'V1'))
+        self.assertNotIn('paired', a['selection'])
+        self.assertEqual(b['conflict']['action'], 'approach')
+        self.assertGreater(b['crossing_ns'], b['stopped_ns'])
+
     def test_idle_charge_never_moves_to_another_exit_and_remembers_same_map(self):
         self.traffic(1, 'network', speed=16, auto=True)
         self.cfg['idle_forecast'] = True

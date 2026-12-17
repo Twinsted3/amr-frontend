@@ -1774,7 +1774,7 @@ class RoboKitFleet(
             future = None
             if 1 < len(offers) <= 8 and j['kind'] == 'move' and self.policy['mode'] == 'adaptive':
                 best, future = self.protect_next_move(
-                    best, offers, pending[index + 1 : index + 9], idle, areas
+                    j, best, offers, pending[index + 1 : index + 9], idle, areas
                 )
             _, name, start, legs, cells, detoured, plan = best
             j.update(plan)

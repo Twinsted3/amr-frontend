@@ -191,7 +191,30 @@ class Selection:
             queue=queue,
         )
 
-    def protect_next_move(self, best, offers, following, idle, areas):
+    def paired_costs(self, second, best, option, parallel, metrics, idle):
+        """Quote both trucks. A serial estimate is a comparison, never a road grant."""
+        other = option[1]
+        start = idle[other]['current_station']
+        try:
+            later, _, distance = self.route(start, second['goals'])
+        except ValueError:
+            return None
+        base = self.projected(other, second, later, distance)
+        soc = idle[other]['battery_level']
+        if soc < 0.2 + base[2]:
+            return None
+        # The first choice already failed to leave a parallel path. Price one queue wait
+        # plus the shortest route after clearance. Energy is charged to each vehicle once.
+        serial = best[0] + self.bid(second, other, distance, base, soc, True)['score']
+        paired = (
+            option[0]
+            + self.bid(second, best[1], parallel[2], metrics, idle[best[1]]['battery_level'], False)['score']
+        )
+        if paired >= serial:
+            return None
+        return dict(serial_score=round(serial, 6), parallel_score=round(paired, 6))
+
+    def protect_next_move(self, current, best, offers, following, idle, areas):
         # This is a tie-break, not a second grant. The next job still goes through full arbitration.
         if best[5] or any(o[3][-1][-1][1] != best[3][-1][-1][1] for o in offers):
             return best, None
@@ -216,7 +239,14 @@ class Selection:
             started = time.perf_counter_ns()
             for option in sorted(offers, key=lambda row: row[0]):
                 score, owner, _, _, claim, _, _ = option
-                if score > best[0] + self.performance[owner]['occupied_wait_s']:
+                extended = score > best[0] + self.performance[owner]['occupied_wait_s']
+                if extended and not (
+                    len(offers) == 2
+                    and set(peers) == others
+                    and owner != best[1]
+                    and not current.get('urgent')
+                    and current['priority'] == second['priority']
+                ):
                     break
                 trial = {**areas, owner: claim}
                 for name in peers:
@@ -235,16 +265,23 @@ class Selection:
                     if not route:
                         continue
                     legs, cells, cost = route
-                    if (
-                        self.blocking(name, cells, trial)
-                        or idle[name]['battery_level'] < 0.2 + self.projected(name, second, legs, cost)[2]
-                    ):
+                    metrics = self.projected(name, second, legs, cost)
+                    if self.blocking(name, cells, trial) or idle[name]['battery_level'] < 0.2 + metrics[2]:
                         continue
+                    comparison = {}
+                    if extended:
+                        comparison = self.paired_costs(second, best, option, route, metrics, idle)
+                        if not comparison:
+                            continue
                     self.projected_pairs.setdefault(second['id'], started)
                     if owner == best[1]:
                         return best, None
                     return option, dict(
-                        job=second['id'], possible_vehicle=name, previous=best[1], preview_ns=started
+                        job=second['id'],
+                        possible_vehicle=name,
+                        previous=best[1],
+                        preview_ns=started,
+                        **comparison
                     )
             return best, None
         return best, None
