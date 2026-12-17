@@ -410,6 +410,85 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(first['grant'], self.task('succeeded')['grant'])
         self.assertEqual(self.peer.calls[3066], 1)
 
+    def parked_rotation(self, checkpoint=False):
+        from robokit_traffic_trial import rings
+
+        self.start(n=3, speed=16)
+        doc, requests, bays = rings([3], checkpoint=checkpoint)
+        self.site.cfg['yield_stations'] = bays
+        if checkpoint:
+            self.site.cfg.update(holding_stations=['K'], clearance_stations=['K'])
+        self.mid = self.add(doc)
+        self.site.apply(self.mid)
+        for i in range(1, 4):
+            self.op('locate', f'V{i}', station=f'A{i}', map_id=self.mid)
+        wait(lambda: self.site.health()['eligible'] == 3)
+        return requests
+
+    def test_cycle_first_grant_precedes_another_feedback_poll(self):
+        requests = self.parked_rotation()
+        with self.site.lock:
+            self.submit(*requests)
+            self.site.arbitrate(self.site.open_jobs())
+            [case] = self.site.cases.values()
+            self.assertEqual(case['phase'], 'rotating')
+            live = {j['id']: j for j in self.site.open_jobs()}
+            first = live[case['yield_job']]
+            self.assertEqual(first['state'], 'sending')
+            self.assertEqual(first['goals'], [case['plan'][0]['target']])
+            self.assertEqual(first['vehicle'], case['plan'][0]['vehicle'])
+            self.assertTrue(all(live[r['id']]['state'] == 'queued' for r in requests))
+        for req in requests:
+            self.task('succeeded', req['id'], timeout=22)
+        self.assertEqual(sum(s.peer.calls[3066] for s in self.peers), 4)
+
+    def test_yield_grant_keeps_the_configured_clearance_stop(self):
+        requests = self.parked_rotation(checkpoint=True)
+        with self.site.lock:
+            self.submit(*requests)
+            self.site.arbitrate(self.site.open_jobs())
+            [case] = self.site.cases.values()
+            first = next(j for j in self.site.open_jobs() if j['id'] == case['yield_job'])
+            self.assertEqual(first.get('clearance'), 'K')
+            self.assertEqual(first['legs'], [[['A1', 'K']], [['K', 'Y0']]])
+            self.assertEqual([s['id'] for s in first['segments']], ['K'])
+        resolved = self.task('succeeded', first['id'], timeout=12)
+        self.assertEqual([s['leg'] for s in resolved['wire_sends']], [0, 1])
+        for req in requests:
+            self.task('succeeded', req['id'], timeout=22)
+        self.assertEqual(sum(s.peer.calls[3066] for s in self.peers), 5)
+
+    def test_cycle_first_grant_rechecks_other_controller_before_sending(self):
+        requests = self.parked_rotation()
+        unit = self.site.units['V2']
+        original = self.site.cycle_report
+
+        def lose_lock(*args):
+            result = original(*args)
+            with self.peers[1].peer.lock:
+                self.peers[1].peer.owner = None
+            wait(lambda: not unit.owned(unit.observe().get('current_lock')))
+            return result
+
+        with self.site.lock:
+            self.submit(*requests)
+            self.site.cycle_report = lose_lock
+            try:
+                with self.assertRaisesRegex(ValueError, '控制权未确认'):
+                    self.site.arbitrate(self.site.open_jobs())
+            finally:
+                self.site.cycle_report = original
+            [case] = self.site.cases.values()
+            self.assertEqual(case['phase'], 'rotating')
+            waiting = self.site.open_jobs()
+            self.assertEqual(len(waiting), 4)
+            self.assertTrue(all(j['state'] == 'queued' for j in waiting))
+            self.assertEqual(sum(s.peer.calls[3066] for s in self.peers), 0)
+        self.op('acquire', 'V2')
+        for req in requests:
+            self.task('succeeded', req['id'], timeout=22)
+        self.assertEqual(sum(s.peer.calls[3066] for s in self.peers), 4)
+
     def test_cycle_and_safe_cancel(self):
         self.start(n=2, speed=5)
         self.provision(2, True)

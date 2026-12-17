@@ -112,7 +112,6 @@ class Selection:
         return dict(policy=self.policy_view(), detail='已更新待派任务的调度策略，既有授权保持不变')
 
     def prepare_selection(self, pending, jobs, idle):
-        now = time.time()
         self.claims = Counter(selected_vehicle(j) for j in pending if selected_vehicle(j))
         self.priority_text = {}
         self.reasons = {}
@@ -128,6 +127,10 @@ class Selection:
             if self.policy['mode'] == 'classic':
                 self.basis = ['原距离与电量代价，使用现行硬约束']
             self.last_weights = time.monotonic()
+        self.rank_pending(pending, idle)
+
+    def rank_pending(self, pending, idle):
+        now = time.time()
 
         def key(j):
             selected = self.energy_booking.get(j['id']) or selected_vehicle(j)

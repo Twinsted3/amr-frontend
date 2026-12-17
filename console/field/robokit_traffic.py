@@ -358,6 +358,7 @@ class Traffic:
 
     def cycle_report(self, jobs, idle, areas, waits):
         self.flush_conflicts()
+        created = set()
         active = {j['id']: j for j in jobs if j['state'] in ('queued', 'holding')}
         waits = {k: v for k, v in waits.items() if v.get('job') in active and k not in self.cycle_next}
         self.cycles = wait_cycles(waits)
@@ -412,6 +413,8 @@ class Traffic:
             )
             for name in group:
                 self.cycle_next[name] = job_id
+            created.add(job_id)
+        return created
 
     def traffic_history(self):
         with self.dispatch.lock:

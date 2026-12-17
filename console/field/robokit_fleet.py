@@ -1756,6 +1756,38 @@ class RoboKitFleet(
         ):
             pending = [j for j in self.open_jobs() if j['state'] == 'queued']
         self.prepare_selection(pending, jobs, idle)
+        self.grant_pending(pending, idle, areas, moving, stops, waits)
+        created = self.cycle_report(jobs, idle, areas, waits)
+        if created and self.can_run() and not self.deferred_path:
+            self.admit_new_yields(created, moving, stops)
+
+    def admit_new_yields(self, created, moving, stops):
+        # The first parking order is already durable. Do not make it wait for unrelated
+        # controllers to finish their next push cycle. Rebuild the entire occupancy and
+        # all reservations. Only newly created heads may enter this single extra pass.
+        jobs = self.open_jobs()
+        idle, areas = self.occupancy(jobs)
+        self.check_cases(jobs)
+        ready = []
+        for j in jobs:
+            if j['id'] not in created or j['state'] != 'queued':
+                continue
+            case = self.cases.get(j.get('yield_order'))
+            if not case or case['phase'] != 'rotating' or case['yield_job'] != j['id']:
+                continue
+            if not all(n in idle and self.cycle_next.get(n) == j['id'] for n in case['members']):
+                continue
+            step = case['plan'][0]
+            name = step['vehicle']
+            if j['spec'].get('robot') != name or idle[name]['current_station'] != step['start']:
+                continue
+            ready.append(j)
+        if ready:
+            self.rank_pending(ready, idle)
+            self.grant_pending(ready, idle, areas, moving, stops, {})
+            self.flush_conflicts()
+
+    def grant_pending(self, pending, idle, areas, moving, stops, waits):
         batch = []
         self.projected_pairs = {}
         for index, j in enumerate(pending):
@@ -1919,7 +1951,6 @@ class RoboKitFleet(
             j.update(vehicle=name, start=start, legs=legs, leg=0, grant=uid())
             self.dispatch_leg(j, self.units[name], batch)
         self.flush_grants(batch)
-        self.cycle_report(jobs, idle, areas, waits)
 
     def check_jobs(self, jobs):
         waiting = {}

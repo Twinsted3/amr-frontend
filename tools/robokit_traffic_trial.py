@@ -12,7 +12,7 @@ from robokit_geometry import review
 from robokit_incident_trial import channel
 
 
-def rings(groups, sealed=False):
+def rings(groups, sealed=False, *, checkpoint=False):
     layout = Plan('rings')
     jobs = []
     bays = []
@@ -35,17 +35,25 @@ def rings(groups, sealed=False):
         if not sealed:
             bay = 'Y' + str(group)
             layout.point(bay, *polar(math.pi / n, radius + 13))
-            layout.chain(stations[0], bay, stations[1], one_way=True)
+            if checkpoint:
+                assert groups == [3]
+                layout.point('K', 10, 9.5)
+                layout.chain(stations[0], 'K', bay, stations[1], one_way=True)
+            else:
+                layout.chain(stations[0], bay, stations[1], one_way=True)
             bays.append(bay)
         start += n
     return layout.document(), jobs, bays
 
 
 def rotation(t, group_sizes, mode):
-    doc, jobs, bays = rings(group_sizes, mode == 'sealed')
+    checkpoint = mode == 'checkpoint'
+    doc, jobs, bays = rings(group_sizes, mode == 'sealed', checkpoint=checkpoint)
     cfg = roster(t.n, t.base)
     if mode not in ('manual', 'sealed'):
         cfg.update(yield_stations=bays)
+    if checkpoint:
+        cfg.update(holding_stations=['K'], clearance_stations=['K'])
     t.config.write_text(json.dumps(cfg), encoding='utf8')
     with t:
         commission(t, doc)
@@ -111,7 +119,9 @@ def rotation(t, group_sizes, mode):
         assert len(cases) == len(group_sizes)
         assert all(c['phase'] == ('interrupted' if mode == 'manual' else 'resolved') for c in cases)
         report = t.verify()
-        assert report['completed'] == report['accepted'] == sum(group_sizes) + len(group_sizes)
+        assert (
+            report['completed'] == report['accepted'] == sum(group_sizes) + len(group_sizes) + int(checkpoint)
+        )
         samples = review(t.folder)
         assert not samples['violations']
         latencies = []
@@ -119,6 +129,23 @@ def rotation(t, group_sizes, mode):
             if not c.get('yield_job'):
                 continue
             first = t.api('field/fleet/history?id=' + c['yield_job'])['jobs'][0]
+            if checkpoint:
+                assert first['clearance'] == 'K' and first['goals'] == ['K', 'Y0']
+                front, back = first['wire_sends']
+                assert front['grant'] == back['grant'] == first['grant']
+                stopped, parked = [
+                    e for e in t.motion() if e['event'] == 'completed' and e['station'] in ('K', 'Y0')
+                ]
+                assert stopped['vehicle'] == parked['vehicle'] == first['vehicle']
+                assert stopped['task_id'] == front['task_id'] and parked['task_id'] == back['task_id']
+                assert stopped['station'] == 'K' and stopped['vx'] == 0 and stopped['status'] == 4
+                assert (
+                    front['output_ns']
+                    <= stopped['ns']
+                    < back['commit_ns']
+                    <= back['output_ns']
+                    <= parked['ns']
+                )
             latencies.append(
                 dict(
                     id=c['id'],
@@ -323,6 +350,7 @@ if __name__ == '__main__':
         'capacity': [3],
         'chargers': [1],
         'dock-entry': [2],
+        'checkpoint': [3],
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
