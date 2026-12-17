@@ -1,6 +1,7 @@
 """Disposable, full HTTP/TCP trial. No vehicle or server addresses accepted."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -33,6 +34,15 @@ def roster(n, base=24004):
     )
 
 
+def holding_stations(n, scenario):
+    return [
+        f'{label}{i}'
+        for i in range(1, n + 1)
+        if scenario == 'junction' or (i - 1) % 4 < 2
+        for label in ('H', 'J')
+    ]
+
+
 def layout(n, shared=False, bypass=False):
     points, edges = {}, []
 
@@ -53,6 +63,60 @@ def layout(n, shared=False, bypass=False):
                     endPos=dict(instanceName=t, pos=points[t]['pos']),
                 )
             )
+
+    if shared in ('throat', 'cross', 'junction', 'network'):
+        # No parallel lane. H/J are ordinary marked stop lines, not new edges around the bottleneck.
+        for i in range(1, n + 1):
+            group, row = divmod(i - 1, 4)
+            y = group * 160
+            cross = shared in ('cross', 'junction') or shared == 'network' and group % 2
+            if row < 2 or shared == 'junction':
+                if cross:
+                    angle = row * math.pi / (4 if shared == 'junction' else 2)
+                    for label, r in [('A', -20), ('H', -12), ('J', 12), ('B', 20)]:
+                        add(f'{label}{i}', round(r * math.cos(angle), 5), y + round(r * math.sin(angle), 5))
+                    link(f'H{i}', f'J{i}')
+                else:
+                    if not row:
+                        add(f'M{group}', -4, y)
+                        add(f'N{group}', 4, y)
+                        link(f'M{group}', f'N{group}')
+                    for label, x in [('A', -20), ('H', -12), ('J', 12), ('B', 20)]:
+                        add(f'{label}{i}', x, y + (-7 if not row else 7))
+                    link(f'H{i}', f'M{group}')
+                    link(f'N{group}', f'J{i}')
+                link(f'A{i}', f'H{i}')
+                link(f'J{i}', f'B{i}')
+            else:
+                y += 48 if row == 2 else 68
+                add(f'A{i}', -12, y)
+                add(f'B{i}', 12, y)
+                link(f'A{i}', f'B{i}')
+                if row == 2:
+                    for label, x, start in [('P', -12, 'A'), ('D', 12, 'B')]:
+                        add(f'{label}{i}', x, y + 7, 'ActionPoint')
+                        link(f'{start}{i}', f'{label}{i}')
+                else:
+                    add(f'CP{i}', 20, y, 'ChargePoint')
+                    link(f'B{i}', f'CP{i}')
+            if shared == 'network' and row != 3:
+                for side, sign in [('A', -1), ('B', 1)]:
+                    station = f'{side}{i}'
+                    coord = points[station]['pos']
+                    cp = f'CP{side}{i}'
+                    vertical = cross and row == 1
+                    add(
+                        cp,
+                        coord['x'] + (0 if vertical else sign * 8),
+                        coord['y'] + (sign * 8 if vertical else 0),
+                        'ChargePoint',
+                    )
+                    link(station, cp)
+        return dict(
+            header=dict(mapName='traffic', version='1.0.6'),
+            advancedPointList=list(points.values()),
+            advancedCurveList=edges,
+        )
 
     if shared == 'mixed':
         for i in range(1, n + 1):
@@ -141,6 +205,8 @@ class Trial:
         self.config.write_text(json.dumps(roster(n, base)), encoding='utf8')
         self.db = self.folder / 'runtime.db'
         self.charge_rate = 0.12
+        self.start_low = False
+        self.drain = 0.001
         self.children = []
         self.log = (self.folder / 'process.log').open('wb')
 
@@ -214,6 +280,9 @@ class Trial:
                     self.charge_rate,
                     '--speed',
                     self.speed,
+                    '--drain',
+                    self.drain,
+                    *(['--start-low'] if self.start_low else []),
                     '--accept-log',
                     self.folder / f'accepted-{i}.jsonl',
                     *(['--drop-reply'] if self.drop else []),
@@ -346,7 +415,7 @@ def run(t, shared, rounds, auto=False):
 
             def order_at(r, i):
                 order = dict(id=f'o{r}-{i}', target=('A' if r % 2 else 'B') + str(i), robot=f'V{i}')
-                if shared == 'mixed' and not r % 2:
+                if shared in ('mixed', 'throat', 'cross', 'network') and not r % 2:
                     if i % 4 == 3:
                         order.update(type='transport', pickup=f'P{i}', target=f'D{i}', exit=f'B{i}')
                     elif i % 4 == 0:
@@ -422,11 +491,17 @@ if __name__ == '__main__':
     p.add_argument('--drop', action='store_true')
     p.add_argument('--auto', action='store_true')
     p.add_argument('--speed', type=float, default=8.0)
+    p.add_argument('--traffic', choices=('throat', 'cross', 'junction', 'network'))
+    p.add_argument('--whole-route', action='store_true', help='同图全程互斥对照')
     p.add_argument('--bypass', action='store_true', help='混合场景为每组增加可选绕行路线')
     p.add_argument('--stream', action='store_true', help='混合场景分区滚动到单，不等待全场清空')
     p.add_argument('--shortest-only', action='store_true', help='同图仅等待主路的对照')
     args = p.parse_args()
-    if args.stream and (not args.mixed or args.count % 4):
+    if args.traffic and (args.mixed or args.shared or args.bypass):
+        p.error('交通样例不能与其他布局混用')
+    if args.traffic == 'junction' and args.stream:
+        p.error('四向交叉采用整组到单')
+    if args.stream and (not (args.mixed or args.traffic) or args.count % 4):
         p.error('--stream 需要 --mixed 且车辆数是 4 的倍数')
     if args.rounds < 1:
         p.error('轮数须为正')
@@ -437,11 +512,13 @@ if __name__ == '__main__':
     trial.stream = args.stream
     settings = roster(args.count, args.base)
     settings['reroute'] = not args.shortest_only
+    if args.traffic and not args.whole_route:
+        settings['holding_stations'] = holding_stations(args.count, args.traffic)
     trial.config.write_text(json.dumps(settings), encoding='utf8')
     (trial.folder / 'options.json').write_text(json.dumps(vars(args)), encoding='utf8')
     run(
         trial,
-        'mixed' if args.mixed else args.shared,
+        args.traffic or ('mixed' if args.mixed else args.shared),
         args.rounds,
         args.auto,
     )

@@ -15,6 +15,8 @@ class Roads:
         self.transit = {
             p['instanceName'] for p in doc['advancedPointList'] if p['className'] == 'LocationMark'
         }
+        plugs = {p['instanceName'] for p in doc['advancedPointList'] if p['className'] == 'ChargePoint'}
+        self.chargers = [(a, b) for a, b in self.edges if a in plugs and b in self.transit]
         self.zones = {}
 
     def cells(self, a, b):
@@ -43,6 +45,18 @@ class Roads:
                 previous = b
             require(previous == job['goals'][index], '授权目标冲突')
         return area
+
+    def approach(self, edges, stops, areas, vehicle):
+        # Only an explicitly declared stop before the first blocked edge is executable.
+        cells = set()
+        best = None
+        for i, (a, b) in enumerate(edges[:-1], 1):
+            cells.update(self.cells(a, b))
+            if any(n != vehicle and not cells.isdisjoint(zone) for n, zone in areas.items()):
+                break
+            if b in stops and b in self.transit:
+                best = ([edges[:i]], cells.copy())
+        return best
 
     def alternative(self, start, end, areas, vehicle):
         """Search only free directed edges. Never truncate or replace an in-flight list."""

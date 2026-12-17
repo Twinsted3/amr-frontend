@@ -58,6 +58,7 @@ class Controller(Vehicle):
         self.scanning = False
         self.build_at = self.jog_until = 0.0
         self.soc, self.charging, self.attached = 0.85, False, False
+        self.drain = 0.001
         self.fork.update(fork_pressure_actual=0.0, fork_height=0.085)
         self.reverse = set()
         self.tracks = {}
@@ -135,7 +136,7 @@ class Controller(Vehicle):
                 self.history[self.queue[0]['task_id']] = 2
             if 'fork_mid_height' in segment and segment.get('operation') != 'ForkHeight':
                 self.fork['fork_height'] = segment['fork_mid_height']
-            self.soc = max(0, self.soc - 0.001)
+            self.soc = max(0, self.soc - self.drain)
             op = segment.get('operation')
             if op in ('ForkLoad', 'ForkUnload'):
                 self.operations.append((segment['task_id'], op))
@@ -471,7 +472,11 @@ if __name__ == '__main__':
     parser.add_argument('--charge-rate', type=float, default=0.12, help='模拟每秒电量增幅')
     parser.add_argument('--drop-reply', action='store_true')
     parser.add_argument('--accept-log', help='独立记录本进程控制器接单时刻')
+    parser.add_argument('--drain', type=float, default=0.001)
+    parser.add_argument('--start-low', action='store_true', help='每四车第三辆以低电启动')
     args = parser.parse_args()
+    if not 0 < args.drain <= 0.004:
+        parser.error('模拟每段耗电量无效')
     if not 1 <= args.count <= 100:
         parser.error('车辆数须为 1 至 100')
     if not 0 < args.charge_rate <= 1:
@@ -482,6 +487,9 @@ if __name__ == '__main__':
     ]
     audit = open(args.accept_log, 'x', encoding='utf8') if args.accept_log else None
     for station in peers:
+        if args.start_low and int(station.peer.identity['vehicle_id'][1:]) % 4 == 3:
+            station.peer.soc = 0.18
+        station.peer.drain = args.drain
         station.peer.audit = audit
         station.peer.charge_rate = args.charge_rate
     print(f'{len(peers)} controllers ready on loopback', flush=True)

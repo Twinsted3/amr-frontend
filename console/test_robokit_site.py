@@ -621,3 +621,84 @@ class SiteTests(unittest.TestCase):
         self.assertFalse(self.peer.load)
         self.assertEqual(self.peer.calls[3066], 1)
         self.assertFalse(self.peer.calls[3051])
+
+    def traffic(self, n, scene='throat', speed=6, auto=False):
+        from robokit_trial import holding_stations
+
+        self.start(n=n, speed=speed, drop=True, auto=auto)
+        self.cfg['holding_stations'] = holding_stations(n, scene)
+        self.provision(n, scene)
+
+    def test_gate_restart_preserves_unsent_suffix(self):
+        self.traffic(2)
+        self.submit(dict(id='test', robot='V1', target='B1'), dict(id='next', robot='V2', target='B2'))
+        self.task('executing')
+        self.control('pause')
+        self.task('paused')
+        held = self.task('holding', 'next')
+        self.assertEqual(held['goals'], ['H2'])
+        self.assertEqual(self.peers[1].peer.calls[3066], 1)
+        self.site.close()
+        self.site = RoboKitFleet(self.db, self.cfg, True)
+        wait(lambda: self.site.health()['online'] == 2 and all(not p.peer.owner for p in self.peers))
+        self.acquire()
+        self.task('paused')
+        self.task('holding', 'next')
+        self.control('resume')
+        first = self.task('succeeded')
+        next_job = self.task('succeeded', 'next', 18)
+        self.assertEqual(held['grant'], next_job['grant'])
+        self.assertEqual(held['segments'], next_job['completed_legs'][0])
+        self.assertGreater(next_job['crossing_ns'], first['complete_ns'])
+        self.assertEqual([p.peer.calls[3066] for p in self.peers], [1, 2])
+
+    def test_gate_rejects_missing_history_and_releases_after_cancel(self):
+        self.traffic(2)
+        self.submit(dict(id='test', robot='V1', target='B1'), dict(id='next', robot='V2', target='B2'))
+        self.task('executing')
+        self.control('pause')
+        self.task('paused')
+        h = self.task('holding', 'next')
+        peer = self.peers[1].peer
+        request = dict(id='next', operation='cancel')
+        wire = self.site.units['V2'].wire
+        rpc = wire.call
+
+        def missing(kind, *args, **kw):
+            if kind == 1110 and args:
+                return dict(task_status_package=dict(task_status_list=[]))
+            return rpc(kind, *args, **kw)
+
+        wire.call = missing
+        with self.assertRaises(ValueError):
+            self.site.request(request, time.perf_counter_ns())
+        self.assertEqual(self.task('holding', 'next')['grant'], h['grant'])
+        wire.call = rpc
+        self.site.request(request, time.perf_counter_ns())
+        self.task('cancelled', 'next')
+        self.assertEqual(peer.calls[3066], 1)
+        self.assertEqual(peer.station, 'H2')
+
+    def test_four_way_crossing_has_one_admission_at_a_time(self):
+        self.traffic(4, 'junction', speed=18)
+        self.submit(*[dict(id=f'x{i}', robot=f'V{i}', target=f'B{i}') for i in range(1, 5)])
+        rows = [self.task('succeeded', f'x{i}', 20) for i in range(1, 5)]
+        for earlier, later in zip(rows, rows[1:]):
+            self.assertGreater(later['crossing_ns'], earlier['complete_ns'])
+            self.assertLess(later['stopped_ns'], later['crossing_ns'])
+        self.assertEqual([p.peer.calls[3066] for p in self.peers], [1, 2, 2, 2])
+
+    def test_predictive_charge_returns_to_work(self):
+        self.traffic(1, 'network', speed=16, auto=True)
+        with self.peer.lock:
+            self.peer.soc = 0.21
+            self.peer.charge_rate = 0.5
+        wait(lambda: self.site.units['V1'].observe()['battery_level'] == 0.21)
+        self.submit(dict(id='test', target='B1', robot='V1'))
+        task = self.task('succeeded', timeout=18)
+        energy = next(j for j in self.site.snapshot()['tasks'] if j.get('energy'))
+        self.assertEqual(energy['energy']['reason'], 'forecast')
+        self.assertEqual(energy['goals'], ['CPA1', 'A1'])
+        self.assertGreater(task['commit_ns'], energy['complete_ns'])
+        self.assertEqual(self.peer.calls[6005], 2)
+        self.assertFalse(self.peer.attached)

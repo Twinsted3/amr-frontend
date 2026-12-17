@@ -32,6 +32,7 @@ def configuration(path):
             'allow_motion',
             'auto_charge',
             'yield_stations',
+            'holding_stations',
             'reserve',
             'scan_preview',
             'reroute',
@@ -55,6 +56,14 @@ def configuration(path):
         and all(isinstance(b, str) and b for b in bays)
         and (not bays or cfg['mode'] == 'loopback'),
         '仅隔离验证允许使用指定让行点',
+    )
+    stops = cfg.get('holding_stations', [])
+    require(
+        isinstance(stops, list)
+        and all(isinstance(s, str) and s for s in stops)
+        and len(set(stops)) == len(stops)
+        and (not stops or cfg['mode'] == 'loopback'),
+        '等待线必须是隔离演练指定的不重复普通站点',
     )
     robots = cfg.get('vehicles')
     require(isinstance(robots, list) and 1 <= len(robots) <= 100, '配置 1 至 100 台车')
@@ -248,6 +257,8 @@ class Commissioning(Registry):
                     grant_id TEXT NOT NULL, leg INTEGER NOT NULL, job TEXT NOT NULL, vehicle TEXT NOT NULL,
                     map_id INTEGER NOT NULL, segments TEXT NOT NULL, PRIMARY KEY(grant_id,leg));
                 CREATE INDEX IF NOT EXISTS rk_open ON rk_jobs(state,priority DESC,seq);
+                CREATE INDEX IF NOT EXISTS rk_active_seq ON rk_jobs(seq)
+                    WHERE state NOT IN ('cancelled','succeeded','failed','rejected');
             """
             )
             state = dispatch.state()

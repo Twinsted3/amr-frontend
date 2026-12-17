@@ -32,12 +32,41 @@ def audit(folder):
     options = read('options.json')
     batches = read('arrivals.json')
     requested = [job for batch in batches for job in batch['orders']]
-    expected = {f'o{r}-{i}' for r in range(options['rounds']) for i in range(1, options['count'] + 1)}
+    if options.get('seconds'):
+        window = read('window.json')
+        require(
+            window['closed_ns'] - window['begin_ns'] >= options['seconds'] * 1e9
+            and window['drained_ns'] >= window['closed_ns'],
+            'incomplete elapsed time',
+        )
+        rounds = window['rounds_by_vehicle']
+        require(
+            set(rounds) == {str(i) for i in range(1, options['count'] + 1)} and min(rounds.values()) >= 1,
+            'fleet incomplete',
+        )
+        expected = {f'o{r}-{i}' for i, count in rounds.items() for r in range(count)}
+        require(
+            [json.loads(s) for s in (folder / 'batches.jsonl').read_text(encoding='utf8').splitlines()]
+            == batches,
+            'request evidence inconsistent',
+        )
+    else:
+        expected = {f'o{r}-{i}' for r in range(options['rounds']) for i in range(1, options['count'] + 1)}
     require(expected and len(requested) == len(expected) and set(requested) == expected, 'HTTP order list')
     # Do not trust result.json or timings.json to certify themselves.
     with closing(sqlite3.connect((folder / 'runtime.db').resolve().as_uri() + '?mode=ro', uri=True)) as db:
         jobs = {key: json.loads(body) for key, body in db.execute('SELECT id,body FROM rk_jobs')}
-        require(set(jobs) == expected, 'database order list')
+        automatic = {
+            k
+            for k, j in jobs.items()
+            if options.get('seconds')
+            and k.startswith('energy-')
+            and j['kind'] == 'charge'
+            and j.get('energy')
+        }
+        require(set(jobs) == expected | automatic, 'database order list')
+        if options.get('start_low'):
+            require(len(automatic) >= options['count'] // 4, 'missing initial energy jobs')
         intents = {}
         ids = set()
         for job, grant, leg, vehicle, mid, body in db.execute(
@@ -67,6 +96,10 @@ def audit(folder):
     metrics = defaultdict(list)
     conflicts = defaultdict(list)
     incidents = set()
+    crossings = defaultdict(list)
+    gate_wait = []
+    energy = defaultdict(list)
+    business = defaultdict(list)
     for key, j in jobs.items():
         require(j['id'] == key and j['state'] == 'succeeded', key + ' incomplete')
         start = j['received_ns']
@@ -83,6 +116,25 @@ def audit(folder):
             )
             require(last <= event['accepted_ns'] <= finished, key + ' controller event order')
             last = event['accepted_ns']
+            if options.get('traffic') and any(
+                (a.startswith('H') and b.startswith('J'))
+                or (a.startswith('J') and b.startswith('H'))
+                or (a.startswith('M') and b.startswith('N'))
+                or (a.startswith('N') and b.startswith('M'))
+                for a, b in j['legs'][leg]
+            ):
+                crossings[(int(name[1:]) - 1) // 4].append((last, finished, key))
+        if j.get('gate'):
+            require(
+                len(j['legs']) == 2
+                and j['goals'] == [j['gate'], j['spec']['target']]
+                and j['legs'][0][-1][1] == j['legs'][1][0][0] == j['gate']
+                and j['output_ns'] <= j['stopped_ns'] <= j['crossing_ns'] <= last,
+                key + ' unverified stop line',
+            )
+            gate_wait.append(j['crossing_ns'] - j['stopped_ns'])
+        if options.get('traffic'):
+            require(j['goals'][-1] == j['spec'].get('exit', j['spec']['target']), key + ' wrong destination')
         require(intents[key, 0][1][0] == j['command'], key + ' wrong first command')
         peer = received[j['command']]['accepted_ns']
         for k in ('planned_ns', 'commit_ns', 'output_ns', 'complete_ns'):
@@ -90,6 +142,9 @@ def audit(folder):
         metrics['accepted'].append(peer - start)
         # sendall() may return to Python after the peer process has already enqueued.
         metrics['peer_minus_output'].append(peer - j['output_ns'])
+        group = energy if key in automatic else business
+        group['output'].append(j['output_ns'] - start)
+        group['completion'].append(finished - start)
         incident = j.get('conflict')
         if incident:
             require(
@@ -101,7 +156,16 @@ def audit(folder):
             if incident['action'] == 'detour':
                 require(j['legs'][0] != incident['via'], key + ' unchanged detour')
             conflicts[incident['action']].append(j['output_ns'] - incident['detected_ns'])
+    for rows in crossings.values():
+        rows.sort()
+        for first, second in zip(rows, rows[1:]):
+            require(first[1] <= second[0], f'overlap {first[2]} and {second[2]}')
     return dict(
+        verified_crossings=sum(len(r) for r in crossings.values()),
+        gate_wait_ms=distribution(gate_wait),
+        automatic=len(automatic),
+        business_ms={k: distribution(v, 1000 if k == 'output' else None) for k, v in business.items()},
+        automatic_ms={k: distribution(v, 1000 if k == 'output' else None) for k, v in energy.items()},
         orders=len(jobs),
         batches=len(batches),
         overlapping_batches=sum(b['prior_open'] > 0 for b in batches),

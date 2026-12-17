@@ -15,7 +15,7 @@
     $('rk-link').href = '/vehicles';
     $('rk-link').textContent = '车辆管理';
   }
-  const labels = {awaiting_receipt:'待人工确认',queued:'排队中',sending:'发送中',checking:'核对中',executing:'执行中',charging:'补能中',
+  const labels = {holding:'等待通行',awaiting_receipt:'待人工确认',queued:'排队中',sending:'发送中',checking:'核对中',executing:'执行中',charging:'补能中',
     unknown:'待核对',paused:'已暂停',cancelling:'取消中',cancelled:'已取消',failed:'失败',succeeded:'已完成',rejected:'拒绝'};
   const newId = () => 'RK-' + crypto.randomUUID().slice(0,12);
   $('rk-id').value = newId();
@@ -34,6 +34,7 @@
   $('rk-kind').onchange=kind;
   function buttons(job){
     const ops=[];
+    if(job.state==='holding')ops.push('cancel');
     if(job.state==='queued') ops.push(job.priority===100?'normal':'urgent','cancel');
     if(job.state==='executing'||job.state==='paused'){
       ops.push(job.state==='paused'?'resume':'pause');
@@ -228,7 +229,7 @@
     $('rk-nav').textContent=({0:'空闲',2:'运动中',4:'已结束',5:'异常',6:'已取消'})[car.navigation]||'待核对';
     $('rk-lock').textContent=car.owned?'已持有控制权':car.owner?'其他控制方 '+car.owner:'未持有控制权';
     $('rk-map').textContent=state.active_map_name||'未确认生效地图';
-    $('rk-hold').textContent=state.error||(state.fork_request?.vehicle?'等待 '+state.fork_request.vehicle+' 货叉稳定反馈':'')||(!state.writable?'只读部署':state.hold||
+    $('rk-hold').textContent=state.error||(state.fork_request?.vehicle?'等待 '+state.fork_request.vehicle+' 货叉稳定反馈':'')||(!state.writable?'只读部署':state.hold||state.energy_wait?.[car.id]||
       (state.cycles.length?'互等，保留占用 '+JSON.stringify(state.cycles):''));
     document.querySelector('[data-op=scan_sync]').hidden=state.scan.vehicle!==car.id||!['starting','building'].includes(state.scan.state);
     $('rk-scan').textContent=state.scan.vehicle ?
@@ -240,7 +241,7 @@
       c.fork?.fork_height,c.fault||(c.emergency||c.soft?'急停':c.blocked?'阻挡':c.errors?.length?'报警':'—')]
       .map(v=>'<td>'+escape(v)+'</td>').join('')+'</tr>')));
     setMarkup($('rk-jobs'),table(['订单','车辆','途经站点','状态','详情','操作'],state.tasks.map(j=>
-      '<tr data-order="'+escape(j.id)+'">'+[j.id,j.vehicle||j.spec.robot||'自动',j.goals.join(' → '),
+      '<tr data-order="'+escape(j.id)+'">'+[j.id,j.vehicle||j.spec.robot||'自动',(j.gate&&j.leg===0?[j.gate,j.spec.target]:j.goals).join(' → '),
        labels[j.state]+(j.spec.work?.repeats>1?' · '+(j.rounds_done||0)+'/'+j.spec.work.repeats:''),j.detail||'—'].map(v=>'<td>'+escape(v)+'</td>').join('')+'<td>'+buttons(j)+'</td></tr>')));
     for(const option of $('rk-kind').options)option.disabled=!state.simulated&&option.value!=='move';
     $('rk-submit').disabled=pending||!state.motion||!state.active_map_id||!!state.error;

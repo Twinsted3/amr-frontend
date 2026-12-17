@@ -11,7 +11,7 @@
   };
   const priorities = {low: '低', medium: '中', high: '高'};
   const groups = {
-    awaiting_receipt:['paused','待人工确认'],queued:['pending','待分配'], sending:['running','发送中'], checking:['running','核对中'],
+    holding:['paused','等待通行'],awaiting_receipt:['paused','待人工确认'],queued:['pending','待分配'], sending:['running','发送中'], checking:['running','核对中'],
     paused:['paused','已暂停'], charging:['running','充电中'],
     draft: ['pending', '待执行'], QUEUED: ['pending', '待分配'],
     accepting: ['running', '等待接单'], accepted: ['running', '已接单'], executing: ['running', '执行中'],
@@ -211,7 +211,7 @@
       if(!live.motion)return '只读部署';
       if(operation==='receipt'&&row.state==='awaiting_receipt')return '';
       if(operation==='pause'&&row.state==='executing'||operation==='resume'&&row.state==='paused')return '';
-      if(operation==='cancel'&&(row.state==='queued'||['executing','paused'].includes(row.state)&&
+      if(operation==='cancel'&&(['queued','holding'].includes(row.state)||['executing','paused'].includes(row.state)&&
            ['move','chain'].includes(row.kind)&&row.segments?.at(-1)?.operation!=='ForkHeight')) return '';
       return '当前状态不允许该操作';
     }
