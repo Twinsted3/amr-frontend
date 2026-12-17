@@ -14,7 +14,7 @@ from collections import Counter, deque
 
 from field.operations import TASK_ID
 from field.task_records import TABLES as CAS_TABLES, UUID as CAS_UUID
-from field.robokit_roads import Roads, RoadOperations
+from field.robokit_roads import CellMask, Roads, RoadOperations
 from field.robokit_recovery import Recovery, missing_suffix
 from field.robokit_orders import OrderOperations, EMPTY
 from field.robokit_cargo import CargoOperations, cargo_leg, needs_load, selected_vehicle
@@ -795,21 +795,19 @@ class RoboKitFleet(
             require(all(e['to'] in roads.transit for e in edges[:-1]), '路径穿过其他作业点')
             if len(self.cache) >= 1024:
                 self.cache.clear()
-            area = set()
-            for e in edges:
-                area.update(roads.cells(e['from'], e['to']))
+            area = CellMask.combine(roads.cells(e['from'], e['to']) for e in edges)
             self.cache[key] = (edges, area, sum(e['length'] for e in edges))
         return self.cache[key]
 
     def route(self, start, goals):
-        legs, cells, cost = [], set(), 0
+        legs, cells, cost = [], [], 0
         for end in goals:
             edges, area, distance = self.path(start, end)
             legs.append([(e['from'], e['to']) for e in edges])
-            cells.update(area)
+            cells.append(area)
             cost += distance
             start = end
-        return legs, cells, cost
+        return legs, CellMask.combine(cells), cost
 
     def dispatch_leg(self, j, u, batch=None):
         k = j['leg']
@@ -1324,7 +1322,7 @@ class RoboKitFleet(
                     and idle_queue(p),
                     name + ' 未在已核实停车点清场',
                 )
-                cells = zone([(p['x'], p['y'])])
+                cells = CellMask(zone([(p['x'], p['y'])]))
                 try:
                     check_permits(p)
                     require(scan_state(p) == 0 and load_matches(p.get('fork')), '未核实空载')

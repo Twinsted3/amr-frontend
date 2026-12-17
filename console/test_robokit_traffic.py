@@ -33,6 +33,27 @@ class EvidenceTests(unittest.TestCase):
             points.append(path[-1])
             self.assertEqual(sweep([dict(points=path)]), zone(points))
 
+    def test_exact_occupancy_and_broad_phase_agree_on_intersections_and_boundaries(self):
+        from field.robokit_roads import CellMask
+
+        rng = random.Random(3794)
+        samples = [set(), {(-2, 0), (0, 0)}, {(0, 0), (1, 0)}, {(-4, 0), (4, 0)}, {(0, 4), (0, -4)}]
+        samples.extend(
+            {(rng.randint(-12, 12), rng.randint(-9, 9)) for _ in range(rng.randrange(50))} for _ in range(95)
+        )
+        masks = [CellMask(sample) for sample in samples]
+        for i, mask in enumerate(masks):
+            parts = masks[max(0, i - 3) : i + 1]
+            expected = set().union(*samples[max(0, i - 3) : i + 1])
+            combo = CellMask.combine(parts)
+            self.assertEqual(expected, combo)
+            self.assertEqual(CellMask.combine([expected]), combo)
+            for n, other in enumerate(masks):
+                self.assertEqual(mask.isdisjoint(other), samples[i].isdisjoint(samples[n]))
+                self.assertEqual(combo.isdisjoint(other), expected.isdisjoint(samples[n]))
+                self.assertEqual(other.isdisjoint(combo), samples[n].isdisjoint(expected))
+        self.assertEqual(CellMask.combine([]), set())
+
     def test_shortest_valid_path_avoids_shorter_intervening_ap(self):
         from common.maps import shortest_edges
         from field.robokit_roads import Roads

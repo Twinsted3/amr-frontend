@@ -4,6 +4,43 @@ import math
 from field.robokit_evidence import require
 
 
+class CellMask(frozenset):
+    """Immutable raster. Strict rectangle separation is sufficient, never necessary."""
+
+    __slots__ = ('bounds',)
+
+    def __new__(cls, cells=()):
+        mask = super().__new__(cls, cells)
+        if mask:
+            xs, ys = zip(*mask)
+            mask.bounds = (min(xs), max(xs), min(ys), max(ys))
+        else:
+            mask.bounds = None
+        return mask
+
+    @classmethod
+    def combine(cls, parts):
+        nonempty = [part for part in parts if part]
+        if not nonempty:
+            return cls()
+        if not all(isinstance(a, cls) for a in nonempty):
+            return cls(set().union(*nonempty))
+        if len(nonempty) == 1:
+            return nonempty[0]
+        obj = frozenset.__new__(cls, frozenset().union(*nonempty))
+        left, right, bottom, top = zip(*(v.bounds for v in nonempty))
+        obj.bounds = (min(left), max(right), min(bottom), max(top))
+        return obj
+
+    def isdisjoint(self, other):
+        if type(other) is CellMask and self.bounds and other.bounds:
+            l, r, b, t = self.bounds
+            x, y, u, v = other.bounds
+            if r < x or y < l or t < u or v < b:
+                return True
+        return super().isdisjoint(other)
+
+
 class Roads:
     def __init__(self, geo, doc, raster):
         self.raster = raster
@@ -21,6 +58,8 @@ class Roads:
         plugs = {p['instanceName'] for p in doc['advancedPointList'] if p['className'] == 'ChargePoint'}
         self.chargers = [(a, b) for a, b in self.edges if a in plugs and b in self.transit]
         self.zones = {}
+        self.remaining = {}
+        self.held_cells = 0
 
     def prime(self):
         # Bound the cache work for a freshly validated map. Larger maps fill on demand.
@@ -35,7 +74,7 @@ class Roads:
             require((a, b) in self.edges, '未决路线与车端地图不一致')
             if len(self.zones) >= 4096:
                 self.zones.clear()
-            self.zones[a, b] = self.raster([self.edges[a, b]])
+            self.zones[a, b] = CellMask(self.raster([self.edges[a, b]]))
         return self.zones[a, b]
 
     def held(self, job):
@@ -55,17 +94,29 @@ class Roads:
         require(
             [(s['source_id'], s['id']) for s in job['segments']] == [tuple(x) for x in current], '在车路径与持久授权冲突'
         )
-        area = set()
+        path = []
         # A previous leg is retired only after stop, terminal and action checks.
         previous = job['start'] if job['leg'] == 0 else job['goals'][job['leg'] - 1]
         for index in range(job['leg'], len(legs)):
             require(legs[index], '空授权段')
             for a, b in legs[index]:
                 require(a == previous, '持久授权不连续')
-                area.update(self.cells(a, b))
+                path.append((a, b))
                 previous = b
             require(previous == job['goals'][index], '授权目标冲突')
-        return area
+        # The cache is local to an immutable map and closure revision.
+        # Always check the active task, continuity and targets above before using it.
+        key = tuple(path)
+        if key not in self.remaining:
+            result = CellMask.combine(self.cells(a, b) for a, b in key)
+            if self.held_cells + len(result) > 450000 or len(self.remaining) >= 512:
+                self.remaining.clear()
+                self.held_cells = 0
+            if len(result) > 450000:
+                return result
+            self.held_cells += len(result)
+            self.remaining[key] = result
+        return self.remaining[key]
 
     def approach(self, edges, stops, areas, vehicle):
         # Only an explicitly declared stop before the first blocked edge is executable.
@@ -90,14 +141,14 @@ class Roads:
                 continue
             if a == end:
                 edges = []
-                area = set()
+                area = []
                 while a != start:
                     b = a
                     a = prev[b]
-                    area.update(self.cells(a, b))
+                    area.append(self.cells(a, b))
                     edges.append((a, b))
                 if 0 < len(edges) <= 64:
-                    return [edges[::-1]], area, cost
+                    return [edges[::-1]], CellMask.combine(area), cost
                 return None
             for b in self.outgoing[a]:
                 if b not in self.transit:
