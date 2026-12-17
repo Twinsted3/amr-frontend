@@ -16,6 +16,48 @@ def write(folder, key, data):
     (folder / key).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf8')
 
 
+class RecordedShift(Trial):
+    """Give the controller time to close its gzip streams after the service stops."""
+
+    def spawn(self, *args):
+        return super().spawn(*args, '--exit-on-stdin-close')
+
+    def __exit__(self, *exc):
+        try:
+            for child in reversed(self.children):
+                if child.stdin:
+                    child.stdin.close()
+                if child.poll() is None:
+                    child.wait(timeout=25)
+        finally:
+            super().__exit__(*exc)
+        if not exc[0] and any(p.returncode != 0 for p in self.children):
+            raise RuntimeError('unconfirmed capture shutdown, check process.log')
+
+    def finish_capture(self, args):
+        parts = [
+            json.loads((self.folder / f'archive-{n}.json').read_text(encoding='utf8'))
+            for n in range(0, self.n, 20)
+        ]
+        if sum(x['count'] for x in parts) != self.n or any(x['mirror'] != args.mirror_traces for x in parts):
+            raise ValueError('incomplete set of position or motion streams')
+        summary = dict(
+            status='CAPTURED_PENDING_OFFLINE_REVIEW',
+            vehicles=self.n,
+            mirror=args.mirror_traces,
+            order_census=json.loads((self.folder / 'census.json').read_text(encoding='utf8')),
+            window=json.loads((self.folder / 'window.json').read_text(encoding='utf8')),
+            recorder_pids=[c.pid for c in self.peers],
+            controller_exits=[c.returncode for c in self.peers],
+            server_pid=self.child.pid,
+            server_exit=self.child.returncode,
+            logs_raw=sum(v['bytes'] for x in parts for v in x['streams'].values()),
+            logs_stored=sum(v['compressed'] for x in parts for v in x['streams'].values()),
+        )
+        write(self.folder, 'capture.json', summary)
+        print('CAPTURED_PENDING_OFFLINE_REVIEW. Run tools/robokit_archive_review.py on a stopped copy.')
+
+
 def stream(n, period, seconds, seed, burst):
     # The first release is a 100% burst. A periodic schedule with fixed offsets follows.
     # Late batches remain overdue regardless of earlier jobs or buffer occupancy.
@@ -72,6 +114,13 @@ def settings(t, args):
 
 
 def run(t, args):
+    archive = bool(getattr(args, 'archive_traces', False))
+    if archive:
+        if not isinstance(t, RecordedShift) or not args.compact_tracks:
+            raise ValueError('compressed recording requires a supervised compact shift')
+        t.controller_args.append('--archive-traces')
+        if args.mirror_traces:
+            t.controller_args.append('--mirror-traces')
     settings(t, args)
     plan = stream(t.n, args.period, args.seconds, args.seed, args.burst)
     write(t.folder, 'schedule.json', plan)
@@ -164,7 +213,13 @@ def run(t, args):
             finally:
                 write(t.folder, 'arrivals.json', arrivals)
                 write(t.folder, 'census.json', census(t.folder))
-                t.report()
+                if not archive:
+                    t.report()
+    if archive:
+        # The closed database is authoritative. Do not duplicate the entire
+        # multi-day ledger in memory and JSON on the measurement host.
+        t.finish_capture(args)
+        return
     result = audit(t.folder)
     write(t.folder, 'independent.json', result)
     print(json.dumps(result), flush=True)
@@ -184,6 +239,8 @@ if __name__ == '__main__':
     p.add_argument('--policy', choices=('classic', 'distance', 'balanced', 'adaptive'), default='adaptive')
     p.add_argument('--motion-audit', action='store_true')
     p.add_argument('--compact-tracks', action='store_true', help='长稳按车记录二进制位置与 JSON 作业事件')
+    p.add_argument('--archive-traces', action='store_true', help='无损压缩分车轨迹，停机后另行离线审计')
+    p.add_argument('--mirror-traces', action='store_true', help='同时写入普通轨迹，供短窗口逐字节核对')
     p.add_argument('--burst', action='store_true')
     p.add_argument('--idle-forecast', action='store_true')
     p.add_argument('--no-detour', action='store_true')
@@ -202,4 +259,9 @@ if __name__ == '__main__':
         and 0 <= a.warm <= 25
     ):
         p.error('invalid shift parameters')
-    run(Trial(a.folder, a.count, a.base, a.http, True, a.speed), a)
+    if a.mirror_traces and not a.archive_traces:
+        p.error('--mirror-traces requires --archive-traces')
+    if a.archive_traces:
+        a.compact_tracks = True
+    trial = RecordedShift if a.archive_traces else Trial
+    run(trial(a.folder, a.count, a.base, a.http, True, a.speed), a)

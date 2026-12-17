@@ -1,6 +1,7 @@
 """Reconcile one completed robokit_trial.py run from its raw HTTP, SQLite and controller records."""
 import argparse
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from contextlib import closing
 import json
 import math
@@ -93,11 +94,52 @@ def elapsed_report(folder, window, options, jobs, batches):
     return report
 
 
-def audit(folder):
+class Ledger(Mapping):
+    """Read one full job at a time. Keep the original job IDs and ordering."""
+
+    def __init__(self, db):
+        self.db = db
+
+    def __len__(self):
+        return self.db.execute('SELECT count(*) FROM rk_jobs').fetchone()[0]
+
+    def __iter__(self):
+        return (k for k, in self.db.execute('SELECT id FROM rk_jobs ORDER BY seq'))
+
+    def __getitem__(self, key):
+        row = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (key,)).fetchone()
+        if row is None:
+            raise KeyError(key)
+        return json.loads(row[0])
+
+    def items(self):
+        for key, raw in self.db.execute('SELECT id,body FROM rk_jobs ORDER BY seq'):
+            yield key, json.loads(raw)
+
+    def values(self):
+        for _, row in self.items():
+            yield row
+
+
+def audit(folder, *, expand=False):
+    options = json.loads((folder / 'options.json').read_text(encoding='utf8'))
+    if options.get('archive_traces'):
+        from robokit_archive_review import validate
+
+        validate(folder, expand)
+    else:
+        require(not expand, 'expansion requires a compressed recording')
+    # Do not trust result.json or timings.json to certify themselves.
+    with closing(sqlite3.connect((folder / 'runtime.db').resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute('PRAGMA query_only=ON')
+        db.execute('BEGIN')
+        return _audit(folder, db, options)
+
+
+def _audit(folder, db, options):
     def read(filename):
         return json.loads((folder / filename).read_text(encoding='utf8'))
 
-    options = read('options.json')
     batches = read('arrivals.json')
     requested = [job for batch in batches for job in batch['orders']]
     if options.get('seconds'):
@@ -121,57 +163,60 @@ def audit(folder):
     else:
         expected = {f'o{r}-{i}' for r in range(options['rounds']) for i in range(1, options['count'] + 1)}
     require(expected and len(requested) == len(expected) and set(requested) == expected, 'HTTP order list')
-    # Do not trust result.json or timings.json to certify themselves.
-    with closing(sqlite3.connect((folder / 'runtime.db').resolve().as_uri() + '?mode=ro', uri=True)) as db:
-        jobs = {key: json.loads(body) for key, body in db.execute('SELECT id,body FROM rk_jobs')}
-        automatic = {
-            k
-            for k, j in jobs.items()
-            if (options.get('seconds') or options.get('forecast') or options.get('start_low'))
-            and k.startswith('energy-')
-            and j['kind'] == 'charge'
-            and j.get('energy')
-        }
-        require(set(jobs) == expected | automatic, 'database order list')
-        if options.get('start_low') and options.get('traffic') != 'linked':
-            require(len(automatic) >= options['count'] // 4, 'missing initial energy jobs')
-        if options.get('start_low') or options.get('forecast'):
-            for i in range(3, options['count'] + 1, 4):
-                first = min(
-                    (j for j in jobs.values() if j.get('vehicle') == f'V{i}'),
-                    key=lambda j: j.get('commit_ns', float('inf')),
-                    default=None,
-                )
-                require(
-                    first
-                    and first['kind'] == 'charge'
-                    and first.get('charged_soc', 0) >= 0.9
-                    and first.get('initial_soc', 1) < first['charged_soc'],
-                    f'V{i} first charge or energy rise missing',
-                )
-        intents = {}
-        ids = set()
-        for job, grant, leg, vehicle, mid, body in db.execute(
-            'SELECT job,grant_id,leg,vehicle,map_id,segments FROM rk_intents'
-        ):
-            row = jobs[job]
-            segments = json.loads(body)
-            keys = [s['task_id'] for s in segments]
-            require(keys and len(keys) == len(set(keys)) and ids.isdisjoint(keys), 'duplicate intent')
-            require((vehicle, grant, mid) == (row['vehicle'], row['grant'], row['map_id']), 'wrong grant')
+    jobs = Ledger(db) if options.get('archive_traces') else {
+        key: json.loads(body) for key, body in db.execute('SELECT id,body FROM rk_jobs')
+    }
+    automatic = {
+        k
+        for k, j in jobs.items()
+        if (options.get('seconds') or options.get('forecast') or options.get('start_low'))
+        and k.startswith('energy-')
+        and j['kind'] == 'charge'
+        and j.get('energy')
+    }
+    require(set(jobs) == expected | automatic, 'database order list')
+    if options.get('start_low') and options.get('traffic') != 'linked':
+        require(len(automatic) >= options['count'] // 4, 'missing initial energy jobs')
+    if options.get('start_low') or options.get('forecast'):
+        # One scan also works for a disk-backed ledger.
+        by_car = {}
+        for row in jobs.values():
+            vehicle = row.get('vehicle')
+            if vehicle not in by_car or row.get('commit_ns', math.inf) < by_car[vehicle].get('commit_ns', math.inf):
+                by_car[vehicle] = row
+        for i in range(3, options['count'] + 1, 4):
+            first = by_car.get(f'V{i}')
             require(
-                [(s['source_id'], s['id']) for s in segments] == [tuple(e) for e in row['legs'][leg]],
-                'intent route mismatch',
+                first
+                and first['kind'] == 'charge'
+                and first.get('charged_soc', 0) >= 0.9
+                and first.get('initial_soc', 1) < first['charged_soc'],
+                f'V{i} first charge or energy rise missing',
             )
-            ids.update(keys)
-            intents[job, leg] = (vehicle, keys)
+    intents = {}
+    ids = set()
+    for job, grant, leg, vehicle, mid, body in db.execute(
+        'SELECT job,grant_id,leg,vehicle,map_id,segments FROM rk_intents'
+    ):
+        row = jobs[job]
+        segments = json.loads(body)
+        keys = [s['task_id'] for s in segments]
+        require(keys and len(keys) == len(set(keys)) and ids.isdisjoint(keys), 'duplicate intent')
+        require((vehicle, grant, mid) == (row['vehicle'], row['grant'], row['map_id']), 'wrong grant')
+        require(
+            [(s['source_id'], s['id']) for s in segments] == [tuple(e) for e in row['legs'][leg]],
+            'intent route mismatch',
+        )
+        ids.update(keys)
+        intents[job, leg] = (vehicle, keys)
     received = {}
     for path in folder.glob('accepted-*.jsonl'):
-        for line in path.read_text(encoding='utf8').splitlines():
-            event = json.loads(line)
-            key = event['ids'][0]
-            require(key not in received, 'duplicate controller record')
-            received[key] = event
+        with path.open(encoding='utf8') as stream:
+            for line in stream:
+                event = json.loads(line)
+                key = event['ids'][0]
+                require(key not in received, 'duplicate controller record')
+                received[key] = event
     require(
         len(received) == len(intents) == sum(len(j['legs']) for j in jobs.values()), 'missing or extra leg'
     )
@@ -252,6 +297,8 @@ def audit(folder):
         rows.sort()
         for first, second in zip(rows, rows[1:]):
             require(first[1] <= second[0], f'overlap {first[2]} and {second[2]}')
+    segment_count = len(ids)
+    del ids, intents, expected, requested
     geometry = None
     if options.get('compact_tracks'):
         from robokit_track_audit import review
@@ -292,7 +339,7 @@ def audit(folder):
         batches=len(batches),
         overlapping_batches=sum(b['prior_open'] > 0 for b in batches),
         legs=len(received),
-        segments=len(ids),
+        segments=segment_count,
         kinds=dict(Counter(j['kind'] for j in jobs.values())),
         ms={k: distribution(v, 1000 if k in ('output', 'accepted') else None) for k, v in metrics.items()},
         negative_peer_deltas=sum(t < 0 for t in metrics['peer_minus_output']),
