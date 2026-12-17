@@ -1472,6 +1472,106 @@ class SiteTests(unittest.TestCase):
         self.assertLess(first['complete_ns'], second['crossing_ns'])
         self.assertEqual([s.peer.calls[3066] for s in self.peers], [2, 2])
 
+    def upstream_site(self):
+        from robokit_scenarios import Plan
+
+        self.start(n=2, speed=15, drop=True)
+        self.peer.charge_rate = 0.002
+        plan = Plan('ChargeEntry')
+        for name, x, y in [('A1', -10, 0), ('A2', -10, 12), ('K', 6, 0), ('E', 16, 10)]:
+            plan.point(name, x, y)
+        plan.point('CP', 16, 0, 'ChargePoint')
+        plan.chain('A2', 'A1', 'K', 'CP', 'E')
+        self.mid = self.add(plan.document())
+        self.site.apply(self.mid)
+        for i in (1, 2):
+            self.op('locate', f'V{i}', station=f'A{i}', map_id=self.mid)
+        wait(lambda: self.site.health()['dispatch_ready'])
+
+    def test_powered_dock_can_retire_only_the_cleared_approach(self):
+        self.upstream_site()
+        self.submit(dict(id='test', type='charge', robot='V1', target='CP', exit='E'))
+        active = self.task('charging')
+        self.submit(dict(id='visit', robot='V2', target='A1'))
+        other = self.task('succeeded', 'visit', 5)
+        self.assertTrue(self.peer.charging and self.peer.attached)
+        self.assertLessEqual(active['power_rise_ns'], other['commit_ns'])
+        road = self.site.roads()
+        claimed = road.held(active)
+        self.assertTrue(road.cells('K', 'CP').issubset(claimed))
+        self.assertTrue(road.cells('CP', 'E').issubset(claimed))
+        self.assertTrue(road.cells('A2', 'A1').isdisjoint(claimed))
+        receipt = active['charge_entry']
+        for field, value in (
+            ('vehicle', 'V2'),
+            ('map_id', -1),
+            ('plug', 'E'),
+            ('grant', 'bad'),
+            ('run', 'past'),
+            ('segments', []),
+            ('exit_route', []),
+            ('last_edge', ['A1', 'K']),
+            ('verified_ns', 0),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                road.held(dict(active, charge_entry={**receipt, field: value}))
+        legacy = {k: v for k, v in active.items() if k != 'charge_entry'}
+        self.assertTrue(road.cells('A1', 'K').issubset(road.held(legacy)))
+        self.submit(dict(id='last', robot='V2', target='K'))
+        wait(lambda: self.task('queued', 'last')['detail'].startswith('等待清场'))
+        self.assertEqual(self.peers[1].peer.calls[3066], 1)
+        self.site.request(dict(id='test', operation='stop_charge', robot='V1'), time.perf_counter_ns())
+        final = self.task('cancelled')
+        self.assertTrue(road.cells('K', 'CP').issubset(road.held(final)))
+        last = self.task('succeeded', 'last')
+        self.assertNotIn('complete_ns', final)
+        self.assertLess(final['charge_exit_ns'], last['commit_ns'])
+        self.assertEqual(self.peer.station, 'E')
+        self.assertEqual(self.peer.calls[6005], 2)
+
+    def test_charge_entry_needs_fresh_pose_and_recovers_after_reboot(self):
+        self.upstream_site()
+        wire = self.site.units['V1'].wire
+        original = wire.call
+        stale = True
+
+        def override(kind, *args, **kwargs):
+            result = original(kind, *args, **kwargs)
+            if stale and kind == 1004 and self.peer.charging:
+                return dict(result, current_station='A1')
+            return result
+
+        wire.call = override
+        self.submit(dict(id='test', type='charge', robot='V1', target='CP', exit='E'))
+
+        def awaiting():
+            return next((j for j in self.site.snapshot()['tasks'] if '充电停靠位置' in j.get('detail', '')), None)
+
+        fenced = wait(awaiting)
+        self.assertEqual(fenced['state'], 'unknown')
+        self.assertNotIn('charge_entry', fenced)
+        self.assertTrue(self.site.roads().cells('A1', 'K').issubset(self.site.roads().held(fenced)))
+        self.submit(dict(id='visit', robot='V2', target='A1'))
+        time.sleep(0.25)
+        self.assertFalse(self.peers[1].peer.calls[3066])
+        stale = False
+        charging = self.task('charging')
+        self.task('succeeded', 'visit')
+        self.assertTrue(self.peer.charging)
+        self.site.close()
+        self.site = RoboKitFleet(self.db, self.cfg, True)
+        wait(lambda: self.site.health()['online'] == 2 and all(not s.peer.owner for s in self.peers))
+        self.task('unknown')
+        self.acquire()
+        recovered = self.task('charging')
+        self.assertEqual(charging['charge_entry'], recovered['charge_entry'])
+        self.assertTrue(self.peer.charging)
+        self.assertEqual(self.peer.calls[6005], 1)
+        self.site.request(dict(id='test', operation='stop_charge', robot='V1'), time.perf_counter_ns())
+        self.task('cancelled')
+        self.assertEqual(self.peer.calls[3066], 2)
+        self.assertEqual(self.peer.calls[6005], 2)
+
     def test_lost_power_replies_do_not_enable_unproven_departure(self):
         self.start(speed=14)
         self.provision()

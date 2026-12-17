@@ -114,6 +114,8 @@ class Roads:
                 path.append((a, b))
                 previous = b
             require(previous == job['goals'][index], '授权目标冲突')
+        if job.get('charge_entry') is not None:
+            path = self.docked_path(job)
         # The cache is local to an immutable map and closure revision.
         # Always check the active task, continuity and targets above before using it.
         key = tuple(path)
@@ -129,6 +131,45 @@ class Roads:
         if forks.options(job):
             return CellMask.combine([base, *forks.margins(job, job['leg'], self.stations)])
         return base
+
+    def docked_path(self, job):
+        # Rebuild from the original grant. A retained receipt cannot change the
+        # plug, trim a different task, or expose the last edge before departure.
+        entry = job['charge_entry']
+        require(
+            isinstance(entry, dict)
+            and job['kind'] == 'charge'
+            and len(job['legs']) == 2
+            and len(job['legs'][0]) > 1
+            and job.get('contact_run')
+            and entry.get('run') == job['contact_run']
+            and job['initial_soc'] < job['rise_soc'] <= 1
+            and job['contact_ns'] <= job['power_rise_ns'] <= entry.get('verified_ns', 0)
+            and entry.get('grant') == job['grant']
+            and entry.get('map_id') == job['map_id']
+            and entry.get('vehicle') == job['vehicle']
+            and entry.get('plug') == job['goals'][0] == job['spec']['target'],
+            '充电进桩清场凭证与授权或实际补能不符',
+        )
+        inbound, departure = job['legs']
+        if job['leg'] == 0:
+            require(
+                job.get('power') in ('starting', 'stopping') and job['progress'] == [4] * len(inbound),
+                '进桩段未完成',
+            )
+            completed = job['segments']
+        else:
+            require(not job.get('power') and len(job.get('completed_legs', [])) == 1, '缺少进桩终态')
+            completed = job['completed_legs'][0]
+        require(
+            entry.get('segments') == [s['task_id'] for s in completed]
+            and [(s['source_id'], s['id']) for s in completed] == [tuple(edge) for edge in inbound]
+            and entry.get('last_edge') == list(inbound[-1])
+            and entry.get('exit_route') == [list(edge) for edge in departure]
+            and all(tuple(edge) in self.edges for edge in inbound),
+            '进桩历史或离桩路径与清场凭证不符',
+        )
+        return [tuple(inbound[-1]), *(tuple(edge) for edge in departure)]
 
     def approach(self, edges, stops, areas, vehicle):
         # Only an explicitly declared stop before the first blocked edge is executable.

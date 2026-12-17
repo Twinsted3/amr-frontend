@@ -290,6 +290,16 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
           (c.after.robot||'自动')+' / '+c.after.target,c.parked])));
       html+='<h3>授权与段号</h3>'+table(['车辆','授权','路线','段号'],
         info.intents.flatMap(g=>g.segments.map(s=>tr([g.vehicle,g.grant,s.source_id+' → '+s.id,s.task_id]))));
+      if(j.kind==='charge'){
+        const level=v=>Number.isFinite(v)?(v*100).toFixed(2)+'%':'—';
+        const record=j.charge_entry;
+        html+='<h3>补能与驶离</h3>'+table(['桩位','接桩电量','首次增量回读','请求停供时','停供','驶离'],
+          [tr([j.spec.target,level(j.initial_soc),level(j.rise_soc),level(j.charged_soc??j.interrupted_soc),
+            j.power_off_ns?'已确认':'未记录',j.charge_exit_ns?'已确认':'未记录'])]);
+        if(record)html+='<p>已核实上游清场。进桩段 '+escape(record.last_edge.join(' → '))+
+          ' 与离桩路线 '+escape(record.exit_route.map(e=>e.join(' → ')).join('、'))+
+          (j.charge_exit_ns?' 保留至驶离确认。':' 仍受保护。')+'</p>';
+      }
       if(j.dock_steps?.length){
         const phases={approach:'前置站',maneuver:'调姿',ingress:'倒入作业',egress:'正向清场'};
         html+='<h3>工位执行要求</h3>'+table(['工位','目标','工序','限速（m/s）','目标叉高（m）','限载（kg）','取货识别'],

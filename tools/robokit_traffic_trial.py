@@ -9,6 +9,7 @@ from robokit_order_trial import Orders
 from robokit_scenarios import Plan, commission
 from robokit_trial import roster, wait
 from robokit_geometry import review
+from robokit_incident_trial import channel
 
 
 def rings(groups, sealed=False):
@@ -227,6 +228,90 @@ def chargers(t):
         return dict(result='switched', charge=charged, audit=t.verify())
 
 
+def dock_plan():
+    plan = Plan('ChargeEntry')
+    for key, x, y in [('A1', -10, 0), ('A2', -10, 12), ('K', 6, 0), ('E', 16, 10)]:
+        plan.point(key, x, y)
+    plan.point('CP', 16, 0, 'ChargePoint')
+    plan.chain('A2', 'A1', 'K', 'CP', 'E')
+    return plan.document()
+
+
+def dock_entry(t):
+    t.controller_args += ['--initial-soc', 'V1=0.33']
+    t.drop = True
+    t.charge_rate = 0.02
+    t.speed = 6
+    with t:
+        commission(t, dock_plan())
+        t.orders([dict(id='power', robot='V1', type='charge', target='CP', exit='E')])
+        incoming = t.task('power', 'executing')
+        t.orders([dict(id='visit', robot='V2', target='A1')])
+        blocked = t.task('visit', 'queued', lambda j: 'V1' in j['detail'])
+        assert not blocked.get('grant')
+        parked = t.task('power', 'charging')
+        entry = parked['charge_entry']
+        assert entry['grant'] == incoming['grant'] and entry['last_edge'] == ['K', 'CP']
+        assert entry['exit_route'] == [['CP', 'E']]
+        visit = t.task('visit', 'succeeded')
+        assert parked['power_rise_ns'] <= entry['verified_ns'] <= visit['commit_ns']
+        t.orders([dict(id='near', robot='V2', target='K')])
+        assert not t.task('near', 'queued', lambda j: 'V1' in j['detail']).get('grant')
+        t.restart()
+        restored = t.task('power', 'charging')
+        assert restored['charge_entry'] == entry
+        assert not t.task('near', 'queued', lambda j: 'V1' in j['detail']).get('grant')
+        t.action(restored, 'stop_charge')
+        power = t.task('power', 'cancelled')
+        near = t.task('near', 'succeeded')
+        assert power['charge_exit_ns'] < near['commit_ns'] and 'complete_ns' not in power
+        trace = t.api('field/fleet/history?id=power')
+        assert len(trace['intents']) == 2 and trace['jobs'][0]['charge_entry'] == entry
+        observed = t.motion()
+        on, off = [r for r in observed if r['event'] == 'rpc-6005']
+        assert on['contact'] and on['charging'] and not off['charging'] and off['soc'] > on['soc']
+        increase = next(
+            r
+            for r in observed
+            if r['vehicle'] == 'V1' and r['charging'] and r['contact'] and r['soc'] > on['soc']
+        )
+        replies = [
+            (raw['time_ns'], json.loads(payload))
+            for op, payload, raw in channel(t.folder)
+            if op == 11007 and raw['vehicle'] == 'V1' and raw['direction'] == 'tx'
+        ]
+        reading = next(
+            ns
+            for ns, status in replies
+            if status.get('auto_charge')
+            and status.get('charging')
+            and status['battery_level'] == parked['rise_soc']
+            and status['battery_level'] > parked['initial_soc']
+        )
+        clear = next(r for r in observed if r['event'] == 'completed' and r['station'] == 'E')
+        released = next(
+            r for r in observed if r['event'] == 'completed' and r['vehicle'] == 'V2' and r['station'] == 'A1'
+        )
+        assert on['ns'] <= reading <= visit['output_ns'] < released['ns'] < off['ns']
+        assert on['ns'] < increase['ns'] < released['ns']
+        assert off['ns'] < clear['ns'] <= power['charge_exit_ns'] < near['output_ns']
+        geometry = review(t.folder)
+        audit = t.verify()
+        assert not geometry['violations'] and audit['accepted'] == audit['completed'] == 5
+        return dict(
+            result='cleared',
+            audit=audit,
+            geometry=geometry,
+            entry=entry,
+            increase_ns=increase['ns'],
+            power_read_ns=reading,
+            upstream_ns=visit['output_ns'],
+            power_off_ns=off['ns'],
+            driver_clear_ns=clear['ns'],
+            near_ns=near['output_ns'],
+        )
+
+
 if __name__ == '__main__':
     scenarios = {
         'triangle': [3],
@@ -237,6 +322,7 @@ if __name__ == '__main__':
         'manual': [3],
         'capacity': [3],
         'chargers': [1],
+        'dock-entry': [2],
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
@@ -254,6 +340,8 @@ if __name__ == '__main__':
                 if case == 'capacity'
                 else chargers(t)
                 if case == 'chargers'
+                else dock_entry(t)
+                if case == 'dock-entry'
                 else rotation(t, groups, case)
             )
         except Exception as exc:

@@ -91,6 +91,44 @@ class FleetPage:
         self.capture(key + '-trace')
         self.click('close-detail')
 
+    def charging(self):
+        from robokit_scenarios import commission
+        from robokit_traffic_trial import dock_plan
+
+        t = self.test
+        commission(t, dock_plan())
+        self.open()
+        self.enter('plug', 'charge', 'V1', 'CP')
+        self.select('exit', 'E')
+        self.click('submit')
+        parked = t.task('plug', 'charging')
+        self.create('upstream', 'move', 'V2', 'A1')
+        other = self.settled('upstream')
+        assert parked['charge_entry']['verified_ns'] <= other['commit_ns']
+        self.create('protected', 'move', 'V2', 'K')
+        t.task('protected', 'queued', lambda j: 'V1' in j['detail'])
+        self.row('plug').locator('[data-trace]').click()
+        expect(self.item('trace')).to_contain_text('仍受保护')
+        expect(self.item('trace')).to_contain_text('K → CP')
+        expect(self.item('trace')).to_contain_text(f"{100*parked['initial_soc']:.2f}%")
+        expect(self.item('trace')).to_contain_text(f"{100*parked['rise_soc']:.2f}%")
+        self.capture('docked')
+        self.click('close-detail')
+        self.action('plug', 'stop_charge')
+        self.click('apply')
+        stopped = self.settled('plug', 'cancelled', '已取消')
+        last = self.settled('protected')
+        assert stopped['charge_exit_ns'] < last['output_ns'] and 'complete_ns' not in stopped
+        self.row('plug').locator('[data-trace]').click()
+        expect(self.item('trace')).to_contain_text('保留至驶离确认')
+        expect(self.item('trace')).to_contain_text('CP → E')
+        expect(self.item('trace')).to_contain_text('首次增量回读')
+        expect(self.item('trace')).to_contain_text(f"{100*stopped['interrupted_soc']:.2f}%")
+        expect(self.item('trace').get_by_role('cell', name='已确认', exact=True)).to_have_count(2)
+        self.capture('stopped')
+        self.click('close-detail')
+        assert sum(r['event'] == 'rpc-6005' for r in t.motion()) == 2
+
     def policy(self):
         from robokit_selection_trial import fixture
         from robokit_scenarios import commission
@@ -379,7 +417,7 @@ class FleetPage:
 
 
 def run(folder, name, index, browser):
-    team = name in ('transfer', 'retry', 'multiple', 'reroute', 'queue', 'policy', 'ordinary')
+    team = name in ('transfer', 'retry', 'multiple', 'reroute', 'queue', 'policy', 'ordinary', 'charging')
     t = Orders(folder / name, 2 if team else 1, 30004 + index * 200, 18610 + index)
     t.speed = 3 if name in ('cut', 'reroute') else 12
     if name == 'docks':
@@ -388,6 +426,9 @@ def run(folder, name, index, browser):
         t.config.write_text(json.dumps(cfg), encoding='utf8')
     if name == 'policy':
         t.controller_args += ['--initial-soc', 'V1=0.30', '--initial-soc', 'V2=0.85']
+    if name == 'charging':
+        t.controller_args += ['--initial-soc', 'V1=0.33']
+        t.charge_rate = 0.015
     if name in ('transfer', 'retry', 'multiple'):
         cfg = roster(2, t.base)
         for v in cfg['vehicles']:
@@ -414,6 +455,8 @@ def run(folder, name, index, browser):
                 app.ordinary_docks()
             elif name == 'policy':
                 app.policy()
+            elif name == 'charging':
+                app.charging()
             elif name == 'reroute':
                 app.reroute()
             elif name in ('transfer', 'retry', 'multiple'):
@@ -449,6 +492,7 @@ if __name__ == '__main__':
         'policy',
         'docks',
         'ordinary',
+        'charging',
     ]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)

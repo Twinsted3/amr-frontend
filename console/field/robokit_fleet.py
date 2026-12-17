@@ -1098,6 +1098,41 @@ class RoboKitFleet(
             sent[-1].update(feedback_ns=time.perf_counter_ns(), feedback_states=states)
         return states
 
+    def confirm_charge_entry(self, j, u):
+        # Only after a terminal approach, two stop samples and actual power rise.
+        # Recheck the vehicle at the plug before retiring any upstream occupancy.
+        p = u.guard(permit=False)
+        self.verify_map(u, p)
+        self.verify_active(u)
+        position = u.wire.call(1004)
+        plug = j['goals'][0]
+        require(
+            self.at(p, plug)
+            and self.at(position, plug)
+            and finite(position.get('confidence'))
+            and 0.8 <= position['confidence'] <= 1
+            and p.get('auto_charge') is True
+            and p.get('manual_charge') is False
+            and p.get('charging') is True
+            and all(p.get(k) is False for k in ('emergency', 'soft_emc', 'driver_emc')),
+            '充电停靠位置或供电反馈未核实',
+        )
+        for reading in (p.get('fork'), u.wire.call(1028)):
+            require(load_matches(reading), '充电停靠后未核实空载')
+            forks.verify_reach(u.caps, reading)
+        return dict(
+            vehicle=u.name,
+            grant=j['grant'],
+            map_id=j['map_id'],
+            plug=plug,
+            run=self.run_id,
+            segments=[s['task_id'] for s in j['segments']],
+            last_edge=list(j['legs'][0][-1]),
+            exit_route=[list(edge) for edge in j['legs'][1]],
+            verified_ns=time.perf_counter_ns(),
+            observed=p['create_on'],
+        )
+
     def reconcile(self, j, u):
         p = u.observe()
         self.verify_map(u, p)
@@ -1139,6 +1174,9 @@ class RoboKitFleet(
                 '充电状态存在异常',
             )
             require(stationary(p) and self.at(p, j['goals'][0]) and p.get('auto_charge') is True, '未确认充电位占用')
+            if j.get('charge_entry'):
+                require(idle_queue(p) and load_matches(p.get('fork')), '充电期间队列或载荷变化')
+                forks.verify_reach(u.caps, p.get('fork'))
             if j['state'] != 'charging' or j['power'] == 'stopping' or p.get('battery_level', 0) >= 0.9:
                 # Neither a retained relay flag nor battery rise proves the original docking task.
                 # After reconnect and before a phase change, recheck its terminal history.
@@ -1166,6 +1204,12 @@ class RoboKitFleet(
                     j.setdefault('rise_soc', live['battery_level'])
                 if p['battery_level'] < 0.9:
                     if j['state'] != 'charging':
+                        if j.get('charge_entry'):
+                            # A reconnect or uncertain observation must be cleared again
+                            # before this occupied plug can coexist with new traffic.
+                            self.confirm_charge_entry(j, u)
+                        elif len(j['segments']) > 1 and j.get('contact_run') == self.run_id:
+                            j['charge_entry'] = self.confirm_charge_entry(j, u)
                         self.save(j, 'charging')
                     return
                 u.guard(permit=False)
@@ -1339,6 +1383,7 @@ class RoboKitFleet(
                 power='starting',
                 initial_soc=live['battery_level'],
                 progress=states,
+                contact_run=self.run_id,
                 contact_ns=time.perf_counter_ns(),
             )
             u.wire.call(6005, {'status': True})
@@ -1392,6 +1437,9 @@ class RoboKitFleet(
                         j.pop(key, None)
                     self.save(j, 'queued', '已驶离，下一轮重新选车和申请路权')
                     return
+            if j['kind'] == 'charge':
+                # An interrupted visit clears the bay too, but is not a successful job.
+                j['charge_exit_ns'] = time.perf_counter_ns()
             if j.get('interrupted'):
                 self.save(j, 'cancelled', '已中止充电并确认驶离', progress=states, end=now())
             else:
