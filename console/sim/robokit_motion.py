@@ -304,6 +304,21 @@ class Motion:
                     dt = self.lift_step(height, dt, self.load)
                     if dt is None:
                         break
+                if segment.get('recognize'):
+                    self.stage('recognizing', 0.25)
+                else:
+                    self.stage('drive')
+            if self.phase['name'] == 'recognizing':
+                length = min(dt, self.phase['remaining'])
+                self.phase['remaining'] -= length
+                dt -= length
+                if self.phase['remaining'] > 0:
+                    break
+                if 'no-recognition' in self.faults or self.rack and not self.rack.contains(segment['id']):
+                    self.faults.discard('no-recognition')
+                    self.fail_segment('recognition-failed')
+                    break
+                self.trace_motion('recognized', segment)
                 self.stage('drive')
             if self.phase['name'] == 'drive':
                 dt = self.drive(segment, dt)
@@ -314,7 +329,10 @@ class Motion:
                     continue
                 self.linear_speed = 0.0
                 # A successful RPC/arrival cannot skip settling or a workcell operation.
-                self.stage('settling', 0.15 if op or self.types[segment['id']] == 'ChargePoint' else 0.025)
+                dwell = 0.15 if op or self.types[segment['id']] == 'ChargePoint' else 0.025
+                if segment['id'] in self.docks and op in ('ForkLoad', 'ForkUnload'):
+                    dwell = max(dwell, self.docks[segment['id']].get('service_s', 8.0))
+                self.stage('settling', dwell)
             if self.phase['name'] == 'settling':
                 length = min(dt, self.phase['remaining'])
                 self.phase['remaining'] -= length

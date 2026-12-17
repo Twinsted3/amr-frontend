@@ -127,7 +127,9 @@ class OrderOperations:
                 '新车号无效或未核准转派',
             )
             replacement = dict(spec, robot=target)
-            require(not self.qualified(target, replacement), '接续车车型、能力或载荷不匹配')
+            require(
+                not self.qualified(target, replacement) and self.dock_capable(target, j), '接续车车型、能力或载荷不匹配'
+            )
         else:
             target = body.get('target')
             require(

@@ -167,6 +167,9 @@ class Selection:
             estimate, empty, loaded, (int(gate) + min(queue, 3)) * estimate['occupied_wait_s'], soc - debit
         )
         cost['travel'] += work * estimate['handling_s']
+        for step in j.get('dock_steps', ()):
+            if step.get('service_s') is not None:
+                cost['travel'] += step['service_s'] - estimate['handling_s']
         if mode == 'classic':
             score = distance + 10 * (1 - soc)
         elif mode == 'distance':

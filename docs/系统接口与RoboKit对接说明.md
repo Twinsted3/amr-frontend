@@ -66,7 +66,13 @@
 
 ### 多工位与交接
 
-单车搬运可追加 `"additional":[{"pickup":"Q","target":"D"}]`，按顺序完成 1 至 15 对附加取卸后才驶离。取卸点为 AP，工位路径须倒入正出，进入与退出经过同一 LM。配置 prepoint 时必须与该 LM 相符。前置站、工艺高度、叉载、终态或停车证据不一致均保留占用。
+单车搬运可追加 `"additional":[{"pickup":"Q","target":"D"}]`，按顺序完成 1 至 15 对附加取卸后才驶离。取卸点为 AP。普通 AP 须倒入正出，进入与退出经过同一 LM。配置 prepoint 时须与前置站相符。前置站、工艺高度、叉载、终态或停车证据不一致均保留占用。
+
+有显式 `workcell` 的 AP 由 [工位规划](../console/field/robokit_docks.py) 读取 [共享工位定义](../warehouse_dispatch_ws_20261104/src/warehouse_sim/warehouse_sim/workcell.py)。按图版、车型、载重和托盘匹配。可在订单指定 `pallet` 为 `800x1200`、`1000x1200` 或 `1000x1000`，单位 mm。指定后需双方登记。调姿 maneuver、倒入 ingress、正出 egress 各自按地图有向边授权，限速 0.28 m/s，封路不能绕过工位路线。每个停点按 1110、19301、1004、1005 和 1028 交叉核验，清场还需满足距离、位姿和工位外廓条件。取货后按下游工位和本车限制复核实重。
+
+3066 载有第 105 页 §3.2 的 ForkLoad、ForkUnload 和行驶叉高。举升目标为 `pickup_height_m + fork_zero_m`，下放目标为 `dropoff_height_m + fork_zero_m`。如取货需要栈板识别，必须具备 `pallet_recognition`，下发 `recognize:true`。推送和主动查询可证明任务终态与取货实效。独立控制器的 recognized 事件仅供本机检查，不把它写成车端独立识别接口。选项 `--without-recognition` 和 `--fault no-recognition` 分别测试缺模块、执行识别失败。
+
+service_s 为预计服务时间，独立虚拟车按该值模拟停靠作业等待。timeout_s 从调姿、倒入或正出各自的授权意图起算。超时即保留占用，迟到终态仍须核实停稳、位置和货物后才能在 CAS 复核。向 `/api/field/fleet/tasks` 提交 `operation=review_dock`、id、robot、map_id、grant、revision、当前最后一段 task_id、confirm=true 与 note。每次仅允许复核该段，下一段派发前重查全部条件。见 [10 组独立试验](../tools/robokit_workcell_trial.py)和 [Edge 复验](../tools/robokit_orders_browser.py)的 `--cases docks`。
 
 双车交接示例适用于 [独立货架试验](../tools/robokit_cargo_trial.py) 的路网。必须同时具备 handover、transport、bin、io 及独立库位标识，订单指定两车和唯一标签。
 

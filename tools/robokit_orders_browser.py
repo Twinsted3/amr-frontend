@@ -87,6 +87,7 @@ class FleetPage:
         self.item('detail').locator('summary').click()
         expect(self.item('raw')).to_contain_text('intents')
         self.item('detail').locator('summary').click()
+        self.item('detail').evaluate('d=>d.scrollTop=0')
         self.capture(key + '-trace')
         self.click('close-detail')
 
@@ -265,6 +266,40 @@ class FleetPage:
         assert loads == [('V1', 1001), ('V1', 1002) if multiple else ('V2', 1001)]
         self.trace('pair')
 
+    def docks(self):
+        from robokit_workcell_trial import docks
+        from robokit_scenarios import commission
+
+        t = self.test
+        doc = docks()
+        next(p for p in doc['advancedPointList'] if p['instanceName'] == 'P')['workcell']['timeout_s'] = 2
+        commission(t, doc)
+        self.open()
+        self.enter('mapped', 'transport', 'V1', 'D')
+        self.select('pick', 'P')
+        self.select('exit', 'F')
+        self.select('pallet', '800x1200')
+        self.item('mass').fill('250')
+        self.capture('mapped-order')
+        self.click('submit')
+        for i, station in enumerate(('P', 'A1')):
+            held = t.task('mapped', 'unknown', lambda j: j.get('dock_stopped') and j['leg'] == i)
+            assert held['custody']['holder'] == 'V1'
+            assert t.state()['vehicles']['V1']['station'] == station
+            expect(self.row('mapped')).to_contain_text('待人工复核')
+            self.action('mapped', 'review_dock')
+            self.item('note').fill('复核 ' + station + ' 已停稳，250 kg 在车')
+            self.capture('review-' + station)
+            self.click('apply')
+            expect(self.item('action')).not_to_be_visible()
+        done = self.settled('mapped')
+        assert done['custody']['holder'] == 'D' and done['custody']['cleared'] == 'F'
+        assert done['spec']['pallet'] == '800x1200' and len(done['dock_reviews']) == 2
+        trace = t.api('field/fleet/history?id=mapped')
+        assert len(trace['cargo']) == 6 and sum(1 for r in trace['cargo'] if r.get('clearance_checked')) == 2
+        assert [r['height'] for r in t.motion() if r['event'] in ('loaded', 'unloaded')] == [0.42, 0.13]
+        self.trace('mapped')
+
     def recovery(self, name):
         t = self.test
         t.provision(shared=True)
@@ -320,6 +355,8 @@ def run(folder, name, index, browser):
         try:
             if name == 'queue':
                 app.queue()
+            elif name == 'docks':
+                app.docks()
             elif name == 'policy':
                 app.policy()
             elif name == 'reroute':
@@ -345,7 +382,18 @@ def run(folder, name, index, browser):
 
 
 if __name__ == '__main__':
-    scenarios = ['queue', 'retry', 'reroute', 'transfer', 'multiple', 'resend', 'redo', 'cut', 'policy']
+    scenarios = [
+        'queue',
+        'retry',
+        'reroute',
+        'transfer',
+        'multiple',
+        'resend',
+        'redo',
+        'cut',
+        'policy',
+        'docks',
+    ]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
     parser.add_argument('--cases', nargs='+', choices=scenarios, default=scenarios)

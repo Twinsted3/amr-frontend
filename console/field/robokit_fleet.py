@@ -104,6 +104,7 @@ class RoboKitFleet(
         names = set()
         for point in doc['advancedPointList']:
             require(finite(point.get('dir', 0)), '站点朝向无效')
+            require('workcell' not in point or point['className'] == 'ActionPoint', '工位只能绑定到 AP')
         for edge, c in zip(geo['edges'], doc['advancedCurveList']):
             pair = edge['from'], edge['to']
             name = c.get('instanceName') or '-'.join(pair)
@@ -220,7 +221,8 @@ class RoboKitFleet(
         if spec.get('weight_kg', 0) > profile.capacity:
             return '载荷超限'
         if kind == 'transport':
-            for field, default in (('lift', 0.22), ('down', 0.085), ('travel', 0.22)):
+            lift, down = self.dock_defaults(spec.get('pickup'), spec.get('target'))
+            for field, default in (('lift', lift), ('down', down), ('travel', work.get('lift', lift))):
                 if not profile.height(work.get(field, default)):
                     return '车型叉高受限'
         if any(
@@ -262,6 +264,7 @@ class RoboKitFleet(
                         'work',
                         'model',
                         'weight_kg',
+                        'pallet',
                         'wait_s',
                         'additional',
                         'handover',
@@ -307,6 +310,12 @@ class RoboKitFleet(
                     and finite(spec['weight_kg'])
                     and spec['weight_kg'] > 0,
                     '预计载荷仅用于搬运且须为正数 kg',
+                )
+                require(
+                    'pallet' not in spec
+                    or kind == 'transport'
+                    and spec['pallet'] in ('800x1200', '1000x1200', '1000x1000'),
+                    '请核对搬运托盘规格',
                 )
                 require(
                     kind == 'transport' or not set(spec).intersection({'additional', 'handover', 'pickup'}),
@@ -379,6 +388,7 @@ class RoboKitFleet(
                     if open_transports is None:
                         open_transports = [job for job in self.open_jobs() if job['kind'] == 'transport']
                     j.update(self.prepare_cargo(spec, kinds, goals, open_transports))
+                    self.validate_docks(j)
                     open_transports.append(j)
                 if yield_plan:
                     j['yield_order'] = yield_plan['id']
@@ -482,8 +492,9 @@ class RoboKitFleet(
                         a and a['operation'] in ('none', 'pickup') and b['operation'] in ('none', 'dropoff'),
                         '请核对取货、卸货动作',
                     )
-                    lift = a['forkHeight'] if a['forkHeight'] is not None else 0.22
-                    down = b['forkHeight'] if b['forkHeight'] is not None else 0.085
+                    pickup_height, unload_height = self.dock_defaults(a['station'], b['station'])
+                    lift = a['forkHeight'] if a['forkHeight'] is not None else pickup_height
+                    down = b['forkHeight'] if b['forkHeight'] is not None else unload_height
                     travel = record['runHeight'] if record['runHeight'] is not None else lift
                     require(
                         self.supports('transport')
@@ -567,6 +578,8 @@ class RoboKitFleet(
                 return self.resend(j, body)
             if op == 'retry_leg':
                 return self.retry_leg(j, body)
+            if op == 'review_dock':
+                return self.review_dock(j, body)
             if op == 'reset_paused':
                 return self.reset_paused(j, body)
             if op == 'stop_after':
@@ -740,6 +753,7 @@ class RoboKitFleet(
             require(self.supports('chain_options', u.name) and len(segments) == 1, '附加属性只允许已授权直连段')
             segments[0].update(j['spec']['work']['options'][k])
         if j['kind'] == 'transport':
+            j.pop('dock_stopped', None)
             cargo_leg(j, segments)
         remaining = sum(self.roads().edges[a, b]['length'] for leg in j['legs'][k:] for a, b in leg)
         if j.get('gate') and not k:
@@ -760,7 +774,7 @@ class RoboKitFleet(
             j['sender_ns'] = time.perf_counter_ns()
         try:
             with u.serial:
-                require(not self.qualified(u.name, j['spec']), '发送前车辆能力不符')
+                require(not self.qualified(u.name, j['spec']) and self.dock_capable(u.name, j), '发送前车辆能力不符')
                 leaving = j['kind'] == 'charge' and j['leg'] == 1
                 p = u.guard(permit=not leaving)
                 if leaving:
@@ -789,6 +803,7 @@ class RoboKitFleet(
                 )
                 self.verify_active(u)
                 self.verify_roads(u)
+                self.check_dock_pose(j, p, current, before=True)
                 self.cargo_before(j, u)
                 require(not self.stop.is_set() and not self.error, '服务已冻结')
                 if not j.get('output_ns'):
@@ -912,6 +927,9 @@ class RoboKitFleet(
         area = self.roads().held(j)
         require((round(p['x'] / 0.5), round(p['y'] / 0.5)) in area, '偏离授权区域')
         k = j['leg']
+        if j['kind'] == 'transport' and not j.get('dock_steps'):
+            graph = self.dock_graph()
+            require(not graph or not set(j['goals']).intersection(graph.workcells), '旧版工位授权需人工核查，未核准继续')
         if j.get('blocked_send'):
             raise ValueError('发送前校验未通过，原段尚未发出。' + j['blocked_send']['detail'])
         if j['kind'] == 'standby' and j.get('parked_at'):
@@ -991,6 +1009,7 @@ class RoboKitFleet(
         current = statuses(p)
         if (
             j['state'] == 'executing'
+            and not self.dock_timeout(j)
             and not j.get('cancel')
             and [current.get(s['task_id']) for s in j['segments']] == j['progress']
             and check_route(p, j['segments'], j['progress'])
@@ -999,6 +1018,7 @@ class RoboKitFleet(
         states = self.read_segments(u, j, p)
         if any(v in (1, 2, 3) for v in states):
             self.stops.pop(j['id'], None)
+            require(not self.dock_timeout(j) or 3 in states, '工位动作超时，保留路权等待停车与反馈')
             state = (
                 'cancelling'
                 if j.get('cancel')
@@ -1113,7 +1133,11 @@ class RoboKitFleet(
                 )
         if j['kind'] == 'transport':
             check_permits(p)
+            self.check_dock_pose(j, p, position)
             self.cargo_after(j, u, p)
+            if self.dock_timeout(j):
+                j['dock_stopped'] = True
+                raise ValueError('工位动作超时且已停稳，待人工复核工位与货物')
         if j['kind'] in ('maintenance', 'inspection') and k == len(j['legs']) - 2 and not j.get('receipt'):
             self.save(j, 'awaiting_receipt', '已停靠，仅模拟人工工序。请记录核实结果，确认后才驶离', progress=states)
             return
@@ -1173,6 +1197,9 @@ class RoboKitFleet(
                 j['rounds_done'] = j.get('rounds_done', 0) + 1
                 self.event(u.name, 'cycle-exit', str(j['rounds_done']), j['id'])
                 if j['rounds_done'] < work['repeats'] and not j.get('finish_cycle'):
+                    if j.get('dock_order'):
+                        j.update(j.pop('dock_order'))
+                        j.pop('dock_steps', None)
                     for key in (
                         'grant',
                         'vehicle',
@@ -1323,17 +1350,19 @@ class RoboKitFleet(
                     continue
                 if start not in self.reachable_sources(j['goals'][0]) or start == j['goals'][0]:
                     continue
-                if self.qualified(name, j['spec']) or any(
-                    old['vehicle'] == name for old in j.get('retired', [])
+                if (
+                    self.qualified(name, j['spec'])
+                    or not self.dock_capable(name, j)
+                    or any(old['vehicle'] == name for old in j.get('retired', []))
                 ):
                     continue
                 if j['kind'] == 'chain' and j['spec']['chain'][0] != start:
                     continue
                 try:
-                    legs, _, distance = self.route(start, j['goals'])
+                    legs, _, distance, plan = self.planned_route(start, j)
                 except ValueError:
                     continue
-                if soc < 0.2 + self.projected(name, j, legs, distance)[2]:
+                if soc < 0.2 + self.projected(name, dict(j, **plan) if plan else j, legs, distance)[2]:
                     need = 'forecast'
             if not need:
                 continue
@@ -1451,6 +1480,8 @@ class RoboKitFleet(
                     refusals[reason] += 1
                     continue
                 condition = self.qualified(name, spec)
+                if not self.dock_capable(name, j):
+                    condition = '工位车型或叉高不符'
                 if condition:
                     reason = condition
                     refusals[reason] += 1
@@ -1459,7 +1490,7 @@ class RoboKitFleet(
                 start = p['current_station']
                 if j['kind'] == 'standby' and start == j['goals'][0]:
                     bids.append(self.bid(j, name, 0.0, (0.0, 0.0, 0.0, 0), p['battery_level'], False))
-                    best = 0.0, name, start, [], areas[name], False
+                    best = 0.0, name, start, [], areas[name], False, {}
                     break
                 if start not in sources or start == j['goals'][0]:
                     reason = '已在目标站' if start == j['goals'][0] else '当前站到首个目标不可达'
@@ -1470,8 +1501,7 @@ class RoboKitFleet(
                     refusals[reason] += 1
                     continue
                 try:
-                    legs, cells, distance = self.route(start, j['goals'])
-                    self.workcell_entry(j, legs)
+                    legs, cells, distance, plan = self.planned_route(start, j)
                 except ValueError as exc:
                     reason = str(exc)
                     refusals[reason] += 1
@@ -1480,7 +1510,8 @@ class RoboKitFleet(
                     reason = '满电，无法取得补能增量'
                     refusals[reason] += 1
                     continue
-                metrics = self.projected(name, j, legs, distance)
+                planned = dict(j, **plan) if plan else j
+                metrics = self.projected(name, planned, legs, distance)
                 if p['battery_level'] < metrics[2] + (0.02 if j['kind'] == 'charge' else 0.2):
                     reason = '电量不足或需补能'
                     refusals[reason] += 1
@@ -1514,12 +1545,12 @@ class RoboKitFleet(
                         continue
                     legs, cells, distance = replacement
                 proposal = self.bid(
-                    j, name, distance, metrics, p['battery_level'], legs[-1][-1][1] != j['goals'][-1]
+                    planned, name, distance, metrics, p['battery_level'], legs[-1][-1][1] != j['goals'][-1]
                 )
                 bids.append(proposal)
                 cost = proposal['score']
                 if best is None or cost < best[0]:
-                    best = cost, name, start, legs, cells, bool(blockers)
+                    best = cost, name, start, legs, cells, bool(blockers), plan
             if not best:
                 self.waiting[j['id']] = reason
                 self.reasons[j['id']] = dict(
@@ -1529,7 +1560,8 @@ class RoboKitFleet(
                     mode=self.policy['mode'],
                 )
                 continue
-            _, name, start, legs, cells, detoured = best
+            _, name, start, legs, cells, detoured, plan = best
+            j.update(plan)
             self.record_selection(j, name, bids, refusals)
             if not j.get('planned_ns'):
                 j['planned_ns'] = time.perf_counter_ns()

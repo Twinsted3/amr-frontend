@@ -13,6 +13,7 @@ FUNCTIONS = frozenset(
         'reset',
         'chain_options',
         'transport',
+        'pallet_recognition',
         'charge',
         'automatic_charge',
         'human_work',

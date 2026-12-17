@@ -1,6 +1,7 @@
 """Workcell side effects, including station-to-station forwarding with an observed RFID."""
 import time
 from field.robokit_evidence import require, load_matches
+from field.robokit_docks import ProfiledDocks, dock_step
 from field.site_operations import finite
 
 
@@ -30,8 +31,16 @@ def cargo_leg(j, segments):
     stage = phases(j)[j['leg']]
     lift, down = work.get('lift', 0.22), work.get('down', 0.085)
     travel = work.get('travel', lift)
+    dock = dock_step(j)
+    if dock:
+        lift, down, travel = dock.get('lift', lift), dock.get('down', down), dock['travel']
+        if 'method' in dock:
+            for segment in segments:
+                segment.update(method=dock['method'], max_speed=dock['max_speed'])
     if stage == 'pickup':
         segments[-1].update(operation='ForkLoad', start_height=down, end_height=lift)
+        if dock.get('recognize'):
+            segments[-1]['recognize'] = True
         j['custody'] = dict(
             state='pickup_pending',
             station=j['goals'][j['leg']],
@@ -55,7 +64,7 @@ def cargo_leg(j, segments):
             )
 
 
-class CargoOperations:
+class CargoOperations(ProfiledDocks):
     def prepare_cargo(self, spec, kinds, goals, others):
         work = spec.get('work', {})
         plan = ['pickup'] + ['travel'] * len(work.get('via', [])) + ['dropoff', 'exit']
@@ -143,6 +152,9 @@ class CargoOperations:
                 continue
             node = j['goals'][i]
             p = points[node]
+            if p.get('workcell'):
+                require(j.get('dock_steps') and j['dock_steps'][i]['dock'] == node, '工位缺少进退授权')
+                continue
             entry = legs[i][-1][0]
             exit_to = legs[i + 1][0][1]
             before = [a.get('stringValue') for a in p.get('property', []) if a.get('key') == 'prepoint']
@@ -172,6 +184,9 @@ class CargoOperations:
         return seq
 
     def cargo_before(self, j, u):
+        if j.get('dock_steps') and needs_load(j):
+            mass = u.wire.call(1028).get('fork_pressure_actual')
+            require(finite(mass) and 0 < mass <= dock_step(j)['payload'], '实测载荷不符合工位限制')
         if not j.get('exchange'):
             return
         stage = phases(j)[j['leg']]
@@ -182,7 +197,8 @@ class CargoOperations:
         if stage in ('pickup', 'dropoff'):
             self.bin_state(u, j['goals'][j['leg']], stage == 'pickup')
         if stage == 'pickup':
-            self.bin_state(u, j['goals'][j['leg'] + 1], False)
+            target = phases(j).index('dropoff', j['leg'] + 1)
+            self.bin_state(u, j['goals'][target], False)
 
     def cargo_after(self, j, u, p):
         k = j['leg']
@@ -194,15 +210,21 @@ class CargoOperations:
         expected = (
             lift if stage == 'pickup' else work.get('travel', lift) if loaded else work.get('down', 0.085)
         )
+        dock = dock_step(j)
+        profile = self.dock_limit(j)
+        if dock:
+            expected = dock['expected']
+        tolerance = min(0.005, profile.fork_tolerance_m) if profile else 0.005
         actual = u.wire.call(1028)
         for sample in (actual, p.get('fork')):
             require(
                 load_matches(sample, loaded)
-                and sample['fork_pressure_actual'] <= u.caps.capacity
+                and sample['fork_pressure_actual']
+                <= min(u.caps.capacity, dock.get('payload', u.caps.capacity))
                 and sample.get('fork_auto_flag') is True
-                and finite(sample.get('fork_height'))
-                and abs(sample['fork_height'] - expected) < 0.005,
-                '等待货叉高度和载荷核对',
+                and u.caps.height(sample.get('fork_height'))
+                and (expected is None or abs(sample['fork_height'] - expected) < tolerance),
+                '等待货叉高度和载荷核对，检查工位限制' if dock else '等待货叉高度和载荷核对',
             )
         evidence = dict(
             grant=j['grant'],
@@ -217,6 +239,18 @@ class CargoOperations:
             height=actual['fork_height'],
             at_ns=time.perf_counter_ns(),
         )
+        if profile:
+            evidence.update(
+                dock=dock['dock'],
+                motion=dock['motion'],
+                pallet=profile.pallet,
+                expected=expected,
+                limit=dock['payload'],
+                recognition_requested=dock.get('recognize', False),
+                map_id=j['map_id'],
+                map_version=profile.map_version,
+                clearance_checked=dock['motion'] == 'egress',
+            )
         transfer = j.get('exchange')
         if transfer:
             tags = u.wire.call(1015).get('rfids')
@@ -230,7 +264,7 @@ class CargoOperations:
             j['custody'] = dict(evidence, state='aboard', holder=u.name)
         elif stage == 'dropoff':
             j['custody'] = dict(evidence, state='at_station', holder=station)
-        else:
+        elif stage == 'exit':
             j['custody'] = dict(j.get('custody', {}), cleared=station, cleared_ns=evidence['at_ns'])
         j['_cargo_record'] = evidence
 
@@ -239,7 +273,9 @@ class CargoOperations:
         if not hand:
             return False
         require(
-            j['custody'].get('cleared') == j['goals'][-1] and j['custody'].get('holder') == j['goals'][-2],
+            j['custody'].get('cleared') == j['goals'][-1]
+            and j['custody'].get('holder')
+            == (j['spec']['target'] if hand.get('released_ns') else hand['station']),
             '工位未确认移交',
         )
         if hand.get('released_ns'):
@@ -255,6 +291,9 @@ class CargoOperations:
             first_exit=j['goals'][-1],
         )
         j['goals'] = [hand['station'], j['spec']['target'], j['spec']['exit']]
+        j['phases'] = ['pickup', 'dropoff', 'exit']
+        j.pop('dock_steps', None)
+        j.pop('dock_order', None)
         for key in ('vehicle', 'grant', 'segments', 'progress', 'legs', 'leg', 'start', 'completed_legs'):
             j.pop(key, None)
         self.save(j, 'queued', '已复核交接工位、空载及首车清场，等待接续车')

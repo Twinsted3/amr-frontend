@@ -5,7 +5,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
   const titles={finish_cycle:'本轮后结束',normal:'普通',urgent:'加急',expedite:'插队',cancel:'取消',
     pause:'暂停',resume:'继续',replace:'替换目标',reassign:'转派',finish_standby:'结束待命',stop_after:'按段截停',
     receipt:'人工确认',resend:'同号重发',retry_leg:'核实未发段',redo:'新单重做',stop_charge:'中止补能',
-    reset_paused:'暂停中复位',confirm_clear:'复核道路清场'};
+    reset_paused:'暂停中复位',confirm_clear:'复核道路清场',review_dock:'复核工位超时'};
   const empty=['move','return','standby'];
   const tr=(items,action='')=>'<tr>'+items.map(v=>'<td>'+escape(v)+'</td>').join('')+action+'</tr>';
   const byType=(s,kind)=>s.stations.filter(n=>s.point_types[n]===kind);
@@ -39,6 +39,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     }
     if(j.state==='standby')op.push('finish_standby');
     if(j.state==='awaiting_receipt')op.push('receipt');
+    if(j.state==='unknown'&&j.dock_stopped&&allows('transport'))op.push('review_dock');
     if(j.state==='charging'&&j.power==='starting')op.push('stop_charge');
     if(j.state==='unknown'&&allows('redispatch')){
       if(j.missing&&j.kind==='move'&&!j.replayed&&!j.rejected_api&&canChange&&!j.cancel)op.push('resend');
@@ -118,6 +119,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(type==='transport'){
       order.pickup=$('rk-pick').value;
       if($('rk-mass').value)order.weight_kg=$('rk-mass').valueAsNumber;
+      if($('rk-pallet').value)order.pallet=$('rk-pallet').value;
       if($('rk-transfer').value==='more'){
         order.additional=$('rk-extra').value.trim().split('/').map(value=>{
           const pair=value.split(/[,，]/).map(s=>s.trim());
@@ -180,6 +182,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       receipt:'仅记录本机模拟人工工序。核实实际工作后填写结果，随后车辆将驶离。',
       resend:'核实 1110 返回的连续缺失后段，保留原授权和段号。只可重发一次。',
       retry_leg:'仅用于确认未发出的搬运段，服务器将重新核对载荷、工位和车辆。',
+      review_dock:'核对超时工位、实际停车位置、货叉与实物归属，填写复核说明。服务器仍会复查原段终态。',
       redo:'以新单号重新选车，原单和失败记录保留。',
       stop_charge:'确认中止本次补能，核实停止供电后才驶离。',
       reset_paused:'须先核实停车、周边和货物。仅解除该车软急停，确认仍处于暂停后才能另行继续。',
@@ -194,7 +197,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     $('rk-change-target').hidden=op!=='replace';
     $('rk-change-robot').hidden=op!=='reassign';
     $('rk-change-id').hidden=op!=='redo';
-    $('rk-change-note').hidden=!['receipt','reset_paused','confirm_clear'].includes(op);
+    $('rk-change-note').hidden=!['receipt','reset_paused','confirm_clear','review_dock'].includes(op);
     $('rk-change-status').textContent='';
     if(cut){
       const choices=j.segments.slice(0,-1).filter((s,i)=>[1,3].includes(j.progress[i]));
@@ -226,6 +229,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(op==='redo')data.new_id=$('rk-new-id').value.trim();
     if(op==='resend')data.task_id=j.missing.task_id;
     if(op==='retry_leg')data.task_id=j.blocked_send.task_id;
+    if(op==='review_dock'){data.task_id=j.segments.at(-1).task_id;data.note=$('rk-note').value.trim();}
     $('rk-apply').disabled=true;
     if(await send('fleet/tasks',data))$('rk-action').close();
     else $('rk-change-status').textContent=$('rk-result').textContent;
@@ -269,6 +273,14 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
           (c.after.robot||'自动')+' / '+c.after.target,c.parked])));
       html+='<h3>授权与段号</h3>'+table(['车辆','授权','路线','段号'],
         info.intents.flatMap(g=>g.segments.map(s=>tr([g.vehicle,g.grant,s.source_id+' → '+s.id,s.task_id]))));
+      if(j.dock_steps?.length){
+        const phases={approach:'前置站',maneuver:'调姿',ingress:'倒入作业',egress:'正向清场'};
+        html+='<h3>工位执行要求</h3>'+table(['工位','目标','工序','限速（m/s）','目标叉高（m）','限载（kg）','取货识别'],
+          j.dock_steps.filter(v=>v.dock).map(v=>tr([v.dock,v.goal,phases[v.motion],v.max_speed,
+            v.expected==null?'—':v.expected.toFixed(3),v.payload,v.recognize?'已要求':'—'])));
+      }
+      if(j.dock_reviews?.length)html+='<h3>工位超时复核</h3>'+table(['车辆','段号','复核记录'],
+        j.dock_reviews.map(v=>tr([v.vehicle,v.task_id,v.note])));
       if(info.cargo.length)html+='<h3>取卸和驶离凭证</h3>'+table(['车辆','阶段','站点','货叉高度（m）','载荷（kg）','标签'],
         info.cargo.map(c=>tr([c.vehicle,({pickup:'取货',dropoff:'卸货',travel:'途经',exit:'驶离'})[c.stage],c.station,c.height,c.mass,c.tag])));
       html+='<h3>最新事件</h3>'+table(['时间','车辆','状态','记录'],

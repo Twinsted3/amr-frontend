@@ -71,6 +71,8 @@ class Controller(Motion, Vehicle):
         self.fork.update(fork_pressure_actual=0.0, fork_height=0.085)
         self.reverse = set()
         self.tracks = {}
+        self.docks = {}
+        self.pallet_recognition = True
         self.track = deque()
         self.operations = []
         self.load = False
@@ -246,6 +248,45 @@ class Controller(Motion, Vehicle):
         ):
             return {'ret_code': 40001}
         start, seen, loaded = self.station, set(), self.load
+        nodes = [start] + [m.get('id') if isinstance(m, dict) else None for m in moves]
+        if not all(isinstance(key, str) for key in nodes):
+            return {'ret_code': 40001}
+        cell = self.docks.get(nodes[-1])
+        leaving = self.docks.get(start)
+        if any(node in self.docks for node in nodes[1:-1]):
+            return {'ret_code': 40001}
+        if cell or leaving:
+            # Validate against the map actually installed in this controller.
+            path = cell['ingress'] if cell else leaving['egress']
+            if nodes != path or any(
+                not number(m.get('max_speed'))
+                or not 0 < m['max_speed'] <= 0.28
+                or m.get('method') != ('backward' if cell else 'forward')
+                for m in moves
+            ):
+                return {'ret_code': 40001}
+        if cell:
+            op = 'ForkUnload' if loaded else 'ForkLoad'
+            height = cell.get('fork_zero_m', 0.0) + cell['dropoff_height_m' if loaded else 'pickup_height_m']
+            target = moves[-1]
+            if (
+                target.get('operation') != op
+                or not number(target.get('end_height'))
+                or abs(target['end_height'] - height) > 0.00001
+                or cell.get('kind', 'transfer') not in ('transfer', 'dropoff' if loaded else 'pickup')
+                or (
+                    not loaded
+                    and (
+                        target.get('recognize', False) is not cell.get('recognition', True)
+                        or not number(target.get('start_height'))
+                        or abs(
+                            target['start_height'] - cell.get('fork_zero_m', 0.0) - cell['dropoff_height_m']
+                        )
+                        > 0.00001
+                    )
+                )
+            ):
+                return {'ret_code': 40001}
         for m in moves:
             if not isinstance(m, dict) or set(m) - {
                 'id',
@@ -257,6 +298,7 @@ class Controller(Motion, Vehicle):
                 'fork_mid_height',
                 'start_height',
                 'end_height',
+                'recognize',
             }:
                 return {'ret_code': 40001}
             target, uid = m.get('id'), m.get('task_id')
@@ -276,6 +318,22 @@ class Controller(Motion, Vehicle):
             ):
                 return {'ret_code': 40001}
             height = m.get('operation') == 'ForkHeight'
+            if 'recognize' in m and (
+                m.get('operation') != 'ForkLoad'
+                or type(m['recognize']) is not bool
+                or not self.pallet_recognition
+            ):
+                return {'ret_code': 40001}
+            if any(
+                k in m and (not number(m[k]) or not 0.085 <= m[k] <= 1.6)
+                for k in ('fork_mid_height', 'start_height', 'end_height')
+            ):
+                return {'ret_code': 40001}
+            if any(k in m for k in ('start_height', 'end_height')) and m.get('operation') not in (
+                'ForkLoad',
+                'ForkUnload',
+            ):
+                return {'ret_code': 40001}
             if height and (loaded or 'fork_mid_height' not in m or self.types[target] != 'LocationMark'):
                 return {'ret_code': 40001}
             if 'fork_mid_height' in m and (
@@ -287,7 +345,10 @@ class Controller(Motion, Vehicle):
                     self.types[target] != 'ActionPoint'
                     or m is not moves[-1]
                     or m['operation'] != ('ForkUnload' if loaded else 'ForkLoad')
-                    or not 0.08 <= m.get('end_height', -1) <= 1.6
+                    or not 0.085 <= m.get('end_height', -1) <= 1.6
+                    or 'start_height' not in m
+                    or (m['start_height'] > m['end_height']) is not loaded
+                    or m['start_height'] == m['end_height']
                 ):
                     return {'ret_code': 40001}
             start = target
@@ -556,6 +617,7 @@ class Controller(Motion, Vehicle):
             ):
                 reverse.add(pair)
         self.points, self.angles, self.stations, self.types = points, angles, stations, types
+        self.docks = {p['instanceName']: p['workcell'] for p in doc['advancedPointList'] if 'workcell' in p}
         self.tracks, self.reverse, self.edge_names, self.edges = tracks, reverse, names, set(tracks)
         self.stock = {k for k in points if types[k] == 'ActionPoint' and k.startswith('P')}
         self.identity.update(current_map=name, current_map_md5=map_token(doc))
@@ -676,6 +738,7 @@ if __name__ == '__main__':
             'reject-once',
             'fail-first',
             'no-pallet',
+            'no-recognition',
             'no-pressure',
             'lose-suffix',
             'bin-offline',
@@ -704,6 +767,7 @@ if __name__ == '__main__':
     parser.add_argument('--ready-file', help='监听全部建立后，在新文件内写入进程号')
     parser.add_argument('--forget-history', action='store_true', help='重启时清空任务记录，保留地图、位置和货态')
     parser.add_argument('--kinematic', action='store_true', help='采用限速、加减速及参考叉高速度')
+    parser.add_argument('--without-recognition', action='store_true', help='模拟未安装托盘识别功能的控制器')
     args = parser.parse_args()
     if args.legacy_scan_udp and args.version != 1:
         parser.error('UDP 只在旧版场景启用')
@@ -745,6 +809,7 @@ if __name__ == '__main__':
         peer.raw_index_reply = args.raw_index_reply
         peer.motion_log = motions
         peer.kinematic = args.kinematic
+        peer.pallet_recognition = not args.without_recognition
         peer.faults.update(args.fault)
         peer.trace_output = trace
         peer.effects = effects
