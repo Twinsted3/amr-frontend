@@ -76,7 +76,8 @@ def sample(root, folder):
 def observe(pid, folder, output, period):
     record = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
     if not any(
-        a.endswith((b'robokit_trial.py', b'robokit_endurance.py', b'robokit_load.py')) for a in record
+        a.endswith((b'robokit_trial.py', b'robokit_endurance.py', b'robokit_load.py', b'robokit_shift.py'))
+        for a in record
     ):
         raise RuntimeError('expected an isolated RoboKit workload driver')
     identity = (Path('/proc') / str(pid) / 'stat').read_text().split(') ', 1)[1].split()[19]
