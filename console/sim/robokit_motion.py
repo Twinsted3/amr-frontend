@@ -70,6 +70,7 @@ class Motion:
             track=list(self.track),
             state=data,
             disabled=sorted(self.equipment.disabled),
+            obstacles=self.equipment.obstacles,
             push=self.equipment.persistent_push,
             containers=self.equipment.containers,
             recorded_ns=time.time_ns(),
@@ -110,6 +111,7 @@ class Motion:
         self.stock = set(state['stock'])
         self.track = deque(state['track'])
         self.equipment.disabled = set(state['disabled'])
+        self.equipment.obstacles = state.get('obstacles', {})
         self.push_options = self.equipment.persistent_push = state['push']
         self.equipment.containers = state['containers']
         for key in (

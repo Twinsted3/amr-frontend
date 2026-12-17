@@ -1,5 +1,6 @@
 /* Read-only position view. The common canvas owns geometry, projection and navigation. */
 let debugSceneKey, debugMapPose;
+let debugObstacles = [], debugObstacleStatus = '';
 let debugPositionPending = false;
 let debugPositionEpoch = 0;
 let debugPositionReadAt = -Infinity;
@@ -93,8 +94,9 @@ function renderDebugPositionMap(status) {
   canvas.dataset.mapLoaded = String(hasMap);
   canvas.dataset.sceneObstacles = String(geometry?.obstacles?.length ?? 0);
   const obstacles = geometry?.obstacles?.length;
-  debugPositionText('debug-position-obstacles', obstacles ? '场景静态障碍物 ' + obstacles + ' 处'
-    : '实时障碍物数据未接入');
+  canvas.dataset.userObstacles = String(hasMap ? debugObstacles.length : 0);
+  debugPositionText('debug-position-obstacles', debugObstacleStatus ||
+    (obstacles ? '场景静态障碍物 ' + obstacles + ' 处' : '实时障碍物数据未接入'));
   debugPositionText('debug-position-map-status', status);
   for (const id of ['zoom-in', 'zoom-out', 'fit']) $(id).disabled = !hasMap;
   if (hasMap) {
@@ -111,6 +113,8 @@ function renderDebugPositionMap(status) {
 function setDebugPositionFeedback(online, pose, message) {
   const status = $('debug-position-pose-status');
   debugMapPose = pose;
+  debugObstacles = [];
+  debugObstacleStatus = '';
   status.dataset.state = pose ? 'visible' : 'unavailable';
   debugPositionText('debug-position-vehicle-status', online == null ? '车辆状态待确认' : online ? '车辆在线' : '车辆离线');
   debugPositionText('debug-position-pose-status', pose
@@ -119,6 +123,25 @@ function setDebugPositionFeedback(online, pose, message) {
 }
 
 function drawDebugPositionOverlay(drawing) {
+  if (debugMapPose && debugObstacles.length) {
+    const ctx = drawing.context;
+    ctx.save();
+    ctx.fillStyle = 'rgba(245, 135, 32, 0.42)';
+    ctx.strokeStyle = '#b44713';
+    ctx.lineWidth = 2;
+    for (const region of debugObstacles) {
+      ctx.beginPath();
+      region.points.forEach((point, i) => {
+        const [x, y] = drawing.project(point);
+        if (i) ctx.lineTo(x, y);
+        else ctx.moveTo(x, y);
+      });
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
   canvas.dataset.vehicleVisible = String(Boolean(debugMapPose &&
     drawMapVehicle(drawing, debugMapPose, debugMapPose.name, '#409eff', '#174c73')));
 }
@@ -164,6 +187,17 @@ async function refreshDebugPosition() {
     const versionUnconfirmed = geometry?.versionConfirmed === false;
     setDebugPositionFeedback(online, geometry && !versionUnconfirmed ? pose : null,
       versionUnconfirmed ? '位姿未显示 · 运行地图版本待确认' : poseText);
+    const barriers = !isSimulation && data.rk && runtime?.user_obstacles;
+    if (barriers && (barriers.protected || barriers.pending?.ticket || barriers.fault)) {
+      const {verified, regions, map_id: mapId} = barriers;
+      if (verified === true && debugMapPose && debugSceneKey === 'library:' + mapId &&
+          snapshot.active_map_id === mapId && Array.isArray(regions) && regions.length === barriers.protected &&
+          regions.every(r => Array.isArray(r?.points) && r.points.length === 4 &&
+            r.points.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)))) {
+        debugObstacles = regions;
+      }
+      debugObstacleStatus = debugObstacles.length ? '已核实动态障碍物 ' + debugObstacles.length + ' 处' : '动态障碍物待核对';
+    }
     const mapLabel = versionUnconfirmed ? '参考地图 · 运行版本待确认'
       : geometry && map.label + ' · ' + (map.name ?? geometry.name ?? '已加载');
     renderDebugPositionMap(mapLabel || '地图数据不可用');

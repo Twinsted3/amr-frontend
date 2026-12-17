@@ -211,7 +211,9 @@
     $('rk-nav').textContent=({0:'空闲',2:'运动中',4:'已结束',5:'异常',6:'已取消'})[car.navigation]||'待核对';
     $('rk-lock').textContent=car.owned?'已持有控制权':car.owner?'其他控制方 '+car.owner:'未持有控制权';
     $('rk-map').textContent=state.active_map_name||'未确认生效地图';
-    $('rk-hold').textContent=state.error||(state.fork_request?.vehicle?'等待 '+state.fork_request.vehicle+' 货叉稳定反馈':'')||(!state.writable?'只读部署':state.hold||state.energy_wait?.[car.id]||
+    const obstacle=state.user_obstacles;
+    const review=obstacle?.pending?.ticket ? obstacle.pending.vehicle+' 动态障碍物待复核 · 票据 '+obstacle.pending.ticket : obstacle?.fault;
+    $('rk-hold').textContent=state.error||review||(state.fork_request?.vehicle?'等待 '+state.fork_request.vehicle+' 货叉稳定反馈':'')||(!state.writable?'只读部署':state.hold||state.energy_wait?.[car.id]||
       (state.cycles.length?'互等，保留占用 '+JSON.stringify(state.cycles):''));
     document.querySelector('[data-op=scan_sync]').hidden=state.scan.vehicle!==car.id||!['starting','building'].includes(state.scan.state);
     $('rk-scan').textContent=state.scan.vehicle ?
@@ -226,6 +228,7 @@
     for(const b of document.querySelectorAll('.rk button[data-op],.rk button[data-dir]')){
       const op=b.dataset.op;
       b.disabled=pending||(!b.dataset.act&&!registry().connected)||(!b.dataset.act&&!car.online&&op!=='status')
+        ||((obstacle?.protected||review)&&(b.dataset.dir||['scan','jog','translate','rotate','arc'].includes(op)))
         ||(op==='download'&&!$('rk-source').value)||(op==='scan'&&!!state.scan.vehicle)
         ||(op==='finish'&&(!state.scan.vehicle||state.scan.vehicle!==car.id||state.scan.state==='building'))
         ||(op==='result'&&(state.scan.vehicle!==car.id||state.scan.state!=='building'))

@@ -183,6 +183,53 @@ class Records(Check):
         expect(self.box('count')).to_have_text('共 13 条')
         self.record([150, 151, 152], '两次撤销删除，最终确认归档，原库重启后仍留 13 条，车端未接收任何段')
 
+    def withdraw(self):
+        # Keep V1 parked so the task stays queued. Only the original CAS row may cancel it.
+        t = self.t
+        t.provision()
+        t.orders([dict(id='parked', robot='V1', target='A1', type='standby')])
+        t.task('parked', 'standby')
+        self.ready()
+        self.tab('chain')
+        self.box('new').click()
+        self.opened()
+        name = 'queued-withdraw'
+        self.field('chainName').fill(name)
+        self.field('chainJson').fill(json.dumps([dict(source_id='A1', id='B1')]))
+        self.box('save').click()
+        expect(self.row(name)).to_contain_text('待执行')
+        key = t.api('task-management/chain')['items'][0]['id']
+        self.action(name, 'execute').click()
+        j = t.task(key, 'queued')
+        assert not j.get('output_ns') and not j.get('grant')
+        expect(self.action(name, 'cancel')).to_be_enabled()
+        assert self.calls[-1]['url'].endswith('/api/field/execute-record')
+        before = len(self.calls)
+        self.action(name, 'cancel').click()
+        expect(self.box('confirm-title')).to_have_text('取消任务')
+        self.box('confirm-dialog').locator('[value=dismiss]').click()
+        expect(self.box('confirm-dialog')).to_be_hidden()
+        assert len(self.calls) == before and t.task(key, 'queued')['revision'] == j['revision']
+        self.action(name, 'cancel').click()
+        self.box('confirm-button').click()
+        expect(self.row(name)).to_contain_text('已取消')
+        expect(self.action(name, 'execute')).to_be_disabled()
+        expect(self.action(name, 'cancel')).to_be_disabled()
+        assert len(self.calls) == before + 1
+        command = self.calls[-1]
+        assert command['status'] == 200 and command['body']['operation'] == 'cancel'
+        assert command['body']['id'] == key and command['body']['revision'] == j['revision']
+        final = t.task(key, 'cancelled')
+        assert not final.get('output_ns') and not final.get('grant')
+        t.action(t.task('parked', 'standby'), 'finish_standby')
+        t.task('parked', 'succeeded')
+        t.restart()
+        self.goto('/tasks?tab=chain')
+        expect(self.row(name)).to_contain_text('已取消')
+        assert t.verify()['accepted'] == 0
+        self.shot('withdrawn')
+        self.record(['T-queue-cancel'], '原任务链行撤回确认不发请求，确认取消仅一次，原库重启后仍已取消，授权和车辆接收均为零')
+
     def reach(self):
         from robokit_fork_trial import EXTEND, RETRACT
 
@@ -301,7 +348,7 @@ def fixture(t, case):
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('folder', type=Path)
-    names = ['draft', 'chain', 'reach']
+    names = ['draft', 'chain', 'reach', 'withdraw']
     p.add_argument('--cases', nargs='+', choices=names, default=names)
     args = p.parse_args()
     run_suite(Records, args.cases, args.folder, 37104, 18771, fixture)

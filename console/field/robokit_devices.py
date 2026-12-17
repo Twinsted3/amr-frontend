@@ -1,12 +1,14 @@
 """Named, deployment-scoped device operations. Never accept a port, raw RPC number or arbitrary file path."""
 import base64
 import json
+import math
 import re
 import time
 
 from field.robokit_contract import BY_NAME, RPC
 from field.robokit_evidence import require, load_matches, scan_state, statuses
 from field.robokit_tcp import Rejected
+from field.robokit_obstacles import ObstacleRules, matches
 from field.site_operations import finite
 
 NAME = re.compile(r'[a-zA-Z0-9_-]{1,64}')
@@ -141,13 +143,16 @@ def strings(value):
 
 def validate_rectangle(p):
     columns(p, RECT)
-    require(NAME.fullmatch(p['name']), '障碍物名称不合法')
+    require(isinstance(p['name'], str) and NAME.fullmatch(p['name']), '障碍物名称不合法')
     coords = [(p['x' + str(i)], p['y' + str(i)]) for i in range(1, 5)]
     require(all(finite(v) and abs(v) < 1e5 for row in coords for v in row), '矩形坐标无效')
     sides = [(a - x, b - y) for (x, y), (a, b) in zip(coords, coords[1:] + coords[:1])]
     require(
         all(x * x + y * y > 1e-8 for x, y in sides)
-        and all(abs(x * a + y * b) < 1e-7 for (x, y), (a, b) in zip(sides, sides[1:] + sides[:1])),
+        and all(
+            abs(x * a + y * b) <= min(1e-7, 1e-6 * math.hypot(x, y) * math.hypot(a, b))
+            for (x, y), (a, b) in zip(sides, sides[1:] + sides[:1])
+        ),
         '障碍物须为按顺序排列的非退化矩形',
     )
 
@@ -259,7 +264,7 @@ def encode_device(op, args, attachment, unit):
     if op in (4350, 4351):
         validate_rectangle(d)
     if op == 4352:
-        require(NAME.fullmatch(d['name']), '只允许具名解除')
+        require(isinstance(d['name'], str) and NAME.fullmatch(d['name']), '只允许具名解除')
     if op == 4356:
         require(
             unit.row.get('shape_target') == d['object'] and d['object'] in ('shelf', 'goods'),
@@ -351,11 +356,6 @@ def expected_feedback(op, d, unit):
             actual.get('header', {}).get('seq') == d['seq'] and isinstance(actual.get('bins'), list),
             actual,
         )
-    if op in (4350, 4351, 4352):
-        objects = call(1019)['user_objects']
-        names = {o['name'] for o in objects}
-        records = d if isinstance(d, list) else [d]
-        return all((row['name'] in names) == (op != 4352) for row in records), objects
     if op in (6801, 6802, 6803, 6804):
         containers = call(1020)['containers']
         check_slots = {c['container_name']: c for c in containers}
@@ -408,7 +408,7 @@ def as_json(value):
     return value
 
 
-class DeviceOperations:
+class DeviceOperations(ObstacleRules):
     def device_result(self, ticket, phase, sequence=None, *, released=False):
         with self.dispatch.lock, self.db:
             row = self.db.execute(
@@ -539,6 +539,7 @@ class DeviceOperations:
                 '人工复核故障后填写处理记录',
             )
         movement = op in (3051, 3106)
+        barrier = self.prepare_obstacles(u, op, data, ticket, p) if op in (4350, 4351, 4352) else None
         if movement:
             require(
                 self.motion
@@ -550,6 +551,7 @@ class DeviceOperations:
             )
             self.verify_map(u, p)
             self.verify_active(u)
+            self.verify_obstacles(manual=True)
             start = p['current_station']
             target = data['id'] if op == 3051 else start
             if op == 3051:
@@ -585,8 +587,15 @@ class DeviceOperations:
                 state = self.dispatch.state()
                 state['rk_device'] = intent
                 self.dispatch.store_state(state)
+            if barrier:
+                state = self.dispatch.state()
+                state['rk_barrier_pending'] = barrier
+                self.dispatch.store_state(state)
         if movement:
             self.device_intent = intent
+        if barrier:
+            self.barrier_pending = barrier
+            self.barrier_check = 0
         self.event(u.name, 'device-intent', f'{ticket} {action} {op}')
         try:
             if op == 9300:
@@ -605,6 +614,9 @@ class DeviceOperations:
                 sequence = u.wire.exchange[1]
         except Rejected as exc:
             self.event(u.name, 'device-rejected', f'{ticket} {exc.code}')
+            if barrier:
+                self.complete_obstacles(u, ticket, 'rejected', sequence=u.wire.exchange[1])
+                raise
             self.device_result(
                 ticket,
                 'rejected',
@@ -636,6 +648,11 @@ class DeviceOperations:
                 except ValueError:
                     continue
             require(confirmed, '调试动作未决，请按原编号核对')
+        elif barrier:
+            feedback = call(1019).get('user_objects')
+            self.verify_map(u, u.guard())
+            self.verify_active(u)
+            confirmed = matches(feedback, self.expected_objects(u, barrier['target']))
         elif op == 1799:
             confirmed = call(1800, data) == binary
         elif op in (6030, 6034):
@@ -688,7 +705,10 @@ class DeviceOperations:
                     break
                 time.sleep(0.035)
         status = 'verified' if confirmed else 'mismatch' if confirmed is False else 'acknowledged'
-        self.device_result(ticket, status, sequence)
+        if barrier and confirmed:
+            self.complete_obstacles(u, ticket, status, sequence=sequence)
+        else:
+            self.device_result(ticket, status, sequence)
         self.event(u.name, 'device-' + status, ticket)
         return dict(
             ticket=ticket,

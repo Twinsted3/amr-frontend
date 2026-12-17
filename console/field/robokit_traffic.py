@@ -163,6 +163,8 @@ class Traffic:
             else ()
         )
         blockers = passage_blockers(name, claim, areas.items(), limits)
+        if self.barrier_cells and not self.barrier_cells.isdisjoint(claim):
+            blockers.add(self.barrier_label)
         if include_cases:
             for case_id, reserved in self.reservations.items():
                 if name not in self.cases[case_id]['members'] and not reserved.isdisjoint(claim):
@@ -170,9 +172,11 @@ class Traffic:
         return sorted(blockers)
 
     def routing_exclusions(self, name, areas):
-        if not self.controls['zones'] and not self.reservations:
+        if not self.controls['zones'] and not self.reservations and not self.barrier_cells:
             return areas
         result = dict(areas)
+        if self.barrier_cells:
+            result['obstacles', 0] = self.barrier_cells
         # Virtual exclusions are used only in path search, never as controller names.
         for i, (anchors, _, _) in enumerate(self.limits(name, areas)):
             result['capacity', i] = anchors

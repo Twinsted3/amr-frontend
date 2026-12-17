@@ -37,6 +37,7 @@ python3 -B tools/robokit_local.py runtime/plant-01 --resume
 |---|---|---|
 | 从无图开始 | `python3 -B tools/robokit_local.py runtime/blank-01 --scenario blank` | V1 取权、扫图、原编辑器建立 LM1 与 LM2、双向连线、保存图版、应用、定位、往返 |
 | 四车与故障 | `python3 -B tools/robokit_local.py runtime/fleet-01 --scenario fleet --exercise-faults` | V3 在途失权，V4 不能提前进入共享通道。再核对 RFID 交接、多工位、充电和清场 |
+| 动态障碍物 | `python3 -B tools/robokit_obstacle_trial.py runtime/obstacles-01` | 独立验证封路、跨车旁路、明确拒绝、双端重启及添加和解除时的丢包。Windows 已安装 Edge 和 Playwright 时可加 `--edge` 核对原 CAS |
 | 只读协议 | `python3 -B console/app.py --mode field --robokit-config console/field/robokit-loopback.example.json --port 18672 --db runtime/read-only.db` | 先另开终端执行 `python3 -B console/sim/robokit_controller.py --base 24004 --speed 1`。省略写入开关。浏览器端口改 18672，检查在线、只读及未持锁，两个终端依次 Ctrl+C |
 
 - 端口占用或 PID 不符时停止本次操作，核实 `run-*/ready.json`、`process.log` 和原终端。另选一组空闲端口与新目录。启动失败后保留目录，不覆盖原始数据。

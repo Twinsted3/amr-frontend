@@ -173,6 +173,14 @@ class Editor(Check):
             get('wcPallet').select_option('800x1200')
             get('wcPayload').fill('800')
             get('wcTimeout').fill('60')
+            if a == 'AP1':
+                get('wcRecognize').uncheck()
+                get('wcApply').click()
+                expect(get('toast')).to_contain_text('已写入')
+                select('C')
+                select(a)
+                expect(get('wcRecognize')).not_to_be_checked()
+                assert t.api(f'maps/{source}/edit')['map'] == draft
             get('wcRecognize').check()
             extra = json.loads(get('wcExtra').input_value())
             extra.update(fork_zero_m=0.01, service_s=0.45)
@@ -227,6 +235,8 @@ class Editor(Check):
         for name in ('AP1', 'AP2'):
             assert sites[name]['workcell']['map_version'] == str(live['header']['version'])
             assert sites[name]['workcell']['pallet'] == '800x1200'
+            assert sites[name]['workcell']['recognition'] is True
+        self.record(['T-editor-recognition'], '取消识别选项后重选 AP1 仍未勾选，原图未改，恢复勾选后另存的两个 AP 均要求识别')
         reverse = {
             c['instanceName']
             for c in live['advancedCurveList']

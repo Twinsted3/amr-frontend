@@ -465,9 +465,47 @@ class Equipment:
             return dict(audios=sorted(self.sounds))
         raise ValueError('not a query')
 
+    def obstructed(self, points, extension=0):
+        """Measure SMAP chords against closed boxes with a circular forklift envelope, without a grid."""
+        radius = 2.4
+        for edges in self.obstacles.values():
+            xs, ys = zip(*((e['start_x'], e['start_y']) for e in edges))
+            bounds = [(min(axis), max(axis)) for axis in (xs, ys)]
+            # A commanded reach extends the forklift at the station, after the drive.
+            for i, point in enumerate(points):
+                gap = [max(low - x, 0, x - high) for x, (low, high) in zip(point, bounds)]
+                if math.hypot(*gap) <= radius + (extension if i == len(points) - 1 else 0):
+                    return True
+            for start, end in zip(points, points[1:]):
+                # Segment intersects the interior (including a parallel tangent).
+                enter, leave = 0.0, 1.0
+                for a, b, (low, high) in zip(start, end, bounds):
+                    if a == b:
+                        if not low <= a <= high:
+                            break
+                        continue
+                    near, far = sorted(((low - a) / (b - a), (high - a) / (b - a)))
+                    enter, leave = max(enter, near), min(leave, far)
+                    if enter > leave:
+                        break
+                else:
+                    return True
+                # For disjoint convex segments the minimum is attained at an endpoint
+                # of one of them. Check the remaining four vertex projections.
+                dx, dy = end[0] - start[0], end[1] - start[1]
+                norm = dx * dx + dy * dy
+                if not norm:
+                    continue
+                for x in bounds[0]:
+                    for y in bounds[1]:
+                        t = max(0, min(1, ((x - start[0]) * dx + (y - start[1]) * dy) / norm))
+                        if math.hypot(x - start[0] - t * dx, y - start[1] - t * dy) <= radius:
+                            return True
+        return False
+
     def obstacle(self, p, op, d):
         records = d if isinstance(d, list) else [d]
-        check(records)
+        check(0 < len(records) <= 32 and p.station)
         changed = dict(self.obstacles)
         for row in records:
             if not row and op == 4352:
@@ -481,7 +519,15 @@ class Equipment:
                 continue
             check(name not in changed)
             coords = [(row['x' + str(i)], row['y' + str(i)]) for i in range(1, 5)]
-            check(all(number(k) for point in coords for k in point))
+            check(all(number(k) and abs(k) < 1e5 for point in coords for k in point))
+            sides = [(a - x, b - y) for (x, y), (a, b) in zip(coords, coords[1:] + coords[:1])]
+            check(all(math.hypot(*v) > 1e-4 for v in sides))
+            check(
+                all(
+                    abs(x * a + y * b) <= 1e-6 * math.hypot(x, y) * math.hypot(a, b)
+                    for (x, y), (a, b) in zip(sides, sides[1:] + sides[:1])
+                )
+            )
             if op == 4350:
                 c, s = math.cos(p.angle), math.sin(p.angle)
                 coords = [(p.x + c * x - s * y, p.y + s * x + c * y) for x, y in coords]
@@ -634,6 +680,7 @@ class Equipment:
                 return dict(ret_code=40202)
             check(
                 p.station
+                and not self.obstacles
                 and not p.load
                 and not any(p.emergency.values())
                 and self.chain_end < time.monotonic()

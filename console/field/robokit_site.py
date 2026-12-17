@@ -429,6 +429,7 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
             profile = [cfg['warehouse'], cfg['vehicles']]
             require(state.setdefault('rk_profile', profile) == profile, '运行库绑定的站场或车队配置不一致')
             self.load_registry(state)
+            self.load_obstacles(state)
             require(self.lab or not self.motion or len(self.roster) == 1, '现场禁止多车自动运行')
             dispatch.store_state(state)
             self.mid = state.get('map_id')
@@ -472,6 +473,7 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
 
     def fence(self):
         require(not self.stop.is_set() and not self.error, self.error or '服务已停止')
+        require(not self.barrier_pending, '动态障碍物操作待复核')
         require(not self.closure_pending, '请先核实全车队禁行表')
         require(not self.deferred_path, '请先完成清场后的路线切换')
         require(not self.road_holds, '存在未确认清场的路中停车，禁止调试、重定位或切图')
@@ -678,6 +680,9 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
         with self.lock:
             self.fence()
             require(not self.closures, '请先核对和解除当前图版的封路')
+            require(not self.barriers, '请先核实并具名解除当前图版的动态障碍物')
+            if self.mid:
+                self.verify_obstacles(manual=True)
             require(not self.controls['zones'] and not self.controls['chargers'], '请先核对当前图版的限流区和隔离桩位，再切图')
             require(len(self.units) == len(self.roster), '请先连接全部已登记车辆')
             require(not self.scan and type(mid) is int, '扫图尚未结束或地图编号错误')
@@ -799,6 +804,8 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
             u.identify()
             if op == 'device':
                 return self.device(u, body)
+            if op == 'verify_obstacles':
+                return self.review_obstacles(u, body)
             if op == 'verify_device':
                 require(self.writable, '只读部署')
                 return self.verify_device(u, body.get('ticket'))
@@ -910,6 +917,9 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 check_permits(p)
                 u.live_permits(p)
                 if op == 'scan':
+                    require(not self.barriers, '开始扫图前须先核实并解除具名障碍物')
+                    if self.mid:
+                        self.verify_obstacles(manual=True)
                     require(not self.scan and not self.pending and scan_state(call(1025)) == 0, '扫图或切图未决')
                     preview = self.cfg.get('scan_preview', self.lab)
                     mode = body.get('slam_type', 2 if preview else 1)
@@ -1003,6 +1013,7 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 )
                 vx = math.copysign(speed, vx)
                 w = math.copysign(turn, w) if w else 0.0
+                self.verify_obstacles(manual=True)
                 self.event(name, op, dict(direction=key, vx=vx, w=w))
                 return call(2010, dict(vx=vx, w=w, duration=250))
             require(not self.scan and not self.pending, '请完成扫图和地图核对')
@@ -1027,6 +1038,7 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 u.debug = None
                 return dict(result, **stopped)
             if op in ('translate', 'rotate', 'arc'):
+                self.verify_obstacles(manual=True)
                 require(
                     self.supports('manual_motion', name) and self.motion and len(self.roster) == 1,
                     '只允许经核准的单车调试',

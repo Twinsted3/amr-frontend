@@ -293,6 +293,7 @@ class RoboKitFleet(
 
     def submit(self, orders, mid, received, *, from_record=False, energy=None, redo=None, yield_plan=None):
         require(self.motion and not self.error and not self.stop.is_set(), '未开放任务执行')
+        require(not self.barrier_pending, '动态障碍物操作待复核')
         require(
             self.mid
             and mid == self.mid
@@ -930,6 +931,7 @@ class RoboKitFleet(
         )
         self.verify_active(u)
         self.verify_roads(u)
+        self.verify_obstacles(j, u)
         self.check_dock_pose(j, p, current, before=True)
         self.cargo_before(j, u)
         require(not self.stop.is_set() and not self.error, '服务已冻结')
@@ -1498,6 +1500,7 @@ class RoboKitFleet(
             require(occupied.isdisjoint(cells), '车辆占用重叠')
             occupied.update(cells)
             areas[name] = cells
+        self.monitor_obstacles(jobs)
         return idle, areas
 
     def holding_pose(self, j, u, p):
@@ -1978,6 +1981,7 @@ class RoboKitFleet(
         return self.motion and not (
             self.stop.is_set()
             or self.error
+            or self.barrier_pending
             or not self.mid
             or self.pending
             or self.scan
@@ -2103,6 +2107,8 @@ class RoboKitFleet(
                 and not self.device_intent
                 and not self.fork_request
                 and not self.road_holds
+                and not self.barriers
+                and not self.barrier_pending
                 and not self.closures
                 and not self.deferred_path
                 and not self.controls['zones']
@@ -2124,13 +2130,21 @@ class RoboKitFleet(
                 scan=self.scan,
                 fork_request=self.fork_request,
                 device_intent=self.device_intent,
+                user_obstacles=self.obstacle_view(units),
                 closed_paths=self.closures,
                 path_pending=self.closure_pending,
                 deferred_path=self.deferred_path,
                 path_names=list(self.edge_names) if self.mid and self.routing_graph() else [],
                 tasks=jobs,
                 stations=list(self.geometry['stations']) if self.mid else [],
-                capabilities=dict(apply_map=bool(can), apply_map_reason='' if can else '请检查控制权限、扫图和未结任务'),
+                capabilities=dict(
+                    apply_map=bool(can),
+                    apply_map_reason=''
+                    if can
+                    else '请先核实当前图版并具名解除动态障碍物'
+                    if self.barriers or self.barrier_pending
+                    else '请检查控制权限、扫图和未结任务',
+                ),
                 hold=self.hold,
                 energy_wait=self.energy_wait,
                 error=self.error,
@@ -2167,6 +2181,7 @@ class RoboKitFleet(
                     and not self.scan
                     and not self.fork_request
                     and not self.device_intent
+                    and not self.barrier_pending
                     and not self.closure_pending
                     and not self.hold
                     and online == len(self.units)

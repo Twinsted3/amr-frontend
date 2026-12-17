@@ -352,6 +352,12 @@ class Controller(Motion, Vehicle):
                 or uid in self.history
                 or m.get('source_id') != start
                 or (start, target) not in self.edges
+                or (
+                    self.equipment.obstacles
+                    and self.equipment.obstructed(
+                        [self.points[start], *self.tracks[start, target]], m.get('fork_dist', 0.0)
+                    )
+                )
                 or self.edge_names.get((start, target)) in self.equipment.disabled
             ):
                 return {'ret_code': 40001}
@@ -439,7 +445,15 @@ class Controller(Motion, Vehicle):
             self.incident.before_query(self, op)
         with self.lock:
             first = self.queue[0] if self.queue else None
+            if op in (4350, 4351, 4352) and 'miss-obstacle' in self.faults:
+                self.faults.discard('miss-obstacle')
+                self.trace_motion('obstacle-request-lost')
+                return None
             result = self.dispatch(channel, op, data, address)
+            if op == 1019 and self.equipment.obstacles and 'shift-obstacle' in self.faults:
+                self.faults.discard('shift-obstacle')
+                result = json.loads(json.dumps(result))
+                result['user_objects'][0]['objects'][0]['start_x'] += 0.5
             if (op in WRITES or channel != 19204 and op not in READS and op != 4011) and (
                 result is None or not isinstance(result, dict) or not result.get('ret_code')
             ):
@@ -477,6 +491,10 @@ class Controller(Motion, Vehicle):
                     )
                 self.trace_motion('rpc-' + str(op), first if op in (3001, 3002, 3067, 3068) else None)
                 self.checkpoint(True)
+                if op in (4350, 4351, 4352) and 'lost-obstacle' in self.faults:
+                    self.faults.discard('lost-obstacle')
+                    self.trace_motion('obstacle-reply-lost')
+                    return None
                 if op == 6100 and 'lost-scan' in self.faults:
                     self.faults.discard('lost-scan')
                     self.trace_motion('scan-reply-lost')
@@ -561,6 +579,8 @@ class Controller(Motion, Vehicle):
                 self.calls[op] += 1
                 if not self.owner or self.owner[0][0] != address[0]:
                     return dict(ret_code=40020)
+                if self.equipment.obstacles:
+                    return dict(ret_code=40001)
                 start = self.station
                 check(
                     start
@@ -579,7 +599,13 @@ class Controller(Motion, Vehicle):
                     self.debug = None
                     self.nav = 6
                     return {}
-                if self.debug or op == 3003 or self.scanning or any(self.emergency.values()):
+                if (
+                    self.debug
+                    or op == 3003
+                    or self.scanning
+                    or self.equipment.obstacles
+                    or any(self.emergency.values())
+                ):
                     return {'ret_code': 40001}
                 if op == 3055:
                     vx, w = data['vx'], 0
@@ -626,6 +652,7 @@ class Controller(Motion, Vehicle):
                 channel == 19210
                 and op == 6100
                 and not self.scanning
+                and not self.equipment.obstacles
                 and (
                     data in ({'slam_type': 1, 'real_time': False}, {'slam_type': 2, 'real_time': True})
                     or self.spatial_maps
@@ -646,7 +673,7 @@ class Controller(Motion, Vehicle):
             elif op in (4010, 2025) and isinstance(data, dict) and 'header' in data:
                 name = data['header']['mapName']
                 check(isinstance(name, str) and re.fullmatch('[A-Za-z0-9_-]+', name))
-                if self.scanning or name in self.maps:
+                if self.scanning or name in self.maps or op == 2025 and self.equipment.obstacles:
                     return bad
                 self.maps[name] = data
                 if op == 2025:
@@ -667,6 +694,8 @@ class Controller(Motion, Vehicle):
             elif channel == 19205 and op == 2000:
                 self.jog_until = 0
             elif channel == 19205 and op == 2010 and not self.emergency['soft_emc']:
+                if self.equipment.obstacles and (data['vx'] or data['w']):
+                    return bad
                 self.velocity, self.turn = data['vx'], data['w']
                 self.jog_until = time.monotonic() + data['duration'] / 1000
             elif channel == 19210 and op == 6040 and 0.08 <= data.get('height', -1) <= 1.6:
@@ -683,6 +712,7 @@ class Controller(Motion, Vehicle):
             return {'ret_code': 0}
 
     def load_map(self, name):
+        check(not self.equipment.obstacles)
         doc = self.maps[name]
         points = {p['instanceName']: (p['pos']['x'], p['pos']['y']) for p in doc['advancedPointList']}
         angles = {p['instanceName']: p.get('dir', 0) for p in doc['advancedPointList']}
@@ -823,6 +853,9 @@ if __name__ == '__main__':
             'no-pallet',
             'no-recognition',
             'lost-scan',
+            'miss-obstacle',
+            'lost-obstacle',
+            'shift-obstacle',
             'no-pressure',
             'lose-suffix',
             'forget-previous',

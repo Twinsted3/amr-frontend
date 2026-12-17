@@ -53,6 +53,7 @@ class Recovery(PreviousCargo):
         )
         self.verify_active(u)
         self.verify_roads(u)
+        self.verify_obstacles(j)
         position = u.wire.call(1004)
         require(
             finite(position.get('confidence'))
@@ -203,6 +204,7 @@ class Recovery(PreviousCargo):
         p = self.recovery_pose(u, j['segments'][idx]['source_id'])
         require(p['battery_level'] >= j['reserve_soc'], '恢复前电量不足')
         require(self.roads().held(j), '原路权不可用')
+        self.verify_obstacles(j)
         others = self.open_jobs()
         require(sum(other.get('vehicle') == u.name for other in others) == 1, '原车授权冲突')
         # Only for exclusion revalidation. The stored status remains unknown until the replay is durably recorded.

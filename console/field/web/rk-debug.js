@@ -31,6 +31,8 @@
   const diagnosis=button(tools,'diagnose','运行诊断');
   const clearErrors=button(tools,'clear_errors','复核后清错');
   const verifyDevice=button(tools,'verify_device','核对未决调试');
+  const verifyObstacles=button(tools,'verify_obstacles','核对动态障碍物');
+  verifyObstacles.hidden=true;
   tools.append(debugHalt);
   debugHalt.dataset.rk='stop';
   debugHalt.textContent='停止点动';
@@ -173,6 +175,9 @@
     const active=ownScan&&scan.state==='scanning';
     const task=job(),connected=r.connected;
     const own=v.online&&v.owned;
+    const obstacles=data.user_obstacles;
+    const review=obstacles?.pending;
+    const restricted=Boolean(review?.ticket||obstacles?.protected||obstacles?.fault);
     const writable=data.writable&&!data.error;
     const motionAllowed=writable&&data.motion&&own;
     const debugEmpty=motionAllowed&&v.fork?.fork_pressure_actual===0&&(!v.reach_limit_m||
@@ -197,6 +202,9 @@
     scanMode.disabled=pending||!!scan.vehicle;
     rawMaps.hidden=!(ownScan&&v.raw_scans&&scan.mode===4);
     verifyDevice.hidden=data.device_intent?.vehicle!==name;
+    verifyObstacles.hidden=review?.vehicle!==name||!review.ticket;
+    if(review?.ticket)status.textContent+=' · 动态障碍物待核对 '+review.vehicle+' / '+review.ticket;
+    else if(restricted)status.textContent+=' · 动态障碍物限制单车运动和扫图';
     const stats=v.map_log?.session;
     if(ownScan&&stats?.received)mapping.textContent+=' · '+stats.protocol+' '+stats.received+' 帧，'+
       (scan.mode===4?stats.points3d+' 个三维点':stats.beams+' 束测距')+(stats.invalid?'，异常 '+stats.invalid+' 帧':'');
@@ -242,6 +250,7 @@
       }else if(op==='diagnose')ok=v.online&&!diagnosis.hidden;
       else if(op==='clear_errors')ok=ok&&v.stopped&&v.errors?.length&&!clearErrors.hidden;
       else if(op==='acquire')ok=writable&&v.online&&!own&&!v.owner;
+      else if(op==='verify_obstacles')ok=ok&&!verifyObstacles.hidden&&v.stopped&&map===review.map_id&&has('maintenance');
       else if(op==='scan')ok=ok&&!scan.vehicle;
       else if(op==='rawmaps')ok=ok&&!rawMaps.hidden&&['scanning','building'].includes(scan.state);
       else if(op==='verify_device')ok=ok&&!verifyDevice.hidden&&v.stopped&&
@@ -257,6 +266,8 @@
       else if(['translate','rotate','arc','cancel_debug'].includes(op))
         ok=motionAllowed&&(op==='cancel_debug'||debugEmpty)&&has('manual_motion')&&!scan.vehicle&&Object.keys(data.vehicles).length===1;
       else if(op==='soft_reset')ok=ok&&has('reset');
+      if(restricted&&['scan','jog','translate','rotate','arc'].includes(op))ok=false;
+      if(review?.ticket&&!['stop','fork_stop','soft_stop','status','verify','verify_obstacles','diagnose','maps','acquire'].includes(op))ok=false;
       b.disabled=pending||!ok;
     }
   }
@@ -315,6 +326,14 @@
           reports[action]=r.result;
         }
         show(JSON.stringify(reports,null,2));
+      }else if(op==='verify_obstacles'){
+        const record=data.user_obstacles.pending;
+        const reason=prompt('核对 '+name+' · 图版 '+record.map_id+' · 原票据 '+record.ticket+
+          ' · '+record.names.join('、')+'。填写核对说明，不重发原操作。');
+        if(!reason?.trim()||!confirm('确认按当前地图、停稳反馈和控制器清单核对原票据 '+record.ticket+'？'))return;
+        const answer=await request('/api/field/controller',{vehicle:name,op,reason:reason.trim(),confirm:true,
+          ticket:record.ticket,map_id:record.map_id,revision:data.roster.revision});
+        show(answer.confirmed?'已核实目标障碍物清单，未重发':'仍为原障碍物清单，原操作未生效，未重发');
       }else if(op==='clear_errors'){
         const reason=prompt('已人工查明并处理故障后，填写处理记录。操作仅清除 Error 报警。');
         if(!reason?.trim())return;
