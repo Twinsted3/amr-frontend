@@ -41,6 +41,67 @@ class WireRig(unittest.TestCase):
 
 
 class ChannelTests(WireRig):
+    def test_unsolicited_duplicate_reply_is_not_a_future_permission(self):
+        self.connect()
+
+        class Extra:
+            closed = False
+
+            def settimeout(self, n):
+                pass
+
+            def sendall(self, data):
+                self.seq = int.from_bytes(data[2:4], 'big')
+
+            def recv(self, size):
+                return b''.join(
+                    struct.pack('!BBHIH6s', 90, 2, seq, 2, 11000, bytes(6)) + b'{}'
+                    for seq in (self.seq, self.seq + 1)
+                )
+
+            def close(self):
+                self.closed = True
+
+        channel = Extra()
+        self.wire.sockets[19204] = channel
+        with self.assertRaisesRegex(ValueError, '额外响应'):
+            self.wire.call(1000)
+        self.assertTrue(channel.closed)
+        self.assertNotIn(19204, self.wire.sockets)
+        self.assertEqual(self.wire.call(1000)['id'], 'DEV-1')
+
+    def test_buffered_reader_split_coalesced_push_and_no_cross_socket_state(self):
+        class Chunks:
+            def __init__(self, data):
+                self.chunks = list(data)
+
+            def settimeout(self, seconds):
+                assert 0 < seconds <= 0.5
+
+            def recv(self, n):
+                if not self.chunks:
+                    return b''
+                data = self.chunks.pop(0)
+                if len(data) > n:
+                    self.chunks.insert(0, data[n:])
+                return data[:n]
+
+        x = bytes.fromhex('5a020001000000024b65000000000000') + b'{}'
+        y = bytes.fromhex('5a020002000000084b65000000000000') + b'{"vx":0}'
+        for chunks in ([x + y], [x[:8], x[8:] + y], [x + y[:7], y[7:]], [x[:17], x[17:], y]):
+            stream = Chunks(chunks)
+            pending = bytearray()
+            for expected in ((1, 19301, {}), (2, 19301, {'vx': 0})):
+                self.assertEqual(
+                    receive(stream, threading.Event(), time.monotonic() + 0.5, 2, buffer=pending), expected
+                )
+            self.assertEqual(pending, b'')
+        for raw in (x[:13], x[:-1]):
+            with self.assertRaises(ConnectionError):
+                receive(Chunks([raw]), threading.Event(), time.monotonic() + 0.5, 2, buffer=bytearray())
+        with self.assertRaises(TimeoutError):
+            receive(Chunks([x]), threading.Event(), time.monotonic() - 0.01, 2, buffer=bytearray(y))
+
     def test_explicit_responses_and_ambiguous_number(self):
         self.assertEqual(RPC[1676].reply, 11675)
         with self.assertRaises(ValueError):

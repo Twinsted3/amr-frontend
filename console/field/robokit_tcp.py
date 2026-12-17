@@ -36,13 +36,16 @@ def unique_object(pairs):
     return obj
 
 
+_local = threading.local()
+
+
 def parse_json(body):
-    return json.loads(
-        body.decode('utf-8'),
-        parse_constant=invalid_constant,
-        parse_float=finite_float,
-        object_pairs_hook=unique_object,
-    )
+    # Decoder memo state belongs to one reader. Keep all original strict hooks.
+    if not hasattr(_local, 'decoder'):
+        _local.decoder = json.JSONDecoder(
+            parse_constant=invalid_constant, parse_float=finite_float, object_pairs_hook=unique_object
+        )
+    return _local.decoder.decode(body.decode('utf-8'))
 
 
 def frame(version, seq, kind, data=None, *, binary=None, compression=0):
@@ -123,10 +126,53 @@ def unpack_body(body, kind):
     return value
 
 
+def read_prefix(sock, stop, deadline, buffer):
+    # A single bounded recv covers most status frames. Partial reads retain
+    # their original deadline and coalesced push frames stay on this socket.
+    if stop.is_set():
+        raise InterruptedError
+    if time.monotonic() >= deadline:
+        raise TimeoutError('状态报文等待超时')
+    if not buffer:
+        while not stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('状态报文等待超时')
+            sock.settimeout(min(0.5, remaining))
+            try:
+                data = sock.recv(8192)
+            except socket.timeout:
+                continue
+            if not data:
+                raise ConnectionError('车辆已关闭状态连接')
+            buffer.extend(data)
+            break
+        else:
+            raise InterruptedError
+    if len(buffer) < 16:
+        buffer.extend(receive_exact(sock, 16 - len(buffer), stop, deadline))
+    header = HEADER.unpack_from(buffer)
+    del buffer[:16]
+    return header
+
+
 def receive(
-    sock, stop, deadline, version, limit=MAX_FRAME, *, allow_map_log=False, compression=0, on_map_log=None
+    sock,
+    stop,
+    deadline,
+    version,
+    limit=MAX_FRAME,
+    *,
+    allow_map_log=False,
+    compression=0,
+    on_map_log=None,
+    buffer=None,
 ):
-    marker, actual, seq, size, kind, internal = HEADER.unpack(receive_exact(sock, 16, stop, deadline))
+    marker, actual, seq, size, kind, internal = (
+        HEADER.unpack(receive_exact(sock, 16, stop, deadline))
+        if buffer is None
+        else read_prefix(sock, stop, deadline, buffer)
+    )
     codec = internal[4]
     if (
         marker != 0x5A
@@ -137,7 +183,13 @@ def receive(
         or codec not in (0, 1, 2)
     ):
         raise ValueError('帧头、长度、路由或压缩格式不支持')
-    body = receive_exact(sock, size, stop, deadline)
+    if buffer is None:
+        body = receive_exact(sock, size, stop, deadline)
+    else:
+        body = buffer[:size]
+        del buffer[:size]
+        if len(body) < size:
+            body.extend(receive_exact(sock, size - len(body), stop, deadline))
     if codec:
         stream = zlib.decompressobj(wbits=31 if codec == 1 else 15)
         try:
@@ -310,6 +362,8 @@ class Connection:
                     self.last_motion_ns = self.exchange[2]
                     self.motion_sequence = self.sequence
                 deadline = time.monotonic() + (10 if large else 0.8)
+                # 19210 can interleave asynchronous map logs, including during idle intervals.
+                buffer = None if port == 19210 else bytearray()
                 while True:
                     reply = receive(
                         sock,
@@ -320,7 +374,10 @@ class Connection:
                         allow_map_log=port == 19210,
                         compression=compression % 100 if compression < 200 else 0,
                         on_map_log=self._map_log,
+                        buffer=buffer,
                     )
+                    if buffer:
+                        raise ValueError('请求通道收到未请求的额外响应')
                     if reply is not None:
                         value = check_reply(reply, self.sequence, kind, raw_index_reply=self.raw_index_reply)
                         if streaming and not self.legacy_udp:
@@ -471,6 +528,7 @@ class Connection:
             try:
                 with self._open(19301) as sock:
                     deadline = None
+                    buffer = bytearray()
                     seq = 0
                     while not self.stop.is_set():
                         with self.sample_lock:
@@ -479,7 +537,9 @@ class Connection:
                             seq = (seq + 1) % 65536
                             sock.sendall(frame(self.version, seq, 9300, options))
                             deadline = time.monotonic() + 0.9
-                        reply = receive(sock, self.stop, deadline or time.monotonic() + 1.2, self.version)
+                        reply = receive(
+                            sock, self.stop, deadline or time.monotonic() + 1.2, self.version, buffer=buffer
+                        )
                         _, kind, data = reply
                         if kind == 19300 and deadline:
                             error = None

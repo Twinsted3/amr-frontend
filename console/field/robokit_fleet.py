@@ -798,7 +798,7 @@ class RoboKitFleet(
         if not initial:
             batch = []
         batch.append((j, u, dict(segments=segments, progress=[], intent_ns=time.perf_counter_ns())))
-        if not initial or len(batch) >= 6:
+        if not initial or j.get('conflict') or len(batch) >= 6:
             self.flush_grants(batch)
 
     def transmit(self, j, u):
