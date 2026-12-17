@@ -89,7 +89,7 @@ def instance(folder, case, num):
     return t
 
 
-def exercise(t, case):
+def exercise(t, case, extra_frames=0):
     t.command('acquire')
     wait(lambda: t.state()['vehicle']['owned'])
     if case == 'unsupported':
@@ -150,6 +150,12 @@ def exercise(t, case):
         stream = wait(sample, 6)
         assert stream['invalid'] == 0
         assert stream['protocol'] == ('UDP' if case == 'legacy' else 'TCP 17002')
+        if extra_frames:
+            wait(
+                lambda: t.state()['vehicle']['map_log']['session']['received']
+                >= stream['received'] + extra_frames,
+                8,
+            )
     else:
         stream = t.state()['vehicle']['map_log']['session']
         assert not stream['received']
@@ -175,42 +181,90 @@ def exercise(t, case):
             assert t.command('rawmaps', ticket=state['ticket'])['files'] == []
     t.command('finish')
     end = t.command('result')
-    count = t.state()['vehicle']['map_log']['session']['received']
+    final = t.state()['vehicle']['map_log']['session']
     time.sleep(0.25)
-    assert count == t.state()['vehicle']['map_log']['session']['received']
+    assert final == t.state()['vehicle']['map_log']['session']
     assert not t.state()['scan']
     return dict(
         mode=mode,
-        samples=stream,
+        first_sample=stream,
+        samples=final,
+        extra_frames=extra_frames if mode in (2, 4) else 0,
         files=files,
         result=end,
         error_sample=note if case == 'wrong-reply' else None,
     )
 
 
-def inspect(t, case):
+def check_stream(case, sizes, first, final):
+    """Compare an in-session preview to its prefix and the stopped session to the whole stream."""
+    assert case in ('current', 'legacy', 'realtime', 'attachment', 'wrong-reply', 'offline')
+    assert all(type(size) is int and size > 0 for size in sizes)
+    assert final['received'] == len(sizes)
+    if case == 'offline':
+        assert not sizes and first == final
+    else:
+        assert 4 <= first['received'] <= len(sizes)
+    for row in (first, final):
+        for key in ('received', 'invalid', 'bytes', 'beams', 'points3d'):
+            assert type(row[key]) is int and row[key] >= 0, (key, row[key])
+        n = row['received']
+        assert row['invalid'] == 0 and row['bytes'] == sum(sizes[:n])
+        if case == 'offline':
+            assert row['protocol'] is None and not row['beams'] and not row['points3d']
+            continue
+        assert row['protocol'] == ('UDP' if case == 'legacy' else 'TCP 17002')
+        # These are counts for this independent fixture only, not RoboKit packet size limits.
+        if case in ('current', 'legacy'):
+            assert row['beams'] == 3 * (n - 1) and not row['points3d']
+        else:
+            assert row['points3d'] == 480 * n and not row['beams']
+
+
+def inspect(folder, case, evidence):
     history = []
-    for raw in (t.folder / 'wire.jsonl').read_text(encoding='utf8').splitlines():
+    channel = None
+    sizes = []
+    for raw in (folder / 'wire.jsonl').read_text(encoding='utf8').splitlines():
         row = json.loads(raw)
-        packet = base64.b64decode(row['frame'])
+        packet = base64.b64decode(row['frame'], validate=True)
+        assert row['vehicle'] == 'V1'
         if row['direction'] == 'udp':
+            assert case == 'legacy' and channel is not None and row['client'] == channel
             assert row['port'] == 19210 and packet[:1] in (b'\x32', b'\x3a')
+            sizes.append(len(packet))
             history.append(('udp', 0, packet))
             continue
-        assert packet[0] == 0x5A and len(packet) == 16 + int.from_bytes(packet[4:8], 'big')
-        history.append((row['direction'], int.from_bytes(packet[8:10], 'big'), packet[16:]))
+        assert packet[0] == 0x5A and packet[1] == (1 if case == 'legacy' else 2)
+        assert len(packet) == 16 + int.from_bytes(packet[4:8], 'big')
+        op = int.from_bytes(packet[8:10], 'big')
+        if op == 6100:
+            assert row['port'] == 19210 and row['direction'] == 'rx' and channel is None
+            channel = row['client']
+        if op in (6101, 17002):
+            assert row['port'] == 19210 and channel is not None and row['client'] == channel
+            if op == 6101:
+                assert row['direction'] == 'rx'
+                channel = None
+            else:
+                assert case != 'legacy' and row['direction'] == 'tx'
+                sizes.append(len(packet) - 16)
+        history.append((row['direction'], op, packet[16:]))
+    assert channel is None
     sent = [k for direction, k, _ in history if direction == 'rx']
     if case == 'archive':
         assert sent.count(2025) == 2 and sent.count(2022) == 1 and 4010 not in sent
         assert [payload for d, k, payload in history if d == 'rx' and k == 2025] == [
-            (t.folder / name).read_bytes() for name in ('original.smap', 'revised.smap')
+            (folder / name).read_bytes() for name in ('original.smap', 'revised.smap')
         ]
-    if case in ('current', 'legacy', 'realtime', 'attachment', 'wrong-reply'):
+    if case not in ('unsupported', 'archive'):
         assert sent.count(6100) == sent.count(6101) == 1
-        records = [p for d, k, p in history if d == 'udp' or k == 17002]
-        assert len(records) >= 4
-        assert any(d == 'udp' for d, _, _ in history) == (case == 'legacy')
-        assert any(k == 17002 for d, k, _ in history) == (case != 'legacy')
+        check_stream(case, sizes, evidence['first_sample'], evidence['samples'])
+        extra = evidence['extra_frames']
+        assert type(extra) is int and 0 <= extra <= 20
+        assert len(sizes) >= evidence['first_sample']['received'] + extra
+    else:
+        assert not sizes
     if case == 'unsupported':
         assert 6100 not in sent and 2025 not in sent
     if case in ('realtime', 'attachment', 'wrong-reply'):
@@ -234,14 +288,30 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
     parser.add_argument('--cases', nargs='+', choices=cases, default=cases)
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument('--extra-frames', type=int, default=3, help='实时扫图首次采样后至少再等 0–20 帧')
+    options.add_argument('--review', action='store_true', help='离线只读复算已停止场景的扫图流量和报文')
     args = parser.parse_args()
+    if not __debug__ or not 0 <= args.extra_frames <= 20 or len(set(args.cases)) != len(args.cases):
+        parser.error('需保留 Python 断言，附加帧数为 0–20，场景不可重复')
+    if args.review:
+        stored = json.loads((args.folder / 'summary.json').read_text(encoding='utf8'))
+        for case in args.cases:
+            folder = args.folder / case
+            data = json.loads((folder / 'observations.json').read_text(encoding='utf8'))
+            data['observations'] = inspect(folder, case, data)
+            assert data == stored[case], case
+            print(case, 'matched', data['observations'], 'records')
+        raise SystemExit(0)
     args.folder.mkdir(parents=True)
     results = {}
     for n, case in enumerate(args.cases):
         try:
             with instance(args.folder, case, n) as t:
-                data = exercise(t, case)
-            data['observations'] = inspect(t, case)
+                data = exercise(t, case, args.extra_frames)
+                with (t.folder / 'observations.json').open('x', encoding='utf8') as output:
+                    json.dump(data, output, ensure_ascii=False, indent=2)
+            data['observations'] = inspect(t.folder, case, data)
             results[case] = data
             print(case, 'OK', flush=True)
         except Exception as exc:

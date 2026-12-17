@@ -85,7 +85,7 @@ testroot=$(mktemp -d "$PWD/runtime/accept-XXXXXX")
 | 具名动态障碍物 | `python3 -B tools/robokit_obstacle_trial.py "$testroot/obstacles"` | 7 组独立库，含车体坐标变换、地图矩形、双端重启、跨车改道、外部新增及具名解除，Windows 可加 `--edge` |
 | 服务器未授权或只读 | `python3 -B tools/robokit_permission_trial.py "$testroot/permissions"` | 对比 no-capability 和 read-only。配置拒绝，目标请求未发送，无写入记录或执行动作 |
 | 服务器允许但设备未安装 | `python3 -B tools/robokit_absent_trial.py "$testroot/absent"` | 观察 read、write、legacy 的 checks.json，核对控制器明确拒绝和服务存储状态 |
-| 辅助通道 | `python3 -B tools/robokit_maplog_trial.py "$testroot/maplog"` | 17002、旧版 UDP、三维附件、错误应答及拒绝路径。1780 应答号仍是样例 |
+| 辅助通道 | `python3 -B tools/robokit_maplog_trial.py "$testroot/maplog"` | 17002、旧版 UDP、三维附件、错误应答及拒绝路径。1780 应答号仍是样例。结束后在原命令末尾加 `--review` 只读核对扫图流量和报文 |
 | 地图切换 | `python3 -B tools/robokit_cutover_trial.py "$testroot/cutover"` | 四车和五车在途拒绝，部分拒载和重启后冻结，退回旧图后再上新版本 |
 | 任务变更 | `python3 -B tools/robokit_order_trial.py "$testroot/order"` | 排队、停稳、截停、替换、改派和带货拒绝 |
 | 取卸与交接 | `python3 -B tools/robokit_cargo_trial.py "$testroot/cargo"` | 原车、标签、库位与交接车一致，异常保留归属 |
@@ -101,6 +101,8 @@ testroot=$(mktemp -d "$PWD/runtime/accept-XXXXXX")
 每项通过还需核对预期分支。故意丢失应答时，检查锁、原段号和终态，不把无响应自动视为失败或可重发。未知状态久留时先查 `process.log`、`http.jsonl`、`wire.jsonl`、`motion*.jsonl` 或对应摘要。日志文件按场景开启，压测默认不保存全部状态帧。控制器记录由试验端读取，服务器不读取它们。
 
 Windows 在干净 Git 工作树运行 `python -B tools/robokit_cas_suite.py runtime/ui-all --complete`。如另有获准且含 LM1、LM2 的参考 SMAP，在命令末加 `--reference "本地文件路径"`。该项只在独立场景使用原始参考文件，结果不影响默认开机地图。核对 summary.json 的源码版本、clean_version、每项 exit_code 及子目录，保留失败的首次输出。轻量编辑器使用 `python -B tools/sim_editor_browser.py runtime/editor`，仅该位图测试固定 Edge 2D 画布渲染路径。
+
+对照实时扫图时，`observations.json` 的 `first_sample` 是首次达到预览条件的反馈。`samples` 是 6101 结束、取回结果后再次查询的会话统计。默认在预览后至少再等 3 帧。用新目录加 `--extra-frames 0` 可取消额外等待，结束前仍可能到达新帧。核实时前者只和控制器对应的前几帧比较，后者必须和完整流的帧数、数据字节数及合成的束数或点数一致。仅离线的 3D 试验不应收到实时数据。两次读数及 `wire.jsonl` 都保留，离线复核不建立连接。
 
 ## 负载与补能复验
 
