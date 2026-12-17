@@ -7,6 +7,27 @@ from robokit_trial import Trial, process_sample, roster, holding_stations
 from robokit_trial_audit import audit
 
 
+def read_state(t):
+    """Pause admissions on a transport error. Retry only the read, on the original server."""
+    try:
+        return t.state()
+    except OSError as exc:
+        record = dict(error=repr(exc), failed_ns=time.perf_counter_ns(), pid=t.child.pid)
+        try:
+            if t.child.poll() is not None:
+                raise
+            time.sleep(0.25)
+            health = t.api('health')
+            if health.get('pid') != t.child.pid or not health.get('ready') or t.child.poll() is not None:
+                raise RuntimeError('original server could not be confirmed') from exc
+            state = t.state()
+            record['restored_ns'] = time.perf_counter_ns()
+            return state
+        finally:
+            with (t.folder / 'read_errors.jsonl').open('a', encoding='utf8') as log:
+                print(json.dumps(record), file=log)
+
+
 def run(t, seconds):
     with t:
         t.provision('network')
@@ -23,12 +44,13 @@ def run(t, seconds):
             (t.folder / 'window.json').write_text(json.dumps(window), encoding='utf8')
 
         store_window()
+        state = None
         with (t.folder / 'samples.jsonl').open('x', encoding='utf8') as log, (
             t.folder / 'batches.jsonl'
         ).open('x', encoding='utf8') as requests:
             try:
                 while True:
-                    state = t.state()
+                    state = read_state(t)
                     stamp = time.perf_counter_ns()
                     if state.get('error') or any(c.poll() is not None for c in t.children):
                         raise RuntimeError(state.get('error') or 'trial process stopped')
@@ -96,9 +118,19 @@ def run(t, seconds):
                     rounds_by_vehicle={i: sent[g] for g in groups for i in g},
                 )
                 store_window()
-            except BaseException:
+            except BaseException as exc:
+                # Never depend on another request to an unavailable service for failure evidence.
+                failure = dict(
+                    error=repr(exc),
+                    elapsed_s=(time.perf_counter_ns() - begin) / 1e9,
+                    processes=[
+                        dict(pid=p.pid, role='server' if p is t.child else 'controller', exit_code=p.poll())
+                        for p in t.children
+                    ],
+                    last_good_state=state,
+                )
                 (t.folder / 'failure.json').write_text(
-                    json.dumps(t.state(), ensure_ascii=False), encoding='utf8'
+                    json.dumps(failure, ensure_ascii=False), encoding='utf8'
                 )
                 raise
             finally:

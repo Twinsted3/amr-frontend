@@ -71,6 +71,11 @@ def elapsed_report(folder, window, options, jobs, batches):
         energy_reasons=Counter(j['energy']['reason'] for j in jobs.values() if j.get('energy')),
         business_output_per_10min_ms={str(k): distribution(v, 1000) for k, v in sorted(windows.items())},
     )
+    interruptions = folder / 'read_errors.jsonl'
+    if interruptions.exists():
+        report['read_interruptions'] = [
+            json.loads(line) for line in interruptions.read_text(encoding='utf8').splitlines()
+        ]
     if all('rss_bytes' in s for s in samples):
         report.update(
             rss_peak_mib=round(max(s['rss_bytes'] for s in samples) / 2**20, 2),

@@ -212,7 +212,7 @@ class Trial:
 
     def spawn(self, *args):
         p = subprocess.Popen(
-            [sys.executable, '-X', 'utf8', '-B', '-u', *map(str, args)],
+            [sys.executable, '-X', 'utf8', '-X', 'faulthandler', '-B', '-u', *map(str, args)],
             stdout=self.log,
             stderr=subprocess.STDOUT,
             cwd=ROOT,

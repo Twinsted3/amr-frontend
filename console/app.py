@@ -341,6 +341,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             debug = DEBUG_CONTROL.fullmatch(path)
             if debug and self.server.mode != 'field' and not getattr(self.server, 'sim_manual', False):
+                # A close with an unread request body can reset the connection on Windows.
+                # Discard only a bounded body; never parse or forward this disabled command.
+                self.close_connection = True
+                length = self.headers.get('Content-Length', '')
+                if length.isascii() and length.isdigit() and len(length) <= 4 and 0 < int(length) <= 2048:
+                    self.connection.settimeout(0.5)
+                    try:
+                        self.rfile.read(int(length))
+                    except OSError:
+                        pass
                 self.reply({'error': '接口不存在'}, 404)
                 return
             size = int(self.headers.get('Content-Length', '0'))

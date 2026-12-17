@@ -837,3 +837,29 @@ class SiteTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.op('arc', amount=10, radius=2, speed=0.08)
         self.assertFalse(self.peer.calls[3058])
+
+
+class EnduranceTests(unittest.TestCase):
+    def test_read_interruption_requires_original_process_and_never_replays_writes(self):
+        from unittest.mock import Mock
+        from robokit_endurance import read_state
+
+        with tempfile.TemporaryDirectory() as folder:
+            t = Mock(folder=Path(folder))
+            t.child.pid = 712
+            t.child.poll.return_value = None
+            t.api.return_value = dict(pid=712, ready=True)
+            t.state.side_effect = [ConnectionRefusedError(), dict(tasks=[])]
+            self.assertEqual(read_state(t), dict(tasks=[]))
+            t.api.assert_called_once_with('health')
+            t.api.return_value = dict(pid=713, ready=True)
+            t.state.side_effect = ConnectionRefusedError()
+            with self.assertRaises(RuntimeError):
+                read_state(t)
+            t.child.poll.return_value = 1
+            with self.assertRaises(ConnectionRefusedError):
+                read_state(t)
+            t.orders.assert_not_called()
+            self.assertEqual(t.state.call_count, 4)
+            failures = [json.loads(s) for s in (t.folder / 'read_errors.jsonl').read_text().splitlines()]
+            self.assertEqual([bool(s.get('restored_ns')) for s in failures], [True, False, False])
