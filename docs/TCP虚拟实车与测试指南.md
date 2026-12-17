@@ -104,6 +104,8 @@ Windows 在干净 Git 工作树运行 `python -B tools/robokit_cas_suite.py runt
 
 对照实时扫图时，`observations.json` 的 `first_sample` 是首次达到预览条件的反馈。`samples` 是 6101 结束、取回结果后再次查询的会话统计。默认在预览后至少再等 3 帧。用新目录加 `--extra-frames 0` 可取消额外等待，结束前仍可能到达新帧。核实时前者只和控制器对应的前几帧比较，后者必须和完整流的帧数、数据字节数及合成的束数或点数一致。仅离线的 3D 试验不应收到实时数据。两次读数及 `wire.jsonl` 都保留，离线复核不建立连接。
 
+只复查任务状态中断时，在 Windows 完整工程根执行 `python -B tools/robokit_records_browser.py runtime/recheck-queue --cases withdraw`。V1 在 A1 待命，任务链已提交并排队。脚本先验证后端拒绝修改或删除已提交记录，再仅对这一个浏览器页面中断状态读取，并另外模拟模式变化。查 `withdraw/state-interruption.json` 与两张中断截图。恢复后确认取消一次，原库重启后仍为已取消，车端接单为零。
+
 ## 负载与补能复验
 
 所有场景使用受控本机虚拟车。每组先确认空闲端口和独立目录，记录代码提交、已有修改、操作系统、CPU 与内存。避免同时运行另一组性能负载。单车、两车、五车和二十车可先用第一组命令缩小规模。以下示例依赖上文的新建 `testroot`。

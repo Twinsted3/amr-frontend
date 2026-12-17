@@ -34,7 +34,8 @@
   let mode = query.get('tab') === 'chain' ? 'chain' : 'path';
   let requested = query.get('task');
   let records = {path: [], chain: []}, live = {}, nativeMap = {};
-  let recordErrors = {path: '', chain: ''}, liveError = '';
+  let recordErrors = {path: '', chain: ''}, liveError = '', readWarning = '';
+  const stateUnavailable = '调度状态暂不可用，列表仅供查看。请等待自动更新或点击刷新。';
   let page = 1, editing = null, editRequest = 0, mapSelection = null, stations = [];
   let filtersApplied = {}, busy = false, refreshPending = false, refreshStored = false, loaded = false;
 
@@ -61,6 +62,16 @@
     return Array.from(new Map(items.map(item => [item.id, item])).values());
   }
 
+  async function readLive() {
+    const next = await get(sim ? '/api/fleet/state' : '/api/field/state');
+    if (!sim && (!Array.isArray(next.tasks) || (live.profile === 'rk' && next.profile !== 'rk')
+      || (next.profile === 'rk' && (!next.vehicles || typeof next.vehicles !== 'object'
+        || Array.isArray(next.vehicles) || typeof next.motion !== 'boolean')))) {
+      throw new Error('调度状态不完整或运行模式已变化，请核对服务并重开任务页');
+    }
+    return next;
+  }
+
   async function refresh(includeStored = false) {
     if (refreshPending) {
       if(includeStored) refreshStored=true;
@@ -68,12 +79,13 @@
     }
     refreshPending = true;
     try {
-      let checks = [get(sim ? '/api/fleet/state' : '/api/field/state')];
+      let checks = [readLive()];
       if (includeStored) checks = checks.concat(readStored('path'), readStored('chain'));
       const results = await Promise.allSettled(checks);
       if (results[0].status === 'fulfilled') {
         const next = results[0].value;
         if (!sim) {
+          if (liveError && !includeStored) refreshStored = true;
           if(live.profile==='rk'&&next.profile==='rk'&&!includeStored){
             // If an active job disappeared past the 30 recent results, fetch the durable record.
             const now=new Set(next.tasks.map(row=>row.id));
@@ -107,8 +119,10 @@
         }
         liveError = '';
       } else {
-        liveError = results[0].reason.message;
-        live = {};
+        const error = results[0].reason;
+        liveError = !sim && error instanceof TypeError ? '请检查服务连接。' : error.message || '读取失败';
+        // A missed poll does not turn a submitted job back into an editable draft.
+        if (sim) live = {};
         nativeMap = {};
       }
       if (includeStored) {
@@ -118,7 +132,7 @@
           recordErrors[kind] = result.status === 'rejected' ? result.reason.message : '';
         });
       }
-      if(live.profile==='rk'){
+      if(live.profile==='rk' && !liveError){
         const known=new Map(live.tasks.map(job=>[job.id,job]));
         for(const group of Object.values(records))for(const row of group){
           const job=known.get(row.id);
@@ -180,7 +194,10 @@
       String(b.created_at || '').localeCompare(String(a.created_at || '')) || a.id.localeCompare(b.id));
   }
 
-  function status(row) {
+  function status(row, display = false) {
+    if (display && !sim && liveError && (row.submitted || row.spec || row.bucket === 'native')) {
+      return ['issue', '状态待核'];
+    }
     return groups[row.state] || ['issue', '待确认'];
   }
 
@@ -219,6 +236,7 @@
 
   function unavailable(row, operation) {
     if (operation === 'view') return '';
+    if (!sim && liveError) return stateUnavailable;
     if (busy) return '正在提交操作';
     if(live.profile==='rk'){
       if(row.state==='draft'&&!row.submitted){
@@ -269,7 +287,7 @@
   }
 
   function tableRow(row, header) {
-    const group = status(row);
+    const group = status(row, true);
     const steps = mode === 'chain';
     const values = steps ? [row.id, row.taskName, row.desc, group[1]]
       : [row.id, row.taskName, types[row.taskType], formatPoint(row.startPos), formatPoint(row.endPos),
@@ -364,8 +382,15 @@
     if (document.activeElement !== jump) jump.value = page;
     el('previous').disabled = page === 1;
     el('next').disabled = page >= pages;
-    const errors = [recordErrors[mode], mode === 'path' ? liveError : ''].filter(Boolean);
-    if (errors.length) notice(errors.join(' · '), true);
+    const errors = [recordErrors[mode], !sim && liveError ? stateUnavailable + ' ' + liveError
+      : mode === 'path' ? liveError : ''].filter(Boolean);
+    if (errors.length) {
+      readWarning = errors.join(' · ');
+      notice(readWarning, true);
+    } else if (readWarning) {
+      if (el('notice').textContent === readWarning) notice('');
+      readWarning = '';
+    }
     if (requested && mode === 'path') {
       const row = listed.find(item => item.id === requested);
       if (row && !el('form-dialog').open) {
@@ -376,7 +401,7 @@
   }
 
   function view(row) {
-    const labels = [['编号', row.id], ['名称', row.taskName], ['状态', status(row)[1]],
+    const labels = [['编号', row.id], ['名称', row.taskName], ['状态', status(row, true)[1]],
       ['创建时间', row.created_at ? formatTime(row.created_at) : '—'], ['备注', row.desc]];
     if (row.bucket !== 'chain') {
       labels.push(['任务类型', types[row.taskType]], ['优先级', priorities[row.pry]],
@@ -582,7 +607,10 @@
       }
       return;
     }
-    if (['delete', 'cancel'].includes(operation) && !(await confirmTask(row, operation))) return;
+    if (['delete', 'cancel'].includes(operation)) {
+      if (!(await confirmTask(row, operation))) return;
+      if (!sim && liveError) return notice(stateUnavailable, true);
+    }
     if (live.profile==='rk' && operation!=='delete'){
       if(operation==='execute'&&!window.confirm('确认在地图 #'+live.active_map_id+' 执行 '+row.taskName+'？'))return;
       busy=true;
@@ -719,6 +747,7 @@
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (el('save').disabled) return;
+    if (editing && !sim && liveError) return notice(stateUnavailable, true, 'form-status');
     el('save').disabled = true;
     try {
       const data = formBody();

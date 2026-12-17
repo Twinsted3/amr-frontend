@@ -183,12 +183,106 @@ class Records(Check):
         expect(self.box('count')).to_have_text('共 13 条')
         self.record([150, 151, 152], '两次撤销删除，最终确认归档，原库重启后仍留 13 条，车端未接收任何段')
 
+    def interrupted_status(self, name, key):
+        """Only the browser's status channel fails. The device and task API stay available."""
+        p, t = self.page, self.t
+        url = t.url + '/api/field/state'
+        before = len(self.calls)
+        samples = {}
+        original = t.api('task-management/chain/' + key)
+
+        for suffix, change in [
+            ('', dict(taskName='stale-edit', steps=original['steps'])),
+            ('/delete', {}),
+        ]:
+            try:
+                t.api('task-management/chain/' + key + suffix, dict(revision=original['revision'], **change))
+                raise AssertionError('changed a submitted record')
+            except ValueError as error:
+                assert error.args[0] == 409 and '已提交' in json.loads(error.args[1])['error'], error
+        assert t.api('task-management/chain/' + key) == original
+
+        def sample(label):
+            samples[label] = dict(
+                message=self.box('notice').inner_text(),
+                items=self.box('table').locator('tbody tr').evaluate_all(
+                    """rows => rows.map(r=>({
+                        name:r.cells[1].innerText, state:r.querySelector('.cas-task-state[data-state]').innerText,
+                        enabled:[...r.querySelectorAll('button:enabled')].map(b=>b.dataset.casAction),
+                        reasons:[...new Set([...r.querySelectorAll('button:disabled')].map(b=>b.title))]
+                    }))"""
+                ),
+            )
+            (t.folder / 'state-interruption.json').write_text(
+                json.dumps(samples, indent=2, ensure_ascii=False), encoding='utf8'
+            )
+
+        def refuse(route):
+            assert route.request.method == 'GET'
+            route.abort('connectionrefused')
+
+        sample('initial')
+        search = self.box('filters')
+        search.locator('[name=state]').select_option('pending')
+        search.locator('[type=submit]').click()
+        expect(self.action(name, 'cancel')).to_be_enabled()
+        p.route(url, refuse)
+        try:
+            with p.expect_event('requestfailed', predicate=lambda req: req.url == url):
+                self.box('refresh').click()
+            # Wait for a real change in the queued row before reading both tabs.
+            expect(self.action(name, 'cancel')).to_be_disabled()
+            sample('chain')
+            self.shot('chain-interrupted')
+            self.action(name, 'view').click()
+            expect(self.box('detail')).to_contain_text('状态待核')
+            self.page.keyboard.press('Escape')
+            self.tab('path')
+            sample('path')
+            self.shot('path-interrupted')
+            self.tab('chain')
+        finally:
+            p.unroute(url, refuse)
+        for tab, names in [('chain', {name}), ('path', {'parked', 'stored-draft'})]:
+            seen = samples[tab]
+            assert {x['name'] for x in seen['items']} == names, seen
+            assert '调度状态暂不可用' in seen['message'], seen
+            assert all(x['state'] == ('待执行' if x['name'] == 'stored-draft' else '状态待核') for x in seen['items'])
+            assert all(
+                x['enabled'] == ['view'] and len(x['reasons']) == 1 and '调度状态暂不可用' in x['reasons'][0]
+                for x in seen['items']
+            ), seen
+        assert not (t.folder / 'accepted-0.jsonl').read_text()
+        assert len(self.calls) == before and t.task(key, 'queued')['grant_seed']
+        expect(self.action(name, 'cancel')).to_be_enabled()
+        expect(self.box('notice')).to_be_empty()
+        sample('reconnected')
+
+        def changed(route):
+            route.fulfill(json=dict(profile='offline', tasks=[]))
+
+        p.route(url, changed)
+        try:
+            self.box('refresh').click()
+            expect(self.box('notice')).to_contain_text('运行模式已变化')
+            expect(self.row(name)).to_contain_text('状态待核')
+            sample('changed')
+            assert samples['changed']['items'][0]['enabled'] == ['view']
+        finally:
+            p.unroute(url, changed)
+        self.box('refresh').click()
+        expect(self.action(name, 'cancel')).to_be_enabled()
+        expect(self.box('notice')).to_be_empty()
+        assert len(self.calls) == before
+        self.record(['T-state-gap'], '状态读取中断或返回其他运行模式，保留原任务，仅可查看。恢复后可撤销原单')
+
     def withdraw(self):
         # Keep V1 parked so the task stays queued. Only the original CAS row may cancel it.
         t = self.t
         t.provision()
         t.orders([dict(id='parked', robot='V1', target='A1', type='standby')])
         t.task('parked', 'standby')
+        t.api('task-management/path', dict(taskName='stored-draft', taskType='inspection', map_id=t.mid))
         self.ready()
         self.tab('chain')
         self.box('new').click()
@@ -204,6 +298,7 @@ class Records(Check):
         assert not j.get('output_ns') and not j.get('grant')
         expect(self.action(name, 'cancel')).to_be_enabled()
         assert self.calls[-1]['url'].endswith('/api/field/execute-record')
+        self.interrupted_status(name, key)
         before = len(self.calls)
         self.action(name, 'cancel').click()
         expect(self.box('confirm-title')).to_have_text('取消任务')
