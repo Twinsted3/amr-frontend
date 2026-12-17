@@ -16,17 +16,29 @@ CASES = {
     'actions': ('operator', ['--actions']),
     'holding': ('operator', ['--holding']),
 }
+COMPLETE = {
+    'catalog': ('catalog', []),
+    'vehicles': ('vehicles', []),
+    'records': ('records', []),
+    'maplog': ('maplog', []),
+    'safety': ('safety', []),
+    'editor': ('editor', []),
+    'orders': ('orders', []),
+}
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('folder', type=Path)
     p.add_argument('--reference', type=Path, help='可选的本地只读 SMAP，须有 LM1、LM2 和待核工艺点')
-    p.add_argument('--cases', nargs='+', choices=list(CASES))
+    subset = p.add_mutually_exclusive_group()
+    subset.add_argument('--cases', nargs='+', choices=[*CASES, *COMPLETE])
+    subset.add_argument('--complete', action='store_true', help='连同原地图库、工位、异常、订单和扩展按钮逐组运行')
     args = p.parse_args()
     folder = args.folder.resolve()
     folder.mkdir(parents=True)
-    tests = {k: CASES[k] for k in (args.cases or CASES)}
+    known = {**CASES, **COMPLETE}
+    tests = {k: known[k] for k in (args.cases or (known if args.complete else CASES))}
     if args.reference:
         tests['reference'] = ('reference', [str(args.reference.resolve(strict=True))])
     result = {
