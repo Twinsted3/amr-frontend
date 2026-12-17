@@ -188,8 +188,13 @@ class Handler(BaseHTTPRequestHandler):
                 if self.server.mode == 'field':
                     field_state = field.map_state() if field else offline_state()
                     if getattr(self.server, 'rk', False):
-                        state['vehicles'] = field.vehicles()
-                        state['rk'] = True
+                        with field.lock:
+                            state['vehicles'] = field.vehicles()
+                            state['rk'] = True
+                            state['rk_roster'] = field.roster_view()
+                            state['rk_writable'] = field.writable and not field.error
+                            state['rk_add'] = bool(state['rk_writable'] and not field.mid and not field.pending and
+                                                   (field.lab or not field.motion))
                     if getattr(self.server, 'robokit_lab', False):
                         state['vehicles'] = field.vehicles()
                         state['robokit_lab'] = True
@@ -277,9 +282,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({'error': '接口不存在'}, 404)
                 return
             page, record_id = find_page('/' if path == '/index.html' else path.rstrip('/') or '/', self.server.mode)
-            if getattr(self.server,'rk',False) and (page[0] in ('field-tasks','vehicles','vehicle-debug','field-ros-debug') or path=='/tasks/fleet'):
-                view = 'tasks' if path.startswith('/tasks') else 'vehicles'
-                page = ('rk-console', view, '任务管理' if view=='tasks' else '车辆管理', 'RoboKit · '+field.cfg['warehouse'])
+            if getattr(self.server, 'rk', False):
+                if page[0] == 'field-tasks' or path == '/tasks/fleet':
+                    page = ('rk-console', 'tasks', '任务管理', 'RoboKit · '+field.cfg['warehouse'])
+                elif page[0] == 'field-ros-debug':
+                    page, record_id = find_page('/vehicles', self.server.mode)
             if getattr(self.server, 'robokit_lab', False):
                 if getattr(self.server, 'robokit_pair', False) and (path == '/tasks/fleet' or page[0] in (
                         'cas-tasks', 'field-tasks', 'vehicles', 'field-ros-debug', 'vehicle-debug')):
@@ -295,15 +302,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/tasks/fleet' and getattr(self.server, 'candidate', None):
                 page = ('candidate-fleet', 'tasks', '车队任务', '本机 ROS 2 虚拟车端联测')
             try:
+                configured = getattr(self.server, 'rk', False)
+                if configured and page[0] in ('vehicles','vehicle-debug') and record_id is not None:
+                    with field.lock:
+                        if not any(i == record_id and name in field.roster
+                                   for i, name in enumerate(field.catalog, 1)):
+                            raise ValueError('车辆未登记')
                 with dispatch.lock:
                     if page[0] == 'map-detail':
                         dispatch.map(record_id)
-                    elif page[0] in ('vehicles', 'vehicle-debug') and record_id is not None:
+                    elif not configured and page[0] in ('vehicles', 'vehicle-debug') and record_id is not None:
                         if not self.server.vehicles.exists(record_id):
                             raise ValueError('车辆未登记')
             except ValueError:
                 page, record_id = NOT_FOUND, None
-            self.reply(render_page(page, record_id, self.server.mode, rk_field=getattr(self.server,'rk',False) and not field.lab,
+            self.reply(render_page(page, record_id, self.server.mode, rk_config=configured, rk_field=getattr(self.server,'rk',False) and not field.lab,
                                    robokit=getattr(self.server, 'robokit_lab', False) or (getattr(self.server,'rk',False) and field.lab),
                                    lightweight=getattr(self.server.fleet, 'lightweight', False)),
                        404 if page == NOT_FOUND else 200, 'text/html; charset=utf-8')

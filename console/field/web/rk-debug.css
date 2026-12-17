@@ -1,0 +1,19 @@
+.vehicle-debug-console .debug-session {flex-wrap:wrap}
+.vehicle-debug-console .rk-actions {display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.vehicle-debug-console .rk-actions button {font-size:12px;min-height:26px;padding:4px 9px}
+.vehicle-debug-console .rk-select {display:flex;gap:6px;align-items:center;font-size:13px;min-width:0}
+.vehicle-debug-console .rk-select select {max-width:160px;min-width:90px;min-height:30px;color:#303133;border:1px solid #dcdfe6;background:#fff;border-radius:4px}
+.vehicle-debug-console .debug-pose .rk-select {grid-column:1/-1;flex-direction:row}
+.vehicle-debug-console #rk-result {width:100%;font-size:13px;white-space:pre-wrap;max-height:10em;overflow:auto;color:#26734e;overflow-wrap:anywhere}
+.vehicle-debug-console #rk-result.is-error {color:#ae2929}
+.vehicle-debug-console #rk-image {max-width:100%;height:auto}
+.vehicle-debug-console .rk-details {font-size:13px;margin-top:14px;color:#606266}
+.vehicle-debug-console .rk-details pre {overflow:auto;max-height:220px}
+.vehicle-debug-console [hidden] {display:none!important}
+.vehicle-debug-console .debug-motion input[type="number"] {appearance:textfield;min-width:0;width:100%;padding:2px 3px}
+.vehicle-debug-console .debug-motion input::-webkit-inner-spin-button {appearance:none}
+.vehicle-debug-console .debug-motion label {min-width:0;display:grid;grid-template-columns:minmax(0,1fr);gap:3px}
+.vehicle-debug-console .debug-fork-target label {display:grid;grid-template-columns:minmax(0,1fr)}
+.vehicle-debug-console .debug-session output:empty {display:none}
+.vehicle-debug-console .debug-ros-panel img {max-height:65vh;object-fit:contain}
+.vehicle-debug-console .debug-ros-panel {overflow:hidden}

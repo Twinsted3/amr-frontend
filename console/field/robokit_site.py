@@ -196,7 +196,7 @@ class Unit:
         check_permits(observed)
         require(p.get('fork', {}).get('fork_auto_flag') is True, '货叉许可变化')
 
-    def public(self):
+    def public(self, expected_token=None):
         result = dict(
             id=self.name,
             host=self.row['host'],
@@ -218,6 +218,11 @@ class Unit:
                 owned=self.owned(p.get('current_lock')),
                 station=p.get('current_station'),
                 map=p.get('current_map'),
+                map_verified=bool(
+                    expected_token
+                    and p.get('current_map_md5') == expected_token
+                    and p.get('loadmap_status') == 1
+                ),
                 pose=[p.get(k) for k in ('x', 'y', 'angle')],
                 stopped=stationary(p),
                 soc=p.get('battery_level'),
@@ -352,32 +357,40 @@ class Commissioning(Registry):
             )
 
     def vehicles(self):
+        # The configured catalog has a fixed order bound to this database. Never
+        # renumber debug URLs when a vehicle disconnects or a reserve joins.
         result = []
         with self.lock:
-            units = list(self.units.values())
-        for i, u in enumerate(units, 1):
-            try:
-                p = u.observe()
-                telemetry = dict(
-                    online=True,
-                    mode='tcp',
-                    stream_active=True,
-                    simulated=self.lab,
-                    vehicle=normalize(dict(data=p, received_at=now())),
+            for index, (name, row) in enumerate(self.catalog.items(), 1):
+                if name not in self.roster:
+                    continue
+                record = self.roster[name]
+                telemetry = {'online': False, 'mode': 'tcp', 'simulated': self.lab}
+                unit = self.units.get(name)
+                if unit:
+                    try:
+                        sample = unit.observe()
+                        telemetry.update(
+                            online=True,
+                            stream_active=True,
+                            vehicle=normalize(dict(data=sample, received_at=now())),
+                        )
+                    except (ValueError, OSError):
+                        pass
+                result.append(
+                    dict(
+                        id=index,
+                        vehicle_id=name,
+                        name=record['alias'],
+                        source='tcp',
+                        host=row['host'],
+                        port=row['base'] + 97,
+                        telemetry=telemetry,
+                        vehicle_type='叉车式',
+                        model=row['model'],
+                        **record.get('profile', {}),
+                    )
                 )
-            except (ValueError, OSError):
-                telemetry = {'online': False}
-            result.append(
-                dict(
-                    id=i,
-                    vehicle_id=u.name,
-                    name=u.name,
-                    source='tcp',
-                    host=u.row['host'],
-                    port=u.row['base'] + 97,
-                    telemetry=telemetry,
-                )
-            )
         return result
 
     def install(self, u, doc):
@@ -677,7 +690,15 @@ class Commissioning(Registry):
                 }
                 require(key in moves, '方向无效')
                 vx, w = moves[key]
-                self.event(name, op, key)
+                speed = body.get('speed', 0.1)
+                turn = body.get('turn', 0.05)
+                require(
+                    finite(speed) and 0.01 <= speed <= 0.1 and finite(turn) and 0.01 <= turn <= 0.05,
+                    '点动速度限 0.01–0.10 m/s，角速度限 0.01–0.05 rad/s',
+                )
+                vx = math.copysign(speed, vx)
+                w = math.copysign(turn, w) if w else 0.0
+                self.event(name, op, dict(direction=key, vx=vx, w=w))
                 return call(2010, dict(vx=vx, w=w, duration=250))
             require(not self.scan and not self.pending, '请完成扫图和地图核对')
             if op == 'soft_reset':
@@ -701,11 +722,14 @@ class Commissioning(Registry):
                 value = body.get('amount')
                 require(finite(value) and 0 < abs(value) <= (1 if op == 'translate' else 90), '调试量超出范围')
                 require(call(1020).get('task_status') in (0, 4, 5, 6), '当前导航未结束')
+                limit = 0.05 if op == 'arc' else 0.1
+                speed = body.get('speed', limit)
+                require(finite(speed) and 0.01 <= speed <= limit, '导航调试速度超出允许范围')
                 if op == 'translate':
-                    code, args = 3055, dict(dist=abs(value), vx=math.copysign(0.1, value), mode=0)
+                    code, args = 3055, dict(dist=abs(value), vx=math.copysign(speed, value), mode=0)
                 elif op == 'rotate':
                     code, args = 3056, dict(
-                        angle=math.radians(abs(value)), vw=math.copysign(0.1, value), mode=0
+                        angle=math.radians(abs(value)), vw=math.copysign(speed, value), mode=0
                     )
                 else:
                     radius = body.get('radius')
@@ -713,7 +737,7 @@ class Commissioning(Registry):
                     code, args = 3058, dict(
                         rot_radius=math.copysign(radius, value),
                         rot_degree=abs(value),
-                        rot_speed=math.copysign(0.05, value),
+                        rot_speed=math.copysign(speed, value),
                         mode=0,
                     )
                 self.event(name, op, args)

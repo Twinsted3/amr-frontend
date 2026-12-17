@@ -1312,7 +1312,7 @@ class RoboKitFleet(Commissioning):
             )
             units = {
                 n: (
-                    self.units[n].public()
+                    self.units[n].public(self.tokens.get(n))
                     if n in self.units
                     else dict(id=n, online=False, owned=False, fault='已断开')
                 )

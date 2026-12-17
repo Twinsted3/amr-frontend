@@ -19,35 +19,35 @@
         <section class="panel panel-body debug-card">
           <h2>控制权</h2>
           <div class="debug-actions">
-            <button type="button" class="primary" disabled>抢占控制权</button>
-            <button type="button" class="debug-warning" disabled>释放控制权</button>
+            <button data-rk="acquire" type="button" class="primary" disabled>抢占控制权</button>
+            <button data-rk="release" type="button" class="debug-warning" disabled>释放控制权</button>
           </div>
           <p class="debug-note">车端尚未开放控制权申请与释放。</p>
         </section>
         <section class="panel panel-body debug-card" aria-labelledby="debug-mapping-title">
           <h2 id="debug-mapping-title">扫图控制</h2>
           <div class="debug-actions">
-            <button type="button" class="debug-start" disabled aria-describedby="mapping-readiness">开始扫图</button>
-            <button type="button" class="debug-warning" disabled aria-describedby="mapping-readiness">结束扫图</button>
-            <button type="button" class="primary" disabled aria-describedby="mapping-readiness">建图结果</button>
-            <button type="button" class="primary" disabled aria-describedby="mapping-readiness">地图列表</button>
+            <button data-rk="scan" type="button" class="debug-start" disabled aria-describedby="mapping-readiness">开始扫图</button>
+            <button data-rk="finish" type="button" class="debug-warning" disabled aria-describedby="mapping-readiness">结束扫图</button>
+            <button data-rk="result" type="button" class="primary" disabled aria-describedby="mapping-readiness">建图结果</button>
+            <button data-rk="maps" type="button" class="primary" disabled aria-describedby="mapping-readiness">地图列表</button>
           </div>
           <p class="debug-note" id="mapping-readiness">等待 <strong id="debug-mapping-vehicle">当前车辆</strong> 的扫图、建图结果和控制器地图列表接口。</p>
         </section>
         <section class="panel panel-body debug-card">
           <h2>急停与重定位</h2>
           <div class="debug-actions">
-            <button type="button" class="debug-stop" disabled>软急停</button>
-            <button type="button" class="debug-warning" disabled>取消软急停</button>
-            <button type="button" class="debug-start" disabled>重定位</button>
-            <button type="button" class="debug-warning" disabled>取消重定位</button>
+            <button data-rk="soft_stop" type="button" class="debug-stop" disabled>软急停</button>
+            <button data-rk="soft_reset" type="button" class="debug-warning" disabled>取消软急停</button>
+            <button data-rk="locate" type="button" class="debug-start" disabled>重定位</button>
+            <button data-rk="cancel_loc" type="button" class="debug-warning" disabled>取消重定位</button>
           </div>
           <fieldset class="debug-pose" disabled>
             <legend>地图坐标</legend>
             <label>地图坐标 X（m）<input type="number" step="0.001"></label>
             <label>地图坐标 Y（m）<input type="number" step="0.001"></label>
             <label>朝向 θ（rad）<input type="number" step="0.001"></label>
-            <button type="button" class="primary">手动重定位</button>
+            <button data-rk="locate_xy" type="button" class="primary">手动重定位</button>
           </fieldset>
           <p class="debug-note">软急停和重定位接口待接入。实车急停由车端独立安全链负责。</p>
         </section>
@@ -80,18 +80,18 @@
           <div class="debug-params debug-nav-row">
             <label>速度（m/s）<input type="number" step="0.01"></label>
             <label>距离（m）<input type="number" step="0.01"></label>
-            <div class="debug-actions"><button type="button" class="primary">平动</button><button type="button" class="debug-stop">停止平动</button></div>
+            <div class="debug-actions"><button data-rk="translate" type="button" class="primary">平动</button><button data-rk="cancel_debug" type="button" class="debug-stop">停止平动</button></div>
           </div>
           <div class="debug-params debug-nav-row">
             <label>角度（°）<input type="number" step="0.01"></label>
             <label>角速度（rad/s）<input type="number" step="0.01"></label>
-            <div class="debug-actions"><button type="button" class="primary">转动</button><button type="button" class="debug-stop">停止转动</button></div>
+            <div class="debug-actions"><button data-rk="rotate" type="button" class="primary">转动</button><button data-rk="cancel_debug" type="button" class="debug-stop">停止转动</button></div>
           </div>
           <div class="debug-params debug-nav-row debug-arc-row">
             <label>半径（m）<input type="number" step="0.01"></label>
             <label>角度（°）<input type="number" step="0.01"></label>
             <label>角速度（rad/s）<input type="number" step="0.01"></label>
-            <div class="debug-actions"><button type="button" class="primary">圆弧运动</button><button type="button" class="debug-stop">停止圆弧运动</button></div>
+            <div class="debug-actions"><button data-rk="arc" type="button" class="primary">圆弧运动</button><button data-rk="cancel_debug" type="button" class="debug-stop">停止圆弧运动</button></div>
           </div>
           <p class="debug-note">定距、定角与圆弧运动需要独立的导航控制接口。</p>
         </fieldset>
@@ -103,7 +103,7 @@
           </form>
           <fieldset class="debug-fork-target" disabled>
             <label>货叉目标高度（m）<input type="number" min="0" step="0.001"></label>
-            <button type="button" class="primary">确定</button>
+            <button data-rk="fork" type="button" class="primary">确定</button>
           </fieldset>
           <p class="debug-note" id="debug-fork-feedback">货叉高度未上报</p>
           <p class="debug-note">自动定高暂未开放操作。</p>
@@ -121,8 +121,8 @@
              aria-labelledby="tab-charge" tabindex="0" hidden>
       <div class="debug-charge-bar">
         <div class="debug-actions debug-charge-actions">
-          <button type="button" class="primary" disabled>开始充电</button>
-          <button type="button" class="debug-warning" disabled>停止充电</button>
+          <button data-rk="charge" type="button" class="primary" disabled>开始充电</button>
+          <button data-rk="stop_charge" type="button" class="debug-warning" disabled>停止充电</button>
         </div>
         <p class="debug-note">当前网关仅提供手动调试。自动充电操作需要充电接口。</p>
       </div>
@@ -142,7 +142,7 @@
     <section id="debug-position-panel" class="panel panel-body debug-card" role="tabpanel"
              aria-labelledby="tab-position" tabindex="0" hidden>
       <div class="debug-position-toolbar" role="group" aria-label="车辆位置调整控制">
-        <button type="button" class="primary" disabled title="车端尚未开放控制权申请">抢占控制权</button>
+        <button data-rk="acquire" type="button" class="primary" disabled title="车端尚未开放控制权申请">抢占控制权</button>
         <form>
           <label>运行速度<input type="number" name="linear_mps" min="0.01" max="0.30" step="0.01" value="0.10" required><span>m/s</span></label>
           <div class="debug-actions">

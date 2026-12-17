@@ -799,3 +799,41 @@ class SiteTests(unittest.TestCase):
         self.assertLess(rows[0]['complete_ns'], rows[1]['commit_ns'])
         self.assertTrue(all(j['charged_soc'] >= 0.9 for j in rows))
         self.assertTrue(all(not s.peer.charging and not s.peer.attached for s in self.peers))
+
+    def test_cas_catalog_ids_stay_bound_when_first_disconnects(self):
+        self.start(n=2)
+        self.op('release')
+        self.manage('exclude')
+        self.manage('disconnect')
+        labels = dict(brand='测试品牌', motor_brand='演练电机', radar_brand='')
+        self.manage('edit', 'V2', alias='二号叉车', profile=labels)
+        rows = self.site.vehicles()
+        self.assertEqual([(r['id'], r['vehicle_id']) for r in rows], [(1, 'V1'), (2, 'V2')])
+        self.assertFalse(rows[0]['telemetry']['online'])
+        self.assertEqual(rows[1]['telemetry']['vehicle']['vehicle_id'], 'V2')
+        self.assertEqual(rows[1]['name'], '二号叉车')
+        self.assertEqual(rows[1]['port'], self.base + 197)
+        with self.assertRaises(ValueError):
+            self.manage('edit', 'V2', profile=dict(labels, host='127.0.0.1'))
+        self.manage('remove')
+        self.assertEqual(self.site.vehicles()[0]['id'], 2)
+        self.site.close()
+        self.site = RoboKitFleet(self.db, self.cfg, True)
+        v = self.site.vehicles()[0]
+        self.assertEqual((v['id'], v['vehicle_id'], v['motor_brand']), (2, 'V2', '演练电机'))
+
+    def test_rk_cas_debug_respects_speed_and_motion_limits(self):
+        self.start()
+        for speed in [0, 0.2, True]:
+            with self.assertRaises(ValueError):
+                self.op('jog', direction='forward', speed=speed)
+        with self.assertRaises(ValueError):
+            self.op('jog', direction='right', turn=0.11)
+        self.assertFalse(self.peer.calls[2010])
+        self.op('jog', direction='right', speed=0.08, turn=0.03)
+        self.assertEqual((self.peer.velocity, self.peer.turn), (0.08, -0.03))
+        self.assertTrue(self.op('stop')['confirmed'])
+        self.provision()
+        with self.assertRaises(ValueError):
+            self.op('arc', amount=10, radius=2, speed=0.08)
+        self.assertFalse(self.peer.calls[3058])

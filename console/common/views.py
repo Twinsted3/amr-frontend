@@ -61,7 +61,7 @@ def find_page(path, mode='sim'):
     return NOT_FOUND, None
 
 
-def render_page(page, record_id=None, mode='sim', *, lightweight=False, robokit=False, rk_field=False):
+def render_page(page, record_id=None, mode='sim', *, lightweight=False, robokit=False, rk_field=False, rk_config=False):
     name, active, title, subtitle = page
     pages = mode_pages(mode)
     navigation = []
@@ -82,11 +82,17 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False, robokit=
                                       web_file(mode, f'pages/{filename}.html').read_text(encoding='utf-8'))
     shell = Template(web_file(mode, 'shell.html').read_text(encoding='utf-8'))
     script = 'vehicle-debug.js' if name == 'vehicle-debug' else pages.PAGE_SCRIPTS.get(name)
+    if rk_config and name == 'vehicles':
+        script='rk-vehicles.js'
+    if rk_config and name == 'vehicle-debug':
+        script += ' rk-debug.js'
     scripts = ''.join(f'<script src="/{asset}" defer></script>' for asset in (script or '').split())
     stylesheet = getattr(pages, 'PAGE_STYLESHEET', None)
     stylesheets = [stylesheet] if stylesheet else []
     if name in ('vehicle-debug', 'cas-tasks'):
         stylesheets.append(f'{name}.css')
+    if rk_config and name == 'vehicle-debug':
+        stylesheets.append('rk-debug.css')
     if name == 'rk-console':
         stylesheets.append('rk-console.css')
     if name == 'vehicles':

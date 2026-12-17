@@ -29,13 +29,14 @@ function debugFieldPosition(status, profile, data) {
   const name = data.maps.find(map => map.id === id)?.name;
   const map = id == null ? null : {key: 'library:' + id, path: '/api/maps/' + id, name,
     label: data.active_map_id != null ? '调度生效地图' : '浏览器预览地图'};
-  const vehicle = status?.vehicle;
   const selected = profile?.gateway_id || profile?.vehicle_id;
+  const vehicle = data.rk ? status?.vehicles?.[selected] : status?.vehicle;
   const matches = Boolean(selected && selected === vehicle?.id);
   const online = profile?.telemetry?.online === true || (matches && vehicle.online === true);
   const mapUncertain = [status?.map_status?.state, data.field_map_application?.state]
     .some(state => state === 'applying' || state === 'uncertain');
-  const versionMatches = !mapUncertain && data.active_map_id != null && status?.active_map_id === data.active_map_id;
+  const versionMatches = !mapUncertain && data.active_map_id != null && status?.active_map_id === data.active_map_id &&
+    (!data.rk || (vehicle?.map === status?.active_map_name && vehicle?.map_verified === true));
   const pose = matches && versionMatches && vehicle.online === true && vehicle.localization_valid === true
     ? debugPoseFrom(vehicle.pose, profile.name) : null;
   return {map, online, pose, poseText: online && !versionMatches

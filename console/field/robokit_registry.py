@@ -16,7 +16,7 @@ class Registry:
         self.roster = state.setdefault('rk_roster', initial)
         self.revision = state.setdefault('rk_revision', 1)
         require(self.roster and set(self.roster) <= self.catalog.keys(), '车辆清单与受信配置不一致')
-        require(self.lab or not self.motion or len(self.roster)==1,'现场运动部署只允许单车清单')
+        require(self.lab or not self.motion or len(self.roster) == 1, '现场运动部署只允许单车清单')
         if self.cfg.get('reserve') or 'rk_reserve' in state:
             require(
                 state.setdefault('rk_reserve', self.cfg.get('reserve', [])) == self.cfg.get('reserve', []),
@@ -35,7 +35,8 @@ class Registry:
             self.fence()
             require(not self.pending and not self.scan, '扫图或切图中不能改动车辆')
             require(
-                set(body) <= {'op', 'id', 'alias', 'revision'}
+                set(body) <= {'op', 'id', 'alias', 'revision', 'profile'}
+                and ('profile' not in body or body.get('op') in ('add', 'edit'))
                 and type(body.get('revision')) is int
                 and body['revision'] == self.revision,
                 '清单已更新，请刷新后重试',
@@ -63,6 +64,18 @@ class Registry:
                     require(self.lab or not self.motion, '现场运动部署不可扩充车辆清单')
                     record = roster[name] = dict(connected=False, enabled=False)
                 require(record, '未登记车辆')
+                if 'profile' in body:
+                    profile = body['profile']
+                    require(
+                        isinstance(profile, dict)
+                        and set(profile) == {'brand', 'motor_brand', 'radar_brand'}
+                        and all(
+                            isinstance(v, str) and len(v) <= 120 and all(ord(c) >= 32 for c in v)
+                            for v in profile.values()
+                        ),
+                        '车辆档案字段无效',
+                    )
+                    record['profile'] = {k: v.strip() for k, v in profile.items()}
                 record['alias'] = alias.strip()
             elif op == 'connect':
                 require(record and not unit, '车辆未登记或已连接')
