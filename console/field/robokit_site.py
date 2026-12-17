@@ -51,6 +51,7 @@ def configuration(path):
             'write',
             'allow_motion',
             'auto_charge',
+            'idle_forecast',
             'yield_stations',
             'holding_stations',
             'clearance_stations',
@@ -71,6 +72,11 @@ def configuration(path):
     )
     require(
         isinstance(cfg.get('warehouse'), str) and re.fullmatch(r'[\w.-]{1,64}', cfg['warehouse']), '仓库编号无效'
+    )
+    require(
+        type(cfg.get('idle_forecast', False)) is bool
+        and (not cfg.get('idle_forecast') or cfg.get('auto_charge') and cfg['mode'] == 'loopback'),
+        '空闲期预测只适用于已核准自动补能的隔离配置',
     )
     bays = cfg.get('yield_stations', [])
     if 'dispatch_policy' in cfg:

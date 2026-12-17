@@ -183,10 +183,12 @@ class Traffic:
 
     def record_conflict(self, j, name, blockers, via):
         if j['id'] not in self.conflicts:
+            stamp = time.perf_counter_ns()
             item = dict(
                 id=key(),
                 run=self.run_id,
-                detected_ns=time.perf_counter_ns(),
+                detected_ns=getattr(self, 'projected_pairs', {}).get(j['id'], stamp),
+                confirmed_ns=stamp,
                 map_id=self.mid,
                 job=j['id'],
                 blockers=blockers,

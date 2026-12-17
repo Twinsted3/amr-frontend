@@ -1221,6 +1221,75 @@ class SiteTests(unittest.TestCase):
             self.assertLess(later['stopped_ns'], later['crossing_ns'])
         self.assertEqual([p.peer.calls[3066] for p in self.peers], [1, 2, 2, 2])
 
+    def test_adaptive_keeps_an_alternate_path_for_the_second_order(self):
+        self.traffic(2, 'shift', speed=14)
+        with self.site.lock:
+            self.peers[0].peer.soc = 0.225
+            self.peers[1].peer.soc = 0.228
+            wait(
+                lambda: self.site.units['V1'].observe()['battery_level'] == 0.225
+                and self.site.units['V2'].observe()['battery_level'] == 0.228
+            )
+            self.submit(dict(id='test', target='B1'), dict(id='second', target='B2'))
+        a, b = self.task('succeeded'), self.task('succeeded', 'second')
+        self.assertEqual((a['vehicle'], b['vehicle']), ('V1', 'V2'))
+        self.assertEqual(a['selection']['paired']['job'], 'second')
+        self.assertEqual(b['conflict']['action'], 'detour')
+        self.assertLessEqual(b['conflict']['detected_ns'], b['conflict']['confirmed_ns'])
+        self.assertIn(['X2', 'Y2'], b['legs'][0])
+        self.assertLess(b['output_ns'], a['complete_ns'])
+
+    def test_idle_charge_never_moves_to_another_exit_and_remembers_same_map(self):
+        self.traffic(1, 'network', speed=16, auto=True)
+        self.cfg['idle_forecast'] = True
+        with self.site.lock:
+            self.peer.soc = 0.226
+            self.peer.charge_rate = 0.5
+            self.peer.drain = 0.003
+            wait(lambda: self.site.units['V1'].observe()['battery_level'] == 0.226)
+            self.site.set_control(
+                dict(
+                    operation='set_charger',
+                    charger='CPB1',
+                    available=False,
+                    reason='检修',
+                    confirm=True,
+                    map_id=self.mid,
+                    revision=self.site.controls['revision'],
+                )
+            )
+            self.submit(dict(id='test', target='B1'))
+        self.task('succeeded')
+        wait(lambda: self.site.snapshot()['energy_wait'].get('V1'))
+        self.assertEqual(self.peer.calls[3066], 1)
+        self.site.close()
+        self.site = RoboKitFleet(self.db, self.cfg, True)
+        wait(lambda: self.site.health()['online'] == 1 and self.peer.owner is None)
+        self.acquire()
+        wait(lambda: self.site.snapshot()['energy_wait'].get('V1'))
+        self.assertEqual(self.peer.calls[3066], 1)
+        with self.site.lock:
+            self.site.set_control(
+                dict(
+                    operation='set_charger',
+                    charger='CPB1',
+                    available=True,
+                    reason='已恢复',
+                    confirm=True,
+                    map_id=self.mid,
+                    revision=self.site.controls['revision'],
+                )
+            )
+        j = wait(
+            lambda: next(
+                (j for j in self.site.snapshot()['tasks'] if j.get('energy') and j['state'] == 'succeeded'),
+                None,
+            )
+        )
+        self.assertEqual(j['energy']['reason'], 'idle_forecast')
+        self.assertEqual(j['goals'], ['CPB1', 'B1'])
+        self.assertEqual(self.peer.calls[6005], 2)
+
     def test_predictive_charge_returns_to_work(self):
         self.traffic(1, 'network', speed=16, auto=True)
         with self.peer.lock:

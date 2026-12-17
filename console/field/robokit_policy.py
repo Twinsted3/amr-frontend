@@ -191,6 +191,64 @@ class Selection:
             queue=queue,
         )
 
+    def protect_next_move(self, best, offers, following, idle, areas):
+        # This is a tie-break, not a second grant. The next job still goes through full arbitration.
+        if best[5] or any(o[3][-1][-1][1] != best[3][-1][-1][1] for o in offers):
+            return best, None
+        others = {o[1] for o in offers}
+        for second in following:
+            if second['kind'] != 'move' or second.get('retired'):
+                continue
+            goal = second['goals'][0]
+            possible = self.reachable_sources(goal)
+            selected = selected_vehicle(second)
+            peers = [
+                n
+                for n in idle
+                if idle[n]['current_station'] in possible
+                and idle[n]['current_station'] != goal
+                and (not selected or n == selected)
+                and n not in self.cycle_next
+                and not self.qualified(n, second['spec'])
+            ]
+            if not others.intersection(peers) or len(peers) > 8:
+                continue
+            started = time.perf_counter_ns()
+            for option in sorted(offers, key=lambda row: row[0]):
+                score, owner, _, _, claim, _, _ = option
+                if score > best[0] + self.performance[owner]['occupied_wait_s']:
+                    break
+                trial = {**areas, owner: claim}
+                for name in peers:
+                    if name == owner:
+                        continue
+                    start = idle[name]['current_station']
+                    if self.supports('detour', name) and self.cfg.get('reroute', True):
+                        route = self.roads().alternative(
+                            start, goal, self.routing_exclusions(name, trial), name
+                        )
+                    else:
+                        try:
+                            route = self.route(start, [goal])
+                        except ValueError:
+                            continue
+                    if not route:
+                        continue
+                    legs, cells, cost = route
+                    if (
+                        self.blocking(name, cells, trial)
+                        or idle[name]['battery_level'] < 0.2 + self.projected(name, second, legs, cost)[2]
+                    ):
+                        continue
+                    self.projected_pairs.setdefault(second['id'], started)
+                    if owner == best[1]:
+                        return best, None
+                    return option, dict(
+                        job=second['id'], possible_vehicle=name, previous=best[1], preview_ns=started
+                    )
+            return best, None
+        return best, None
+
     def record_selection(self, j, name, bids, refusals):
         mode = self.policy['mode']
         ordered = sorted(bids, key=lambda x: x['score'])

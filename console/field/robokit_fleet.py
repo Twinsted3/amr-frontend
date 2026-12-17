@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import Counter
+from collections import Counter, deque
 
 from field.operations import TASK_ID
 from field.task_records import TABLES as CAS_TABLES, UUID as CAS_UUID
@@ -81,6 +81,7 @@ class RoboKitFleet(
         self.graph_id = None
         self.stops = {}
         self.energy_wait = {}
+        self.recent_use = {}
         self.road_map = None
         self.conflicts = {}
         self.run_id = uid()
@@ -90,6 +91,13 @@ class RoboKitFleet(
         # Fence every outstanding grant before HTTP can expose an actionable state.
         try:
             self.load_traffic()
+            if cfg.get('idle_forecast'):
+                with self.dispatch.lock:
+                    history = self.db.execute(
+                        "SELECT body FROM rk_jobs WHERE state='succeeded' ORDER BY seq DESC LIMIT 1600"
+                    ).fetchall()
+                for (raw,) in reversed(history):
+                    self.observe_use(json.loads(raw))
             if self.mid and not self.pending:
                 self.roads().prime()
             for job in self.open_jobs():
@@ -176,6 +184,8 @@ class RoboKitFleet(
     def save(self, j, state, detail='', **changes):
         with self.dispatch.lock, self.db:
             self.write_job(j, state, detail, **changes)
+        if state == 'succeeded' and self.cfg.get('idle_forecast'):
+            self.observe_use(j)
         if changes.get('road_hold'):
             self.road_holds[j['vehicle']] = changes['road_hold']
 
@@ -1271,7 +1281,14 @@ class RoboKitFleet(
             if j.get('interrupted'):
                 self.save(j, 'cancelled', '已中止充电并确认驶离', progress=states, end=now())
             else:
-                self.save(j, 'succeeded', progress=states, end=now(), complete_ns=time.perf_counter_ns())
+                self.save(
+                    j,
+                    'succeeded',
+                    progress=states,
+                    end=now(),
+                    complete_ns=time.perf_counter_ns(),
+                    end_soc=p.get('battery_level'),
+                )
         else:
             j.setdefault('completed_legs', []).append(j['segments'])
             j['leg'] += 1
@@ -1377,6 +1394,25 @@ class RoboKitFleet(
             areas[name] = claim
             self.dispatch_leg(j, self.units[name])
 
+    def observe_use(self, job):
+        # Learn only from completed business grants on this map and this vehicle.
+        name = job.get('vehicle')
+        if (
+            job.get('map_id') != self.mid
+            or name not in self.profiles
+            or job.get('kind') == 'charge'
+            or job.get('yield_order')
+            or job.get('exchange')
+            or job.get('retired')
+        ):
+            return
+        start = job.get('start_soc')
+        end = job.get('end_soc')
+        estimate = job.get('selection', {}).get('chosen', {}).get('predicted_soc')
+        if all(finite(v) and 0 <= v <= 1 for v in (start, end, estimate)) and start > min(end, estimate):
+            history = self.recent_use.setdefault((self.mid, name), deque(maxlen=8))
+            history.append(start - min(end, estimate))
+
     def plan_energy(self, idle, areas, pending):
         # Low SOC first. Select only a reachable, currently clear route including the exit.
         # An occupied plug is reconsidered on the next arbitration, not reserved by a stale request.
@@ -1399,6 +1435,7 @@ class RoboKitFleet(
             start = p['current_station']
             soc = p['battery_level']
             need = 'low' if soc <= 0.2 else None
+            demand = any(selected_vehicle(job) == name and job['kind'] != 'charge' for job in pending)
             for j in pending:
                 if need or soc >= 0.9:
                     break
@@ -1418,13 +1455,27 @@ class RoboKitFleet(
                     legs, _, distance, plan = self.planned_route(start, j)
                 except ValueError:
                     continue
+                demand = True
                 if soc < 0.2 + self.projected(name, dict(j, **plan) if plan else j, legs, distance)[2]:
                     need = 'forecast'
+            if (
+                not need
+                and not demand
+                and self.cfg.get('idle_forecast')
+                and soc < 0.9
+                and self.policy['mode'] != 'classic'
+            ):
+                history = self.recent_use.get((self.mid, name), ())
+                if history and soc <= 0.2 + max(history):
+                    need = 'idle_forecast'
             if not need:
                 continue
             choices = []
             reachable = False
             for cp, out in self.roads().chargers:
+                if need == 'idle_forecast' and out != start:
+                    # A precautionary visit must not consume a downstream assignment or displace the idle car.
+                    continue
                 if start not in self.reachable_sources(cp):
                     continue
                 try:
@@ -1475,7 +1526,13 @@ class RoboKitFleet(
                 if choice[2] not in used and not self.blocking(name, choice[4], claims)
             ]
             if not choices:
-                self.energy_wait[name] = '等待充电通道或桩位清场' if reachable else '无电量足够且可驶离的充电路径'
+                self.energy_wait[name] = (
+                    '空闲期补能等待可返回原站的空闲桩'
+                    if need == 'idle_forecast'
+                    else '等待充电通道或桩位清场'
+                    if reachable
+                    else '无电量足够且可驶离的充电路径'
+                )
                 continue
             cost, _, cp, out, area = min(choices)
             used.add(cp)
@@ -1488,6 +1545,7 @@ class RoboKitFleet(
                     reason=need,
                     soc=soc,
                     distance=cost,
+                    idle_estimate=max(self.recent_use.get((self.mid, name), ()), default=0.0),
                     available=len({c[2] for c in initial}),
                     considered=len({c[2] for c in choices}),
                     policy=self.policy['mode'],
@@ -1536,13 +1594,15 @@ class RoboKitFleet(
             pending = [j for j in self.open_jobs() if j['state'] == 'queued']
         self.prepare_selection(pending, jobs, idle)
         batch = []
-        for j in pending:
+        self.projected_pairs = {}
+        for index, j in enumerate(pending):
             spec = j['spec']
             selected = self.energy_booking.get(j['id']) or selected_vehicle(j)
             if j['kind'] == 'charge' and j['goals'][0] in self.controls['chargers']:
                 self.waiting[j['id']] = '充电桩已隔离，等待复核或取消未发任务'
                 continue
             bids, refusals = [], Counter()
+            offers = []
             best = None
             reason = '无空闲合格车辆'
             sources = self.reachable_sources(j['goals'][0])
@@ -1625,8 +1685,10 @@ class RoboKitFleet(
                 )
                 bids.append(proposal)
                 cost = proposal['score']
+                offer = cost, name, start, legs, cells, bool(blockers), plan
+                offers.append(offer)
                 if best is None or cost < best[0]:
-                    best = cost, name, start, legs, cells, bool(blockers), plan
+                    best = offer
             if not best:
                 self.waiting[j['id']] = reason
                 self.reasons[j['id']] = dict(
@@ -1636,9 +1698,17 @@ class RoboKitFleet(
                     mode=self.policy['mode'],
                 )
                 continue
+            future = None
+            if 1 < len(offers) <= 8 and j['kind'] == 'move' and self.policy['mode'] == 'adaptive':
+                best, future = self.protect_next_move(
+                    best, offers, pending[index + 1 : index + 9], idle, areas
+                )
             _, name, start, legs, cells, detoured, plan = best
             j.update(plan)
             self.record_selection(j, name, bids, refusals)
+            if future:
+                j['selection']['paired'] = future
+                j['selection']['reason'] += ' · 为 ' + future['job'] + ' 保留可行通路'
             if not j.get('planned_ns'):
                 j['planned_ns'] = time.perf_counter_ns()
             if not legs:
@@ -1676,7 +1746,7 @@ class RoboKitFleet(
                 )
             if incident:
                 self.deferred_conflicts[incident['id']] = j['conflict']
-            idle.pop(name)
+            j['start_soc'] = idle.pop(name)['battery_level']
             areas[name] = cells
             moving.add(name)
             j.update(vehicle=name, start=start, legs=legs, leg=0, grant=uid())

@@ -64,12 +64,12 @@ def layout(n, shared=False, bypass=False):
                 )
             )
 
-    if shared in ('throat', 'cross', 'junction', 'network', 'linked'):
+    if shared in ('throat', 'cross', 'junction', 'network', 'linked', 'shift', 'side'):
         # No parallel lane. H/J are ordinary marked stop lines, not new edges around the bottleneck.
         for i in range(1, n + 1):
             group, row = divmod(i - 1, 4)
             y = group * 160
-            cross = shared in ('cross', 'junction') or shared in ('network', 'linked') and group % 2
+            cross = shared in ('cross', 'junction') or shared in ('network', 'linked', 'shift') and group % 2
             if row < 2 or shared == 'junction':
                 if cross:
                     angle = row * math.pi / (4 if shared == 'junction' else 2)
@@ -87,7 +87,16 @@ def layout(n, shared=False, bypass=False):
                     link(f'N{group}', f'J{i}')
                 link(f'A{i}', f'H{i}')
                 link(f'J{i}', f'B{i}')
-            elif shared == 'linked':
+                if shared in ('shift', 'side') and row == 1:
+                    # A second one-way-in-each-direction detour around each busy merge/crossing.
+                    # Neither endpoint may touch the first car's through route, including its footprint.
+                    x1, y1, x2, y2 = (28, y - 4, 28, y + 4) if cross else (-14, y + 14, 14, y + 14)
+                    add(f'X{i}', x1, y1)
+                    add(f'Y{i}', x2, y2)
+                    link(f'A{i}', f'X{i}')
+                    link(f'X{i}', f'Y{i}')
+                    link(f'Y{i}', f'B{i}')
+            elif shared in ('linked', 'shift', 'side'):
                 # The two operators have an alternative to waiting on the same low-SOC
                 # vehicle. Both retain a route to each task, including both exits.
                 if row == 2:
@@ -109,6 +118,9 @@ def layout(n, shared=False, bypass=False):
                     link(f'B{k}', f'D{k}')
                     add(f'CP{i}', 20, y + 48, 'ChargePoint')
                     link(f'B{i}', f'CP{i}')
+                    if shared in ('shift', 'side'):
+                        add(f'CPA{i}', -20, y + 68, 'ChargePoint')
+                        link(f'A{i}', f'CPA{i}')
             else:
                 y += 48 if row == 2 else 68
                 add(f'A{i}', -12, y)
@@ -121,7 +133,7 @@ def layout(n, shared=False, bypass=False):
                 else:
                     add(f'CP{i}', 20, y, 'ChargePoint')
                     link(f'B{i}', f'CP{i}')
-            if shared == 'network' and row != 3 or shared == 'linked' and row < 2:
+            if shared == 'network' and row != 3 or shared in ('linked', 'shift', 'side') and row < 2:
                 for side, sign in [('A', -1), ('B', 1)]:
                     station = f'{side}{i}'
                     coord = points[station]['pos']
