@@ -1,83 +1,190 @@
-"""RoboKit TCP subset. One in-flight RPC per channel, independent push reader."""
-
+"""Serial RoboKit RPCs and a separate unsolicited state stream."""
 import json
 import socket
 import select
 import threading
 import time
+import zlib
 
 from common.telemetry import HEADER, MAX_FRAME, finite_float, invalid_constant, receive_exact
+from field.robokit_contract import BINARY_REPLIES, GROUPS, LARGE, PUSH_PAGES, RPC
 
 STATUS = (1000, 1004, 1005, 1006, 1007, 1012, 1021, 1022, 1028, 1050, 1060, 1110, 1300, 1301)
-PORT = {
-    **dict.fromkeys(STATUS, 19204),
-    **dict.fromkeys((3001, 3002, 3066, 3067), 19206),
-    4005: 19207,
-    4006: 19207,
-    9300: 19301,
-}
-
-
+PORT = {k: RPC[k].channel for k in (*STATUS, 3001, 3002, 3066, 3067, 4005, 4006, 9300)}
+EXTRA = {k: r.channel for k, r in RPC.items() if r.group == 'core' and k not in PORT}
 MAP_LIMIT = 16_000_000
-EXTRA = {
-    1020: 19204,
-    3055: 19206,
-    3056: 19206,
-    3058: 19206,
-    3003: 19206,
-    1025: 19204,
-    1302: 19204,
-    4011: 19207,
-    4010: 19207,
-    **dict.fromkeys((2000, 2002, 2003, 2004, 2010, 2022), 19205),
-    **dict.fromkeys((6100, 6101, 6040, 6041, 6004, 6005), 19210),
-}
+ARRAY_REQUESTS = (3059, 4350, 4351, 4352, 6002)
+ROUTED_REQUESTS = (1799, 6034)
 
 
-def frame(version, seq, kind, data=None):
-    if version not in (1, 2) or (data is not None and not isinstance(data, dict)):
-        raise ValueError('协议版本或数据区无效')
-    body = (
-        b''
-        if data is None
-        else json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
+class Rejected(ValueError):
+    """A matching reply with a nonzero application code, not a transport failure."""
+
+    def __init__(self, kind, code, message):
+        self.kind, self.code = kind, code
+        self.message = message[:240] if isinstance(message, str) else ''
+        super().__init__(f'{kind} 返回错误 {code} {self.message}'.rstrip())
+
+
+def unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError('响应含重复字段')
+        obj[key] = value
+    return obj
+
+
+def parse_json(body):
+    return json.loads(
+        body.decode('utf-8'),
+        parse_constant=invalid_constant,
+        parse_float=finite_float,
+        object_pairs_hook=unique_object,
     )
-    if len(body) > (MAP_LIMIT if kind == 4010 else MAX_FRAME):
+
+
+def frame(version, seq, kind, data=None, *, binary=None, compression=0):
+    if (
+        type(version) is not int
+        or version not in (1, 2)
+        or type(seq) is not int
+        or not 0 <= seq <= 65535
+        or type(kind) is not int
+        or not 0 <= kind <= 65535
+    ):
+        raise ValueError('协议版本、序号或编号无效')
+    length = 0
+    if isinstance(data, bytes) and kind in (2025, 6030):
+        body = data
+    else:
+        if data is not None and not (
+            isinstance(data, dict) or (kind in ARRAY_REQUESTS and isinstance(data, list))
+        ):
+            raise ValueError('请求数据区类型无效')
+        # Even map descriptions with non-ASCII text must be sent as ASCII JSON escapes.
+        body = (
+            b''
+            if data is None
+            else json.dumps(data, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode('ascii')
+        )
+    if kind in ROUTED_REQUESTS or binary is not None:
+        if (
+            kind not in ROUTED_REQUESTS
+            or not isinstance(data, dict)
+            or not isinstance(binary, bytes)
+            or not binary
+            or not 0 < len(body) <= 65535
+        ):
+            raise ValueError('二进制载荷或路由不合法')
+        length = len(body)
+        body += binary
+    limit = MAP_LIMIT if kind in LARGE else MAX_FRAME
+    if len(body) > limit:
         raise ValueError('请求超长')
-    return HEADER.pack(0x5A, version, seq, len(body), kind, bytes(6)) + body
+    if type(compression) is not int or compression not in (0, 1, 2, 101, 102, 201, 202):
+        raise ValueError('未支持的压缩方式')
+    if compression in (1, 2, 201, 202):
+        codec = zlib.compressobj(wbits=31 if compression in (1, 201) else 15)
+        body = codec.compress(body) + codec.flush()
+    if len(body) > limit:
+        raise ValueError('请求压缩后超长')
+    reserved = b'\0\0' + length.to_bytes(2, 'big') + bytes([compression, 0])
+    return HEADER.pack(0x5A, version, seq, len(body), kind, reserved) + body
 
 
-def receive(sock, stop, deadline, version, limit=MAX_FRAME, *, allow_map_log=False):
+def unpack_body(body, kind):
+    if kind in BINARY_REPLIES:
+        # A failed binary operation returns a JSON error, a successful one returns opaque bytes.
+        if body.lstrip().startswith(b'{'):
+            try:
+                error = parse_json(body)
+            except (UnicodeError, ValueError):
+                error = None
+            if isinstance(error, dict) and 'ret_code' in error:
+                return error
+        if not body:
+            raise ValueError('二进制响应为空')
+        return body
+    if kind == 13059 and body in (b'True', b'No disabled path.'):
+        return body.decode('ascii')
+    value = parse_json(body) if body else {}
+    if kind == 13059 and (
+        value is True
+        or isinstance(value, list)
+        and all(isinstance(s, str) for s in value)
+        or isinstance(value, str)
+        and value in ('True', 'No disabled path.')
+    ):
+        return value
+    if not isinstance(value, dict):
+        raise ValueError('响应数据区不是对象')
+    return value
+
+
+def receive(
+    sock, stop, deadline, version, limit=MAX_FRAME, *, allow_map_log=False, compression=0, on_map_log=None
+):
     marker, actual, seq, size, kind, internal = HEADER.unpack(receive_exact(sock, 16, stop, deadline))
-    if marker != 0x5A or actual != version or size > limit or internal[2:5] != bytes(3):
+    codec = internal[4]
+    if (
+        marker != 0x5A
+        or actual != version
+        or size > limit
+        or internal[2:4] != bytes(2)
+        or codec != compression
+        or codec not in (0, 1, 2)
+    ):
         raise ValueError('帧头、长度、路由或压缩格式不支持')
     body = receive_exact(sock, size, stop, deadline)
+    if codec:
+        stream = zlib.decompressobj(wbits=31 if codec == 1 else 15)
+        try:
+            body = stream.decompress(body, limit + 1)
+        except zlib.error as exc:
+            raise ValueError('响应压缩数据无效') from exc
+        if len(body) > limit or not stream.eof or stream.unused_data:
+            raise ValueError('压缩响应越界、截断或粘连')
     if allow_map_log and kind == 17002:
-        # Binary scan samples may share 19210. The preview uses HTTP /slam.
+        if not body:
+            raise ValueError('空扫图数据')
+        if on_map_log:
+            on_map_log(body)
         return None
-    data = (
-        json.loads(body.decode(), parse_constant=invalid_constant, parse_float=finite_float) if body else {}
-    )
-    if not isinstance(data, dict):
-        raise ValueError('响应数据区不是对象')
-    return seq, kind, data
+    return seq, kind, unpack_body(body, kind)
 
 
 def check_reply(reply, seq, kind):
     number, message, data = reply
-    if (number, message) != (seq, kind + 10000):
+    if kind not in RPC or (number, message) != (seq, RPC[kind].reply):
         raise ValueError(f'{kind} 响应序号或类型不匹配')
+    if not isinstance(data, dict):
+        if kind == 3059 or (message in BINARY_REPLIES and isinstance(data, bytes)):
+            return data
+        raise ValueError(f'{kind} 响应类型无效')
     code = data.get('ret_code', 0)
-    if type(code) is not int or code:
-        raise ValueError(f'{kind} 返回错误 {code}')
+    if type(code) is not int:
+        raise ValueError(f'{kind} 返回码类型无效')
+    if code:
+        raise Rejected(kind, code, data.get('err_msg'))
+    if data.get('err_msg'):
+        raise ValueError(f'{kind} 成功码与错误描述冲突')
     return data
 
 
 class Connection:
     """Serialize RPCs per vehicle. Never retry a write on a new socket."""
 
-    def __init__(self, address, version, writable, *, commissioned=False):
-        self.ports = {**PORT, **EXTRA} if commissioned else PORT
+    def __init__(self, address, version, writable, *, commissioned=False, groups=(), push_id=19301):
+        groups = frozenset(groups)
+        if not groups <= GROUPS or (groups and not commissioned) or push_id not in PUSH_PAGES:
+            raise ValueError('控制器能力或推送版本无效')
+        self.ports = {**PORT, **EXTRA} if commissioned else PORT.copy()
+        self.ports.update((k, r.channel) for k, r in RPC.items() if r.group in groups)
+        self.push_id = push_id
+        self.log_count = self.log_bytes = 0
+        self.last_log = b''
+        self.exchange = None
         self.address, self.version, self.writable = address, version, writable
         self.stop = threading.Event()
         self.lock = threading.RLock()
@@ -101,28 +208,37 @@ class Connection:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return sock
 
-    def call(self, kind, data=None):
+    def _map_log(self, payload):
+        self.log_count += 1
+        self.log_bytes += len(payload)
+        self.last_log = bytes(payload)
+
+    def call(self, kind, data=None, *, binary=None, compression=0):
         if (
             self.stop.is_set()
             or kind not in self.ports
             or kind == 9300
-            or (kind not in STATUS + (1020, 1025, 1302, 4011) and not self.writable)
+            or (RPC[kind].writes and not self.writable and not (kind == 3059 and data == ['getDisablePath']))
         ):
             raise ValueError('当前连接不允许此请求')
         with self.lock:
             port = self.ports[kind]
+            if self.stop.is_set():
+                raise ValueError('连接已停止')
+            self.sequence = (self.sequence + 1) % 65536
+            packet = frame(self.version, self.sequence, kind, data, binary=binary, compression=compression)
             if port not in self.sockets:
                 self.sockets[port] = self._open(port)
                 if port == 19207:
                     self.control_endpoint = self.sockets[port].getsockname()
             sock = self.sockets[port]
-            self.sequence = (self.sequence + 1) % 65536
             try:
-                large = kind in (1025, 4010, 4011)
+                large = kind in LARGE
                 sock.settimeout(8 if large else 0.65)
-                sock.sendall(frame(self.version, self.sequence, kind, data))
+                sock.sendall(packet)
+                self.exchange = (kind, self.sequence, time.perf_counter_ns())
                 if kind == 3066:
-                    self.last_motion_ns = time.perf_counter_ns()
+                    self.last_motion_ns = self.exchange[2]
                 deadline = time.monotonic() + (10 if large else 0.8)
                 while True:
                     reply = receive(
@@ -132,6 +248,8 @@ class Connection:
                         self.version,
                         MAP_LIMIT if large else MAX_FRAME,
                         allow_map_log=port == 19210,
+                        compression=compression % 100 if compression < 200 else 0,
+                        on_map_log=self._map_log,
                     )
                     if reply is not None:
                         value = check_reply(reply, self.sequence, kind)
@@ -145,6 +263,9 @@ class Connection:
                         if kind == 6101:
                             self.scan_active = False
                         return value
+            except Rejected:
+                # A protocol refusal is a complete answer. Closing 19207 would relinquish ownership.
+                raise
             except (ValueError, OSError, RecursionError) as exc:
                 if port == 19207:
                     self.control_endpoint = None
@@ -166,7 +287,12 @@ class Connection:
                             break
                         if (
                             receive(
-                                sock, self.stop, time.monotonic() + 0.65, self.version, allow_map_log=True
+                                sock,
+                                self.stop,
+                                time.monotonic() + 0.65,
+                                self.version,
+                                allow_map_log=True,
+                                on_map_log=self._map_log,
                             )
                             is not None
                         ):
@@ -229,7 +355,7 @@ class Connection:
                                 self.configured.set()
                             deadline = None
                             continue
-                        if kind != 19301 or not data:
+                        if kind != self.push_id or not isinstance(data, dict) or not data:
                             raise ValueError('推送类型或数据区错误')
                         with self.sample_lock:
                             self.sample = time.monotonic(), data

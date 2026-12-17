@@ -7,12 +7,14 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import select
-import socket
 import socketserver
-import struct
 import threading
 import time
+
+if __package__:
+    from .robokit_wire import Handler
+else:
+    from robokit_wire import Handler
 
 
 class Vehicle:
@@ -158,72 +160,6 @@ class Vehicle:
                         return dict(ret_code=40001)
                     return dict(ret_code=0)
             return dict(ret_code=40020)
-
-
-class Handler(socketserver.StreamRequestHandler):
-    def send(self, seq, op, data, request=0):
-        body = json.dumps(data, separators=(',', ':'), allow_nan=False).encode()
-        self.wfile.write(struct.pack('>BBHIHHI', 90, self.server.version, seq, len(body), op, request, 0) + body)
-
-    def stream(self, peer):
-        seq, interval, options = 0, .1, {}
-        while not self.server.stop.is_set():
-            if peer.push_enabled:
-                data = {k: v for k, v in peer.push().items()
-                        if ('included_fields' not in options or k in options['included_fields'])
-                        and k not in options.get('excluded_fields', [])}
-                self.send(seq, 19301, data)
-                seq = (seq + 1) & 65535
-            if not select.select([self.connection], [], [], interval)[0]:
-                continue
-            raw = self.rfile.read(16)
-            if len(raw) != 16:
-                return
-            marker, version, number, size, op, reserved = struct.unpack('>BBHIH6s', raw)
-            if (marker, version, op, reserved) != (90, self.server.version, 9300, bytes(6)) or size > 8192:
-                return
-            options = json.loads(self.rfile.read(size))
-            if (not isinstance(options, dict) or 'included_fields' in options and 'excluded_fields' in options
-                    or not 50 <= options.get('interval', 100) <= 300):
-                return
-            peer.calls[9300] += 1
-            interval = options.get('interval', 100) / 1000
-            # A push already in flight can precede the config response.
-            self.send(seq, 19301, peer.push())
-            seq = (seq + 1) & 65535
-            self.send(number, 19300, {'ret_code': 0}, op)
-
-    def handle(self):
-        peer = self.server.peer
-        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        try:
-            if self.server.channel == 19301:
-                self.stream(peer)
-                return
-            while not self.server.stop.is_set():
-                raw = self.rfile.read(16)
-                if len(raw) != 16:
-                    break
-                marker, version, seq, size, op, reserved = struct.unpack('>BBHIH6s', raw)
-                limit = 16_000_000 if op == 4010 and self.server.channel == 19207 else 2_000_000
-                if (marker, version, reserved) != (90, self.server.version, bytes(6)) or size > limit:
-                    break
-                data = json.loads(self.rfile.read(size)) if size else {}
-                if not isinstance(data, dict):
-                    break
-                result = peer.request(self.server.channel, op, data, self.client_address)
-                if result is None:
-                    break
-                if self.server.channel==19210 and op==6100 and data.get('real_time'):
-                    # Binary data can race with the JSON reply on this port.
-                    self.wfile.write(struct.pack('>BBHIH6s',90,version,0,3,17002,bytes(6))+bytes((255,0,13)))
-                self.send(seq, op + 10000, result, op)
-        except (OSError, ValueError, TypeError, RecursionError):
-            pass
-        finally:
-            with peer.lock:
-                if self.server.channel == 19207 and peer.owner and peer.owner[0] == self.client_address:
-                    peer.owner = None
 
 
 class Lab:

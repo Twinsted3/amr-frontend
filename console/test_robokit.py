@@ -28,7 +28,7 @@ class WireTests(unittest.TestCase):
         self.assertEqual(frame(1, 1, 1110), bytes.fromhex('5A010001000000000456000000000000'))
         data = bytes.fromhex('5A0100010000000E330A0BFA000000007B227265745F636F6465223A307D')
         self.assertEqual(frame(2, 65535, 4005, {'nick_name': '测试'})[4:8],
-                         len('{"nick_name":"测试"}'.encode()).to_bytes(4, 'big'))
+                         len(br'{"nick_name":"\u6d4b\u8bd5"}').to_bytes(4, 'big'))
         a, b = socket.socketpair()
         with a, b:
             a.sendall(data[:5])

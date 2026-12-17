@@ -1,0 +1,135 @@
+"""Wire contracts from independently written examples, not field captures."""
+import errno
+import json
+import random
+import socket
+import struct
+import threading
+import time
+import unittest
+import zlib
+
+from field.robokit_contract import RPC, GROUPS
+from field.robokit_tcp import Connection, Rejected, check_reply, frame, receive
+from sim.robokit_controller import Station
+
+
+class WireRig(unittest.TestCase):
+    def connect(self, *, version=2, write=True, groups=GROUPS, push_id=19301):
+        for attempt in range(15):
+            self.base = random.randrange(20000, 32000)
+            try:
+                station = Station(self.base, version=version, speed=10)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EADDRINUSE, 10048) or attempt == 14:
+                    raise
+        self.addCleanup(station.close)
+        self.peer = station.peer
+        self.peer.push_id = push_id
+        self.wire = Connection(
+            lambda p: ('127.0.0.1', self.base + p - 19204),
+            version,
+            write,
+            commissioned=True,
+            groups=groups,
+            push_id=push_id,
+        )
+        self.addCleanup(self.wire.close)
+        self.assertTrue(self.wire.wait_sample(0, time.monotonic() + 3))
+        return self.wire.call
+
+
+class ChannelTests(WireRig):
+    def test_explicit_responses_and_ambiguous_number(self):
+        self.assertEqual(RPC[1676].reply, 11675)
+        with self.assertRaises(ValueError):
+            check_reply((7, 11676, {}), 7, 1676)
+        self.assertEqual(check_reply((7, 11675, {}), 7, 1676), {})
+        self.assertRaises(ValueError, check_reply, (1, 11000, {'ret_code': False}), 1, 1000)
+        self.assertRaises(ValueError, check_reply, (1, 11000, {'err_msg': 'fault'}), 1, 1000)
+
+    def test_routing_bytes_and_ascii(self):
+        data = frame(2, 37, 1799, {'type': 'users', 'file_path': 'bins/a'}, binary=b'\xff\x00')
+        meta = b'{"type":"users","file_path":"bins/a"}'
+        self.assertEqual(data[:4], b'\x5a\x02\x00\x25')
+        self.assertEqual(int.from_bytes(data[4:8], 'big'), len(meta) + 2)
+        self.assertEqual(data[8:12], b'\x07\x07\x00\x00')
+        self.assertEqual(int.from_bytes(data[12:14], 'big'), len(meta))
+        self.assertEqual(data[14:], b'\0\0' + meta + b'\xff\x00')
+        self.assertEqual(frame(1, 0, 4010, {'desc': '工位'})[16:], br'{"desc":"\u5de5\u4f4d"}')
+        self.assertRaises(ValueError, frame, 1, 2, 1799, {'type': 'users'})
+        self.assertRaises(ValueError, frame, 1, 2, 3066, {}, binary=b'x')
+        self.assertRaises(ValueError, frame, True, 2, 1000)
+        self.assertRaises(ValueError, frame, 1, 65536, 1000)
+
+    def test_wrong_port_and_duplicate_json_rejected_without_execution(self):
+        self.connect()
+        with socket.create_connection(('127.0.0.1', self.base), 1) as sock:
+            sock.sendall(bytes.fromhex('5A020001000000000BFA000000000000'))
+            self.assertEqual(
+                receive(sock, threading.Event(), time.monotonic() + 1, 2), (1, 13066, {'ret_code': 40000})
+            )
+            body = b'{"task_ids":[],"task_ids":["x"]}'
+            sock.sendall(struct.pack('!BBHIH6s', 90, 2, 2, len(body), 1110, bytes(6)) + body)
+            self.assertEqual(
+                receive(sock, threading.Event(), time.monotonic() + 1, 2), (2, 11110, {'ret_code': 40002})
+            )
+        self.assertFalse(self.peer.calls[3066])
+        self.assertFalse(self.peer.calls[1110])
+
+    def test_compressed_response_limits_and_duplicate_fields(self):
+        bad = b'{"ret_code":1,"ret_code":0}'
+        for data, codec in (
+            (bad, 0),
+            (zlib.compress(b' ' * 1024 + b'{}'), 2),
+            (zlib.compress(b'{}')[:-1], 2),
+            (zlib.compress(b'{}') + b'x', 2),
+        ):
+            a, b = socket.socketpair()
+            with a, b:
+                a.sendall(struct.pack('!BBHIH4sBB', 90, 2, 1, len(data), 11000, bytes(4), codec, 0) + data)
+                with self.assertRaises(ValueError):
+                    receive(b, threading.Event(), time.monotonic() + 1, 2, limit=128, compression=codec)
+
+    def test_serialization_compression_and_recovery(self):
+        call = self.connect()
+        self.wire.sequence = 65534
+        for codec in (0, 1, 2, 101, 102, 201, 202):
+            self.assertEqual(
+                call(1110, {'task_ids': ['A']}, compression=codec)['task_status_package']['task_status_list'],
+                [{'task_id': 'A', 'status': 404}],
+            )
+        self.assertEqual(self.wire.sequence, 5)
+        self.assertRaises(ValueError, call, 1000, compression=255)
+        self.assertEqual(call(1000)['id'], 'DEV-1')
+
+    def test_rejection_does_not_close_lock_and_binary_log_coexists(self):
+        call = self.connect()
+        call(4005, {'nick_name': 'tester'})
+        with self.assertRaises(Rejected) as error:
+            call(4011, {'map_name': 'missing'})
+        self.assertEqual(error.exception.code, 40051)
+        self.assertTrue(self.wire.owns(call(1060)))
+        call(6100, {'slam_type': 2, 'real_time': True})
+        self.assertEqual((self.wire.log_count, self.wire.log_bytes), (1, 7))
+        self.assertEqual(self.wire.last_log, b'\x3a\x05laser')
+        call(6101)
+        call(4006)
+        self.assertIs(call(1060)['locked'], False)
+
+    def test_uncommissioned_optional_status_and_writes(self):
+        call = self.connect(write=False, groups={'resources'})
+        for op in (1011, 1799, 4009, 1901, 9300, 4451):
+            with self.assertRaises(ValueError):
+                call(op)
+            self.assertFalse(self.peer.calls[op])
+
+    def test_legacy_push_on_explicitly_selected_channel(self):
+        self.connect(version=1, push_id=9301)
+        self.assertEqual(self.wire.latest()[0]['vehicle_id'], 'V1')
+        self.wire.configure_push(120, included=['vehicle_id', 'create_on'])
+        self.assertTrue(self.wire.configured.wait(2))
+        time.sleep(0.25)
+        self.assertEqual(set(self.wire.latest()[0]), {'vehicle_id', 'create_on'})
+        self.assertFalse(self.peer.calls[4091])
