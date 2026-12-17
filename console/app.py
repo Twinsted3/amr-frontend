@@ -617,6 +617,7 @@ def main():
     parser.add_argument('--candidate-fleet', type=Path, help='正式调度服务，使用独立本机 ROS 2 候选车端配置')
     parser.add_argument('--field-site-config', type=Path, help='现场单车适配器部署配置 JSON 文件')
     parser.add_argument('--robokit-config', type=Path, help='部署配置，默认只读')
+    parser.add_argument('--exit-on-stdin-close', action='store_true', help='仅隔离回环，随父进程管道关闭而退出')
     parser.add_argument('--enable-robokit', action='store_true', help='同时要求配置授权')
     parser.add_argument('--robokit-lab', type=int, metavar='BASE', help='本机 TCP 模拟车状态端口，默认只读')
     parser.add_argument('--robokit-pair', type=int, metavar='BASE_B', help='第二台本机 TCP 模拟车，独立双车库')
@@ -657,6 +658,8 @@ def main():
         args.field_warehouse = rk['warehouse']
     elif args.enable_robokit:
         parser.error('请提供 --robokit-config')
+    if args.exit_on_stdin_close and (not rk or rk['mode']!='loopback' or not sys.stdin or sys.stdin.isatty()):
+        parser.error('仅限已配置的回环控制器及父进程管道')
     lab = args.robokit_lab is not None
     pair = args.robokit_pair is not None
     if pair and (not lab or not 20000 <= args.robokit_pair <= 65438
@@ -871,6 +874,14 @@ def main():
     print(f'AMR 控制台 {url}  mode={args.mode}  PID={os.getpid()}  数据库={db_path}', flush=True)
     if args.open_browser:
         threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+    if args.exit_on_stdin_close:
+        def watch_parent():
+            try:
+                while os.read(sys.stdin.fileno(), 1):
+                    pass
+            finally:
+                server.shutdown()
+        threading.Thread(target=watch_parent, name='local-supervisor', daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

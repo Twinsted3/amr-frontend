@@ -4,6 +4,7 @@ import zipfile
 import json
 import math
 import os
+import sys
 import re
 from http.server import BaseHTTPRequestHandler
 import struct
@@ -828,6 +829,7 @@ if __name__ == '__main__':
     parser.add_argument('--state-dir', help='控制器独立恢复目录，禁止与调度库共用')
     parser.add_argument('--manual-parking', help='单车停机检修演练，恢复时从已取消的路中位置人工移回普通站')
     parser.add_argument('--ready-file', help='监听全部建立后，在新文件内写入进程号')
+    parser.add_argument('--exit-on-stdin-close', action='store_true', help='随本次隔离部署的父进程管道关闭而退出')
     parser.add_argument('--forget-history', action='store_true', help='重启时清空任务记录，保留地图、位置和货态')
     parser.add_argument('--kinematic', action='store_true', help='采用限速、加减速及参考叉高速度')
     parser.add_argument('--without-recognition', action='store_true', help='模拟未安装托盘识别功能的控制器')
@@ -836,6 +838,8 @@ if __name__ == '__main__':
         '--stored-map', action='append', default=[], metavar='V2=sample.smap', help='在指定模拟车预存独立 SMAP 文件，不激活'
     )
     args = parser.parse_args()
+    if args.exit_on_stdin_close and (not sys.stdin or sys.stdin.isatty()):
+        parser.error('请通过隔离场景启动器运行')
     if args.reach_limit is not None and not 0.01 <= args.reach_limit <= 0.30:
         parser.error('隔离样例的前移行程须为 0.01 到 0.30 m')
     if args.track_dir and (not args.motion_log or not os.path.isdir(args.track_dir)):
@@ -955,7 +959,15 @@ if __name__ == '__main__':
             print(os.getpid(), file=marker)
     print(f'{len(peers)} controllers ready on loopback', flush=True)
     try:
-        threading.Event().wait()
+        if args.exit_on_stdin_close:
+            while os.read(sys.stdin.fileno(), 1):
+                pass
+        else:
+            threading.Event().wait()
     except KeyboardInterrupt:
+        pass
+    finally:
         for peer in peers:
             peer.close()
+            with peer.peer.lock:
+                peer.peer.checkpoint(True)

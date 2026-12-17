@@ -254,6 +254,7 @@ class Trial:
             args = (*args, '--ready-file', marker)
         p = subprocess.Popen(
             [sys.executable, '-X', 'utf8', '-X', 'faulthandler', '-B', '-u', *map(str, args)],
+            stdin=subprocess.PIPE if '--exit-on-stdin-close' in args else None,
             stdout=self.log,
             stderr=subprocess.STDOUT,
             cwd=ROOT,
@@ -298,6 +299,9 @@ class Trial:
     def state(self):
         return self.api('field/state')
 
+    def deployment_ready(self, status):
+        return status['online'] == self.n
+
     def server(self):
         self.child = self.spawn(
             'console/app.py',
@@ -317,7 +321,7 @@ class Trial:
                 raise RuntimeError('check process.log')
             try:
                 status = self.api('health')
-                return status['pid'] == self.child.pid and status['online'] == self.n
+                return status['pid'] == self.child.pid and self.deployment_ready(status)
             except OSError:
                 return False
 

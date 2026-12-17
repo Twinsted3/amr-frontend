@@ -99,8 +99,9 @@ def exercise(url, folder):
             browser.close()
 
 
-def business(trial, finish_cycle=False):
-    trial.provision()
+def business(trial, finish_cycle=False, *, precommissioned=False):
+    if not precommissioned:
+        trial.provision()
     with sync_playwright() as runner:
         browser = runner.chromium.launch(channel='msedge')
         page = browser.new_page(viewport={'width': 1536, 'height': 960})
@@ -154,7 +155,10 @@ def business(trial, finish_cycle=False):
                 expect(row).to_contain_text('已完成', timeout=48000)
                 page.screenshot(path=trial.folder / (kind + '.png'))
             assert not errors, errors
-            assert trial.report()['completed'] == 4
+            if precommissioned:
+                assert sum(j['state'] == 'succeeded' for j in trial.state()['tasks']) == 4
+            else:
+                assert trial.report()['completed'] == 4
             job = next(j for j in trial.state()['tasks'] if j['kind'] == 'transport')
             assert bool(job.get('finish_cycle')) == finish_cycle
             assert job['rounds_done'] == (1 if finish_cycle else 2) and job['goals'] == ['P', 'A1', 'D', 'B1']
