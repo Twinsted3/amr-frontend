@@ -37,6 +37,8 @@ python3 -B tools/robokit_local.py runtime/plant-01 --resume
 |---|---|---|
 | 从无图开始 | `python3 -B tools/robokit_local.py runtime/blank-01 --scenario blank` | V1 取权、扫图、原编辑器建立 LM1 与 LM2、双向连线、保存图版、应用、定位、往返 |
 | 四车与故障 | `python3 -B tools/robokit_local.py runtime/fleet-01 --scenario fleet --exercise-faults` | V3 在途失权，V4 不能提前进入共享通道。再核对 RFID 交接、多工位、充电和清场 |
+| 四车单库全流程 | 在全新目录的四车命令中加 `--manual-setup`，具体端口和步骤见[四车单库联验](docs/TCP虚拟实车与测试指南.md#四车单库联验) | 不自动取权、建图或定位。从无图、入单、回送托盘到重启恢复 13 单，保留同一库及四车现场 |
+| 库存与标签反例 | `python3 -B tools/robokit_inventory_trial.py runtime/stock-01` | 核对第二轮缺货、卸货位占用和错标签。重启后未决单仍保留占用，竞争单不能提前发车。Windows 可加 `--edge` 查看原 CAS |
 | 动态障碍物 | `python3 -B tools/robokit_obstacle_trial.py runtime/obstacles-01` | 独立验证封路、跨车旁路、明确拒绝、双端重启及添加和解除时的丢包。Windows 已安装 Edge 和 Playwright 时可加 `--edge` 核对原 CAS |
 | 只读协议 | `python3 -B console/app.py --mode field --robokit-config console/field/robokit-loopback.example.json --port 18672 --db runtime/read-only.db` | 先另开终端执行 `python3 -B console/sim/robokit_controller.py --base 24004 --speed 1`。省略写入开关。浏览器端口改 18672，检查在线、只读及未持锁，两个终端依次 Ctrl+C |
 
@@ -51,7 +53,7 @@ python3 -B tools/robokit_local.py runtime/plant-01 --resume
 | [手动操作指南](手动操作指南.md) | 四个 CAS 页面、车辆调试、复验顺序、重启和排查 |
 | [调度算法说明](调度算法说明.md) | 实际启用的评分、路径、占用、死锁和补能 |
 | [系统接口与 RoboKit 对接说明](docs/系统接口与RoboKit对接说明.md) | API、协议端口、能力、状态和失败语义 |
-| [TCP 虚拟实车与测试指南](docs/TCP虚拟实车与测试指南.md) | 联合复验、设备权限与拒绝、百车混合路网、长稳采样及故障排查 |
+| [TCP 虚拟实车与测试指南](docs/TCP虚拟实车与测试指南.md) | 联合复验、设备权限与拒绝、百车混合路网、长稳采样、压缩记录与离线审计 |
 | [控制台说明](console/README.md) | common 公共存储与页面、field 配置车队、sim 控制器和仿真 |
 | [共享策略](dispatch_core/) · [ROS 工作区](warehouse_dispatch_ws_20261104/README.md) | 无 ROS 的共享规则、路网与交通策略、轻量及 Gazebo 专项 |
 | [复跑工具](tools/) · [工程约定](AGENTS.md) | 试验程序和开发边界。原 CAS 参考保留在 `cas_recovery/` |

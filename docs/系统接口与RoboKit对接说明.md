@@ -83,6 +83,20 @@ service_s 为预计服务时间，独立虚拟车按该值模拟停靠作业等�
 
 首车取 P、卸 X、驶离至 B1，接续车才可申请 X 至 D 和 B2 的路权。用 1310 绑定单个货位，6901 请求检测，1803 复核同一检测序号、设备状态和占用，1015 核对随车标签，1028 核对称重和高度。每次确认写入 rk_cargo，按授权与段组索引，任务保留 custody、exchange、wire_sends。标签不匹配时显示实际标签，不放行接续车。车端配置 `--inventory` 为库位到正整数标签的 JSON，重启必须沿用初始清单和 `--state-dir`。不同进程之间不共享此模拟货架。
 
+### 取货计划、实物和凭证
+
+`GET /api/field/state` 的任务和 `GET /api/field/fleet/history?id=订单号` 的 jobs 使用同一口径。读 `custody` 时先看 state 和原 grant，不能从 station 推定实物已在该站。尚无有效凭证时 holder 可以为 null。读取旧记录时也不展示取货预留或标签冲突中的推定持有人，保留原始库。
+
+| custody.state | station 和 holder 表示什么 | 处理 |
+|---|---|---|
+| pickup_pending | station 是计划取货点。holder 为空 | 不保证有货。检查原段终态、叉高、称重与适用的标签 |
+| aboard | 本次授权已核实带货，holder 为车辆 | 暂停后继续前再查原车、授权及当前载荷 |
+| dropoff_pending | station 是预定卸货点。holder 记录上次确认的持货车 | 尚无本次卸货凭证，不向接续车放行 |
+| at_station | holder 为已确认卸货站 | 驶离另看 cleared 与 cleared_ns。只有满足该阶段的清场条件才能接续 |
+| mismatch | 指定 tag 与实际标签检查不符，holder 为空 | 保留观察值和原占用，禁止把未知标签当作指定货物 |
+
+`rk_cargo` 的 round 是实际凭证所在轮次。一张两轮单在首轮退出后重新申请授权。若第二轮缺货，保留第一轮的取货、卸货、驶离记录，第二轮停在待核对。不能把首轮凭证复用为第二轮取货成功。旧单人工复核中的 observed 可以是采样时间，不能当作 RFID 列表。
+
 ### 充电与通道释放
 
 `type=charge` 的 target 必须是 CP，exit 指向可达的普通站。进桩仍走 3066 并按 1110 核对所有段。接触桩后保存 `contact_ns` 和初始电量。6005 开启后，推送及主动 1007 都出现实际增量，才记录 `power_rise_ns` 与 `rise_soc`。达到停止条件或中止时请求 6005 断电。需要推送和主动查询同时确认停止供电，才发驶离段。
@@ -167,6 +181,13 @@ service_s 为预计服务时间，独立虚拟车按该值模拟停靠作业等�
 在车辆条目中按需填写 interfaces 数组。只填写所需类别。features 缺省使用部署原有许可上限，显式空数组可用于缺能力反例。capacity_kg 上限 2000，min_height 和 max_height 在 0.085–1.60 m 内。firmware 可以绑定明确的版本字符串。配置与库绑定，能力配置不同的试验用独立库。legacy_location 配合 localization 在旧版核对坐标后调用 2003，map_transfer=combined 使用 2025，map_suffix 可设 .smap。现场配置拒绝试验写能力。
 
 具名操作使用 `POST /api/field/controller`。例如在已配置 diagnostics 的本机虚拟车上查询 `{"vehicle":"V1","op":"device","action":"runtime","parameters":{}}`。响应包含 api、sequence 和 result。写入还须传本次唯一 ticket、confirm=true、map_id、清单 revision，清错须附 reason。二进制附件使用 attachment 的 Base64。按[字段校验](../console/field/robokit_devices.py)限制路径、大小、类型和操作范围。状态 acknowledged 只证明收到应答，verified 表示完成规定的本机回读，mismatch 表示回读冲突。设备未决时保留原 ticket，不换号盲发。试验使用合成素材、站点、传感器和无位移的 station_check 预存链，不能推断现场设备实际安装了这些模块。
+
+两种标定状态查询均使用 19204 和空数据区。只查诊断状态，不启动或写入标定，不产生调度许可。原始应答保留在 `result`，本次选用的字段名、状态及可选描述放在 `calibration`。响应号不符、选用的状态无效或控制器拒绝时返回错误，不改用另一编号。
+
+| 操作与能力 | 请求与应答 | 解释 |
+|---|---|---|
+| `robot_calibration_status`，隔离车显式配置 `robot_calibration` | 1510 → 11510 | 按第 53 页读取 `calib_status.status` 整数。0 无、1 正在标定、2 成功、3 失败。`desc` 可给出传感器名 |
+| `calibration`，配置 `sensors` | 1023 → 11023 | 第 88 页规定有 `calib2_status` 时忽略 `calib_status`，只有未报新字段才读旧字段。原样返回整数状态，不套用 1510 的枚举 |
 
 涉及协议歧义的 4356、1665、1676、4353、6034 只在显式开启对应 draft 组选项时测试。4356 还须选定唯一 shape_target。附加 9301 也须显式选择 push_id。模拟验证仅说明该解释可互通。没有向现场开放这些候选，也不允许在调度中使用安全输入屏蔽、未核实的标零或任意脚本部署。
 
