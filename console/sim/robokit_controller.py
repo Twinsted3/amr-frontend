@@ -446,6 +446,11 @@ class Controller(Motion, Vehicle):
                 if op == 3067:
                     self.phase = None
                     self.track.clear()
+                if op == 3001 and self.load and 'forget-previous' in self.faults:
+                    self.faults.remove('forget-previous')
+                    self.history.pop(self.finished, None)
+                    self.finished = None
+                    self.trace_motion('prior-forgotten')
                 if self.effects and op in (1675, 1901, 1902, 1903, 1904, 4091, 4356, 4357, 6003, 6910):
                     equipment = self.equipment
                     print(
@@ -502,8 +507,24 @@ class Controller(Motion, Vehicle):
                     or (channel == 19207 and self.owner[0] != address)
                 ):
                     return {'ret_code': 40020}
+                # 6901 publishes a fresh bin observation. Support it on a stopped,
+                # paused queue without permitting motion or other device writes.
+                detecting = (
+                    op == 6901
+                    and self.queue
+                    and self.history.get(self.queue[0]['task_id']) == 3
+                    and abs(self.linear_speed) < 1e-6
+                    and self.height_target is None
+                    and not any(self.emergency.values())
+                )
+                if detecting and 'paused-bin-busy' in self.faults:
+                    self.faults.remove('paused-bin-busy')
+                    return {'ret_code': 40102}
                 if (
-                    self.queue or self.debug or self.charging or self.jog_until > time.monotonic()
+                    (self.queue and not detecting)
+                    or self.debug
+                    or self.charging
+                    or self.jog_until > time.monotonic()
                 ) and op != 3068:
                     return {'ret_code': 40102}
                 return self.equipment.write(self, op, data)
@@ -802,7 +823,9 @@ if __name__ == '__main__':
             'lost-scan',
             'no-pressure',
             'lose-suffix',
+            'forget-previous',
             'bin-offline',
+            'paused-bin-busy',
             'reach-stuck',
         ],
         default=[],

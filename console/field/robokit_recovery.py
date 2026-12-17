@@ -4,6 +4,7 @@ import time
 
 from field.robokit_evidence import require, statuses, load_matches, stationary
 from field.robokit_tcp import Rejected
+from field.robokit_upgrade import PreviousCargo
 from field.site_operations import finite
 
 
@@ -20,10 +21,19 @@ def missing_suffix(segments, observed):
     return first
 
 
-class Recovery:
+class Recovery(PreviousCargo):
     def resume_evidence(self, j, u, p, states):
         """Resuming a paused queue is a motion command. Revalidate the original grant and physical load."""
-        from field.robokit_cargo import needs_load
+        from field.robokit_cargo import needs_load, phases, require_dropoff
+
+        if j['kind'] == 'transport' and phases(j)[j['leg']] == 'exit':
+            require_dropoff(j)
+        if needs_load(j):
+            require(j.get('custody', {}).get('holder') == u.name, '保留原授权，带货归属不符')
+        return self.stopped_readings(j, u, p, states)['fork_height']
+
+    def stopped_readings(self, j, u, p, states, *, completed=False):
+        from field.robokit_cargo import needs_load, phases
         from field.robokit_docks import dock_step
 
         require(
@@ -35,7 +45,12 @@ class Recovery:
             and self.dock_capable(u.name, j),
             '继续前须核实车辆、能力与地图版本',
         )
-        require(3 in states and stationary(p) and stationary(u.wire.call(1005)), '未确认暂停停稳')
+        require(
+            (bool(states) and all(v == 4 for v in states) if completed else 3 in states)
+            and stationary(p)
+            and stationary(u.wire.call(1005)),
+            '未确认原段停稳',
+        )
         self.verify_active(u)
         self.verify_roads(u)
         position = u.wire.call(1004)
@@ -46,9 +61,7 @@ class Recovery:
             and position.get('current_station') == p.get('current_station'),
             '继续前主动定位与推送不一致',
         )
-        loaded = needs_load(j)
-        if loaded:
-            require(j.get('custody', {}).get('holder') == u.name, '保留原授权，带货归属不符')
+        loaded = phases(j)[j['leg']] == 'travel' if completed else needs_load(j)
         actual = u.wire.call(1028)
         for sample in (p.get('fork'), actual):
             require(
@@ -61,8 +74,21 @@ class Recovery:
             )
         require(abs(actual['fork_height'] - p['fork']['fork_height']) < 0.005, '继续前货叉仍在运动')
         self.cargo_before(j, u)
-        self.occupancy(self.open_jobs())
-        return actual['fork_height']
+        jobs = self.open_jobs()
+        if completed:
+            # The caller just matched this stopped segment against 1110. Keep its full grant
+            # for geometry and reject any other unresolved vehicle. No ledger change here.
+            require(j.get('legacy_stopped') and j['state'] == 'unknown', '尚未核实旧单停稳')
+            jobs = [
+                dict(row, state='checking')
+                if row['id'] == j['id']
+                and row.get('grant') == j['grant']
+                and row['revision'] == j['revision']
+                else row
+                for row in jobs
+            ]
+        self.occupancy(jobs)
+        return actual
 
     def recovery_context(self, j, body, *, unsent=False):
         require(

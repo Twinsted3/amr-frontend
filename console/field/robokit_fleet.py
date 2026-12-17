@@ -17,7 +17,7 @@ from field.task_records import TABLES as CAS_TABLES, UUID as CAS_UUID
 from field.robokit_roads import CellMask, Roads, RoadOperations
 from field.robokit_recovery import Recovery, missing_suffix
 from field.robokit_orders import OrderOperations, EMPTY
-from field.robokit_cargo import CargoOperations, cargo_leg, needs_load, selected_vehicle
+from field.robokit_cargo import CargoOperations, cargo_leg, needs_load, phases, selected_vehicle
 from field.robokit_tcp import Rejected
 from field import robokit_forks as forks
 from field.robokit_evidence import (
@@ -88,6 +88,7 @@ class RoboKitFleet(
         self.run_id = uid()
         self.sent_results = queue.SimpleQueue()
         self.arrival = threading.Event()
+        self.feedback_change = threading.Condition(self.lock)
         # A persisted pause is not proof that the current connection owns that pause.
         # Fence every outstanding grant before HTTP can expose an actionable state.
         try:
@@ -614,6 +615,27 @@ class RoboKitFleet(
             self.submit([spec], self.mid, received_ns, from_record=True)
             return {'id': spec['id']}
 
+    def await_other_feedback(self, j):
+        """Wait for ordinary reconciliation, without retrying a command or ignoring an unknown grant."""
+
+        def resolved():
+            return self.stop.is_set() or not any(
+                row['id'] != j['id'] and row.get('vehicle') and row['state'] in ('checking', 'unknown')
+                for row in self.open_jobs()
+            )
+
+        if resolved():
+            return
+        self.arrival.set()
+        ready = self.feedback_change.wait_for(resolved, timeout=0.36)
+        # wait_for releases the coordinator lock. A stale dialog must not act on a changed grant.
+        current = next((row for row in self.open_jobs() if row['id'] == j['id']), None)
+        require(
+            self.can_run() and current == j and j['vehicle'] not in self.busy,
+            '等待其他车辆反馈时本车任务已变化，请刷新后核实',
+        )
+        require(ready, '其他车辆原授权仍待核对，禁止继续')
+
     def request(self, body, received_ns):
         with self.lock:
             require(self.motion and not self.error and not self.stop.is_set(), '调度未开放')
@@ -651,6 +673,10 @@ class RoboKitFleet(
                 return self.retry_leg(j, body)
             if op == 'review_dock':
                 return self.review_dock(j, body)
+            if op == 'review_legacy_load':
+                return self.review_previous_load(j, body)
+            if op == 'approve_legacy_step':
+                return self.approve_previous_step(j, body)
             if op == 'reset_paused':
                 return self.reset_paused(j, body)
             if op == 'stop_after':
@@ -758,6 +784,8 @@ class RoboKitFleet(
             require(op != 'cancel' or j['segments'][-1].get('operation') != 'ForkHeight', '定高段需核实货叉后再退出')
             require(op != 'cancel' or j['kind'] in (*EMPTY, 'chain'), '作业中需要先核实货态、桩位与退出方案')
             require(op != 'cancel' or j['segments'][-1].get('operation') != 'ForkForward', '前移作业须先原地收回')
+            if op == 'resume':
+                self.await_other_feedback(j)
             u = self.units[j['vehicle']]
             reach = forks.pause_limit(j) if op == 'resume' else 0.0
             p = u.guard(idle=False, permit=op == 'resume', reach=reach, paused=True)
@@ -1235,6 +1263,10 @@ class RoboKitFleet(
         if j['kind'] == 'transport':
             check_permits(p)
             self.check_dock_pose(j, p, position)
+            require(not j.get('legacy_hold'), '已复核货物，须另行确认续办旧单')
+            if self.previous_pickup(j):
+                j.update(legacy_stopped=True, progress=states)
+                raise ValueError('旧单在车段已完成，需核实原取卸段及当前货物归属')
             self.cargo_after(j, u, p)
             if self.dock_timeout(j):
                 j['dock_stopped'] = True
@@ -1845,6 +1877,7 @@ class RoboKitFleet(
                     return
                 subset = [j for j in self.open_jobs() if j['id'] in waiting and j['state'] == 'unknown']
                 waiting = self.check_jobs(subset)
+                self.feedback_change.notify_all()
 
     def run(self):
         while not self.stop.is_set():
@@ -1865,6 +1898,7 @@ class RoboKitFleet(
                         continue
                     jobs = self.open_jobs()
                     waiting = self.check_jobs(jobs)
+                    self.feedback_change.notify_all()
                 if waiting and any(j['state'] == 'queued' for j in jobs):
                     self.follow_push(waiting)
                 with self.lock:
@@ -1882,6 +1916,14 @@ class RoboKitFleet(
         with self.lock, self.dispatch.lock:
             jobs = self.open_jobs()
             for j in jobs:
+                if j['state'] == 'paused' or (j['state'] == 'unknown' and j.get('legacy_stopped')):
+                    pickup = self.previous_pickup(j)
+                    if pickup:
+                        aboard = phases(j)[j['leg']] == 'travel' if j.get('legacy_stopped') else needs_load(j)
+                        j['legacy_pickup'] = pickup
+                        j['legacy_holder'] = j['vehicle'] if aboard else j['spec']['target']
+                        if j['state'] == 'paused':
+                            j['detail'] = '旧版暂停运输，需先核实原取卸段及货物归属'
                 if j['state'] == 'queued':
                     j['detail'] = self.waiting.get(j['id'], '等待派单')
                     j['decision'] = self.reasons.get(j['id'])

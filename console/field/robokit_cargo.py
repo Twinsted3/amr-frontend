@@ -16,6 +16,20 @@ def needs_load(j):
     return j['kind'] == 'transport' and phases(j)[j['leg']] in ('travel', 'dropoff')
 
 
+def require_dropoff(j):
+    """The last dropoff can be a transfer or an intermediate workcell, not the final destination."""
+    sequence = phases(j)[: j['leg']]
+    last = next((i for i in reversed(range(len(sequence))) if sequence[i] == 'dropoff'), None)
+    custody = j.get('custody', {})
+    require(
+        last is not None
+        and custody.get('holder') == j['goals'][last]
+        and custody.get('state') == 'at_station'
+        and custody.get('grant') == j['grant'],
+        '须先核实本次卸货归属和授权',
+    )
+
+
 def selected_vehicle(j):
     if j.get('exchange', {}).get('released_ns'):
         return j['exchange']['receiver']
@@ -284,6 +298,7 @@ class CargoOperations(ProfiledDocks):
         elif stage == 'dropoff':
             j['custody'] = dict(evidence, state='at_station', holder=station)
         elif stage == 'exit':
+            require_dropoff(j)
             j['custody'] = dict(j.get('custody', {}), cleared=station, cleared_ns=evidence['at_ns'])
         j['_cargo_record'] = evidence
 

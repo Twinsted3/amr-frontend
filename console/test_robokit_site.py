@@ -948,6 +948,28 @@ class SiteTests(unittest.TestCase):
         self.task('cancelled', 'other')
         self.assertFalse(self.peers[1].peer.calls.get(3066))
 
+    def test_parallel_resume_keeps_unresolved_foreign_grant(self):
+        self.bypass_jobs()
+        for key in ('test', 'other'):
+            self.task('executing', key)
+            self.site.request(dict(id=key, operation='pause'), time.perf_counter_ns())
+            self.task('paused', key)
+        with self.peer.lock:
+            self.peer.owner = None
+        self.task('unknown')
+        other = self.task('paused', 'other')
+        with self.assertRaisesRegex(ValueError, '其他车辆原授权'):
+            self.site.request(dict(id='other', operation='resume'), time.perf_counter_ns())
+        self.assertEqual(self.task('paused', 'other')['grant'], other['grant'])
+        self.assertEqual([p.peer.calls[3002] for p in self.peers], [0, 0])
+        self.op('acquire')
+        self.task('paused')
+        for key in ('test', 'other'):
+            self.site.request(dict(id=key, operation='resume'), time.perf_counter_ns())
+        for key in ('test', 'other'):
+            self.task('succeeded', key)
+        self.assertEqual([p.peer.calls[3002] for p in self.peers], [1, 1])
+
     def test_reconcile_scan_without_resending(self):
         self.start()
         wire = self.site.units['V1'].wire

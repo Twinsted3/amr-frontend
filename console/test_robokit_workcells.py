@@ -130,3 +130,30 @@ class DockTests(unittest.TestCase):
                 self.assertNotEqual(car.enqueue([dict(m, **change)])['ret_code'], 0)
                 self.assertFalse(car.queue)
         self.assertEqual(car.enqueue([m])['ret_code'], 0)
+
+    def test_bin_observation_on_paused_grant_does_not_unlock_other_writes(self):
+        car = Controller(1, 2, 1.0)
+        address = ('127.0.0.1', 55501)
+        car.owner = (address, 'fixture')
+        car.queue = [dict(source_id='A1', id='P', task_id='taken')]
+        car.history['taken'] = 3
+
+        def probe(seq=43):
+            return car.dispatch(19210, 6901, dict(seq=seq), address)['ret_code']
+
+        self.assertEqual(probe(), 0)
+        self.assertEqual(car.equipment.last_detection, 43)
+        self.assertEqual(car.dispatch(19210, 6910, dict(api_type='record_start'), address)['ret_code'], 40102)
+        car.charging = True
+        self.assertEqual(probe(44), 40102)
+        car.charging = False
+        car.emergency['emergency'] = True
+        self.assertEqual(probe(44), 40102)
+        car.history['taken'] = 2
+        car.emergency['emergency'] = False
+        car.alarms['errors'] = [{'test': 1}]
+        self.assertEqual(probe(44), 40102)
+        car.owner = None
+        self.assertEqual(probe(44), 40020)
+        self.assertEqual(car.equipment.last_detection, 43)
+        self.assertEqual(len(car.queue), 1)

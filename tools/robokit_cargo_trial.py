@@ -162,12 +162,26 @@ def run(folder, key, index):
                         t.folder / 'motion-2.jsonl',
                         '--wire-log',
                         t.folder / 'wire-2.jsonl',
+                        '--fault',
+                        'paused-bin-busy',
                     )
                 ]
                 t.server()
                 for vehicle in ('V1', 'V2'):
                     t.command('acquire', vehicle)
+                wait(lambda: all(v['owned'] for v in t.state()['vehicles'].values()))
                 wait(lambda: t.state()['tasks'][0]['state'] == 'paused')
+                # A controller that cannot refresh its bin must keep the same paused queue.
+                try:
+                    t.api('field/fleet/tasks', dict(id=order['id'], operation='resume'))
+                except ValueError as exc:
+                    assert exc.args[0] == 409 and '6901' in str(exc) and '40102' in str(exc)
+                    (t.folder / 'busy.json').write_text(json.dumps(exc.args), encoding='utf8')
+                else:
+                    raise AssertionError('a rejected bin detection must stop the resume')
+                frozen = t.state()['tasks'][0]
+                assert frozen['state'] == 'paused' and frozen['custody']['holder'] == 'V1'
+                assert frozen['segments'] == prior['segments'] and frozen['grant'] == prior['grant']
                 t.api('field/fleet/tasks', dict(id=order['id'], operation='resume'))
             else:
                 assert '占用不符' in prior['detail'] and prior['leg'] == 1 and prior['custody']['holder'] == 'V1'
@@ -238,6 +252,7 @@ def run(folder, key, index):
             samples += list(
                 map(json.loads, (t.folder / 'motion-2.jsonl').read_text(encoding='utf8').splitlines())
             )
+            assert sum(s['event'] == 'rpc-3002' for s in samples) == 1
         movement = [s for s in samples if s['event'] == 'completed']
         assert len(set(r['task_id'] for r in movement)) == len(movement)
         assert all(grants[r['task_id']] == r['vehicle'] for r in movement)
@@ -281,12 +296,16 @@ def run(folder, key, index):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
+    cases = ['multiple', 'success', 'wrong-tag', 'occupied', 'bin-offline', 'restart']
     parser.add_argument(
         '--cases',
         nargs='+',
-        default=['multiple', 'success', 'wrong-tag', 'occupied', 'bin-offline', 'restart'],
+        default=cases,
+        choices=cases,
     )
     args = parser.parse_args()
+    if len(set(args.cases)) != len(args.cases):
+        parser.error('重复场景请使用另一独立目录')
     args.folder.mkdir(parents=True)
     for n, key in enumerate(args.cases):
         run(args.folder, key, n)

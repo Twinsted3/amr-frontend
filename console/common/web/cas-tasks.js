@@ -234,6 +234,7 @@
       if(live.error)return '调度状态异常，请先核实';
       if(row.submitted&&!row.spec)return '执行记录已归档，请查看历史';
       if(operation==='receipt'&&row.state==='awaiting_receipt')return '';
+      if(operation==='resume'&&row.legacy_pickup)return '请在到站与车队调度中先复核旧单货物';
       if(operation==='pause'&&row.state==='executing'||operation==='resume'&&row.state==='paused')return '';
       if(operation==='cancel'&&!row.exchange?.released_ns&&!row.cut&&(['queued','holding'].includes(row.state)||
            ['executing','paused'].includes(row.state)&&['move','standby','return','chain'].includes(row.kind)&&
