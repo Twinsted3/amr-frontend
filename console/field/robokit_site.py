@@ -842,14 +842,23 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                     self.scan.get('vehicle') == name and self.scan.get('state') in ('starting', 'building'),
                     '无本车待核扫图请求',
                 )
-                p = u.guard(permit=False)
-                observed = call(1025).get('slam_status')
-                require(
-                    type(observed) is int
-                    and observed in (0, self.scan.get('mode', 1), self.scan.get('mode', 2))
-                    and scan_state(p) == observed,
-                    '等待扫图查询和推送一致',
-                )
+                # A lost 6100/6101 response may be followed by one push from before the change.
+                # Only retry observations. Keep the pending ticket on an invalid or persistent mismatch.
+                deadline = time.monotonic() + 0.7
+                while True:
+                    count = u.wire.count
+                    p = u.guard(permit=False)
+                    observed = scan_state(call(1025))
+                    require(
+                        observed in (0, self.scan.get('mode', 1), self.scan.get('mode', 2)),
+                        '扫图模式与待核请求不符',
+                    )
+                    if scan_state(p) == observed:
+                        break
+                    require(
+                        time.monotonic() < deadline and u.wire.wait_sample(count, deadline),
+                        '等待扫图查询和推送一致',
+                    )
                 if observed:
                     updated = dict(self.scan, state='scanning')
                 else:
@@ -945,7 +954,8 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 require(self.motion and len(self.roster) == 1 and not self.pending, '仅开放单车调试')
                 p = u.guard(permit=False)
                 check_permits(p)
-                u.live_permits(p)
+                actual = u.live_permits(p)
+                require(load_matches(p.get('fork')) and load_matches(actual['fork']), '调试只允许已确认空载')
                 if self.scan:
                     require(
                         self.scan == dict(vehicle=name, state='scanning')
@@ -1001,6 +1011,7 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 )
                 p = u.guard()
                 self.verify_map(u, p)
+                require(load_matches(p.get('fork')) and load_matches(call(1028)), '调试只允许已确认空载')
                 value = body.get('amount')
                 require(finite(value) and 0 < abs(value) <= (1 if op == 'translate' else 90), '调试量超出范围')
                 require(call(1020).get('task_status') in (0, 4, 5, 6), '当前导航未结束')

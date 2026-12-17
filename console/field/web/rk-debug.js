@@ -175,6 +175,7 @@
     const own=v.online&&v.owned;
     const writable=data.writable&&!data.error;
     const motionAllowed=writable&&data.motion&&own;
+    const debugEmpty=motionAllowed&&v.fork?.fork_pressure_actual===0;
     const map=data.active_map_id;
     if(mapId!==map){mapId=map;x.value=y.value='';}
     choices(station,data.stations,'自动定位');
@@ -239,16 +240,18 @@
       else if(op==='acquire')ok=writable&&v.online&&!own&&!v.owner;
       else if(op==='scan')ok=ok&&!scan.vehicle;
       else if(op==='rawmaps')ok=ok&&!rawMaps.hidden&&['scanning','building'].includes(scan.state);
-      else if(op==='verify_device')ok=ok&&!verifyDevice.hidden;
+      else if(op==='verify_device')ok=ok&&!verifyDevice.hidden&&v.stopped&&
+        v.station===data.device_intent.target&&
+        (data.device_intent.action!=='single_test'||[0,4].includes(v.navigation));
       else if(op==='finish')ok=ok&&ownScan&&scan.state!=='building';
       else if(op==='result')ok=ok&&ownScan&&scan.state==='building';
-      else if(op==='jog')ok=motionAllowed&&(!scan.vehicle||active&&!scan.mode)&&Object.keys(data.vehicles).length===1;
+      else if(op==='jog')ok=debugEmpty&&(!scan.vehicle||active&&!scan.mode)&&Object.keys(data.vehicles).length===1;
       else if(['locate','locate_xy','cancel_loc'].includes(op))ok=ok&&map&&!scan.vehicle;
       else if(op==='charge')ok=motionAllowed&&has('charge')&&map&&r.enabled&&cp.value&&leave.value&&!task;
       else if(op==='stop_charge')ok=motionAllowed&&has('charge')&&task?.power==='starting'&&v.charging;
-      else if(['raise','lower','fork'].includes(op))ok=motionAllowed&&has('height')&&!scan.vehicle;
+      else if(['raise','lower','fork'].includes(op))ok=debugEmpty&&has('height')&&!scan.vehicle;
       else if(['translate','rotate','arc','cancel_debug'].includes(op))
-        ok=motionAllowed&&has('manual_motion')&&!scan.vehicle&&Object.keys(data.vehicles).length===1;
+        ok=motionAllowed&&(op==='cancel_debug'||debugEmpty)&&has('manual_motion')&&!scan.vehicle&&Object.keys(data.vehicles).length===1;
       else if(op==='soft_reset')ok=ok&&has('reset');
       b.disabled=pending||!ok;
     }

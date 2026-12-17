@@ -431,6 +431,15 @@ class DeviceOperations:
             item and item['ticket'] == ticket and unit.name == item['vehicle'] and self.mid == item['map_id'],
             '调试会话已变化',
         )
+        if item['action'] == 'single_test':
+            deadline = time.monotonic() + 0.7
+            while True:
+                count = unit.wire.count
+                current = unit.observe()
+                if current.get('current_station') != item['target'] or statuses(current).get(ticket) == 4:
+                    break
+                if time.monotonic() >= deadline or not unit.wire.wait_sample(count, deadline):
+                    break
         p = unit.guard()
         self.verify_map(unit, p)
         self.verify_active(unit)

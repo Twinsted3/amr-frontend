@@ -972,6 +972,51 @@ class SiteTests(unittest.TestCase):
         self.assertTrue(self.op('result')['scan_draft'])
         self.assertEqual((self.peer.calls[6100], self.peer.calls[6101]), (1, 1))
 
+    def test_scan_reconciliation_only_retries_reads_while_push_catches_up(self):
+        self.start()
+        unit = self.site.units['V1']
+        rpc, observe = unit.wire.call, unit.observe
+
+        def lost(op, *args, **kwargs):
+            value = rpc(op, *args, **kwargs)
+            if op == 6100:
+                raise OSError('lost acknowledgement')
+            return value
+
+        with self.assertRaises(OSError):
+            unit.wire.call = lost
+            self.op('scan')
+        wait(lambda: unit.public()['scan'] == 2)
+        unit.observe = lambda: dict(observe(), slam_status=0)
+        with self.assertRaisesRegex(ValueError, '一致'):
+            self.op('scan_sync')
+        self.assertEqual(self.site.scan['state'], 'starting')
+        previous = self.peer.calls[1025]
+        unit.observe = (
+            lambda: dict(observe(), slam_status=0) if self.peer.calls[1025] == previous else observe()
+        )
+        self.assertEqual(self.op('scan_sync')['state'], 'scanning')
+        self.assertGreaterEqual(self.peer.calls[1025] - previous, 2)
+        self.assertEqual(self.peer.calls[6100], 1)
+        self.assertEqual(self.peer.calls[6101], 0)
+
+    def test_loaded_idle_debug_cannot_move_or_hide_a_missing_reading(self):
+        self.start()
+        self.provision()
+        for value in [250.0, None, False]:
+            with self.peer.lock:
+                self.peer.fork['fork_pressure_actual'] = value
+            for op, api, args in [
+                ('jog', 2010, dict(direction='forward')),
+                ('translate', 3055, dict(amount=0.1)),
+                ('rotate', 3056, dict(amount=1)),
+                ('arc', 3058, dict(radius=2, amount=2)),
+            ]:
+                with self.assertRaises(ValueError):
+                    self.op(op, **args)
+                self.assertEqual(self.peer.calls[api], 0)
+        self.assertTrue(self.op('stop')['confirmed'])
+
     def test_unreceived_scan_and_stop_feedback(self):
         self.start()
         wire = self.site.units['V1'].wire
