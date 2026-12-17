@@ -768,6 +768,9 @@ if __name__ == '__main__':
     parser.add_argument('--forget-history', action='store_true', help='重启时清空任务记录，保留地图、位置和货态')
     parser.add_argument('--kinematic', action='store_true', help='采用限速、加减速及参考叉高速度')
     parser.add_argument('--without-recognition', action='store_true', help='模拟未安装托盘识别功能的控制器')
+    parser.add_argument(
+        '--stored-map', action='append', default=[], metavar='V2=sample.smap', help='在指定模拟车预存独立 SMAP 文件，不激活'
+    )
     args = parser.parse_args()
     if args.legacy_scan_udp and args.version != 1:
         parser.error('UDP 只在旧版场景启用')
@@ -778,6 +781,17 @@ if __name__ == '__main__':
     if args.manual_parking and (not args.state_dir or args.count != 1 or args.forget_history):
         parser.error('人工移车需要单车原控制器状态和段历史')
     levels = {}
+    existing = {}
+    for item in args.stored_map:
+        key, sep, path = item.partition('=')
+        if not sep or not re.fullmatch(r'V[1-9][0-9]{0,2}', key) or args.state_dir:
+            parser.error('预存地图仅用于全新模拟车，须指定 V2=sample.smap')
+        with open(path, 'r', encoding='utf-8-sig') as f:
+            document = json.load(f)
+        name = document['header']['mapName']
+        if not re.fullmatch('[A-Za-z0-9_-]{1,120}', name) or name in existing.setdefault(key, {}):
+            parser.error('预存地图名无效或重复')
+        existing[key][name] = document
     for item in args.initial_soc:
         name, sep, value = item.partition('=')
         if (
@@ -804,6 +818,7 @@ if __name__ == '__main__':
 
     def configure(peer):
         peer.rack = rack
+        peer.maps.update(existing.get(peer.identity['vehicle_id'], {}))
         peer.legacy_scan_udp = args.legacy_scan_udp
         peer.spatial_maps = args.spatial_maps
         peer.raw_index_reply = args.raw_index_reply

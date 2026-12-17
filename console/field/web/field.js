@@ -266,8 +266,16 @@
       detail = `${flag(vehicle.stopped, '停稳', '未确认停稳')} · ${currentTaskText(vehicle)}`;
     }
     if(state?.profile==='rk'){
+      const fleet=Object.values(state.vehicles);
+      const offline=fleet.filter(v=>!v.online);
+      const unlocated=fleet.filter(v=>v.online&&(!v.map_verified||!reportedPose(v)));
+      const names=rows=>rows.slice(0,4).map(v=>v.id).join('、')+(rows.length>4?' 等 '+rows.length+' 台':'');
       title = activeOverviewMap() ? 'RoboKit 车队' : '等待车队图版确认';
-      detail = state.error || state.hold || '已确认生效地图';
+      if(offline.length)detail='离线 '+names(offline)+'，暂不显示车队位置';
+      else if(activeOverviewMap())detail=unlocated.length?'尚未确认定位或图版 '+names(unlocated):
+        '已定位 '+fleet.length+' 台';
+      else if(state.map_status?.state==='uncertain')detail='车队图版尚未全部核实，暂不显示车辆位置';
+      detail=[detail,state.error||state.hold].filter(Boolean).join(' · ');
       const legend=document.querySelector('.field-map-symbol.ros')?.parentNode;
       if(legend) legend.lastChild.textContent='RoboKit 车辆及朝向';
       const tcp=document.querySelector('.field-map-symbol.tcp')?.parentNode;
@@ -285,6 +293,7 @@
     renderOverview();
     if (['robokit-pair','rk'].includes(state?.profile) && activeOverviewMap()) {
       Object.values(state.vehicles).forEach((car, i) => {
+        if(state.profile==='rk' && (!car.map_verified || car.map!==state.active_map_name))return;
         const pose = reportedPose(car);
         if (pose) drawMapVehicle(event.detail, pose, car.id, i ? '#e6a847' : '#43ebd9');
       });

@@ -308,10 +308,13 @@ class Unit:
             p = self.observe()
             result.update(
                 localization_valid=(
-                    p.get('reloc_status') == 1
-                    and p.get('loc_state') == 0
+                    type(p.get('reloc_status')) is int
+                    and p['reloc_status'] == 1
+                    and type(p.get('loc_state')) is int
+                    and p['loc_state'] == 0
                     and finite(p.get('confidence'))
                     and 0.8 <= p['confidence'] <= 1
+                    and valid_pose([p.get(k) for k in ('x', 'y', 'angle')])
                 ),
                 online=True,
                 status_queries=self.queries,
@@ -321,7 +324,8 @@ class Unit:
                 map_verified=bool(
                     expected_token
                     and p.get('current_map_md5') == expected_token
-                    and p.get('loadmap_status') == 1
+                    and type(p.get('loadmap_status')) is int
+                    and p['loadmap_status'] == 1
                 ),
                 pose=[p.get(k) for k in ('x', 'y', 'angle')],
                 stopped=stationary(p),

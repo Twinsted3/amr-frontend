@@ -171,14 +171,29 @@ class Dispatch:
                     self.store_state(state)
             return result
 
-    def save_map_version(self, source_id, document, use=False, *, allow_empty=False, revise_spatial=None):
+    def rename_map(self, source_id, name, warehouse, *, revise_spatial=None):
+        """Copy a version with a new controller name, preserving the active and preview IDs."""
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,120}', name.strip()):
+            raise ValueError('控制器图名限 1 至 120 位英文字母、数字、下划线与短横线')
+        with self.lock:
+            source = self.map(source_id, raw=True)
+            if not warehouse or self.map_warehouse(source_id) != warehouse:
+                raise ValueError('地图站场不一致')
+            source['header']['mapName'] = name.strip()
+            return self.save_map_version(source_id, source, allow_empty=True,
+                                         revise_spatial=revise_spatial, rename_only=True)
+
+    def save_map_version(self, source_id, document, use=False, *, allow_empty=False, revise_spatial=None,
+                         rename_only=False):
         geometry = parse_map(document, allow_empty=allow_empty)
         document = {**document, 'header': {**document['header'], 'mapName': geometry['name']}}
         with self.lock, self.db:
             self.db.execute('BEGIN IMMEDIATE')
             source = self.map(source_id, raw=True)
             comparable = {**document, 'header': {**document['header'], 'mapName': source['header']['mapName']}}
-            if comparable == source:
+            if rename_only and (comparable != source or use):
+                raise ValueError('重命名不能修改或启用地图内容')
+            if comparable == source and not rename_only:
                 raise ValueError('地图没有改动，无需创建新版本')
             if self.db.execute('SELECT 1 FROM maps WHERE lower(trim(name))=lower(?) AND id NOT IN (SELECT id FROM archived_maps)',
                                (geometry['name'],)).fetchone():

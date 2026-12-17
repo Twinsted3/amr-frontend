@@ -431,6 +431,13 @@ class Handler(BaseHTTPRequestHandler):
                     if path == '/api/field/map-application':
                         self.reply(rk.apply(body.get('id'),reference=body.get('reference',False)))
                         return
+                    rename = re.fullmatch(r'/api/maps/([1-9][0-9]{0,17})/rename', path)
+                    if rename:
+                        if set(body) != {'name'}:
+                            raise FieldError('地图重命名只接收新图名')
+                        self.reply(dispatch.rename_map(int(rename[1]), body['name'], rk.cfg['warehouse'],
+                                                       revise_spatial=rk.revise_spatial))
+                        return
                     if path not in ('/api/map-selection','/api/maps') and not re.fullmatch(r'/api/maps/[0-9]+/(edit|archive)',path):
                         raise FieldError('本部署禁止使用其他执行通道',403)
                 except (KeyError, TypeError, ValueError, OSError, sqlite3.Error) as exc:

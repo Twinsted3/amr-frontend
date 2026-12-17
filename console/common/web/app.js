@@ -478,6 +478,15 @@ document.addEventListener('click', event => {
   const button = event.target.closest('button');
   if (!button) return;
   const {map} = button.dataset;
+  if (button.dataset.renameMap && snapshot?.rk) {
+    const item = snapshot.maps.find(m => String(m.id) === button.dataset.renameMap);
+    if (!item) return;
+    const name = window.prompt('为地图「' + item.name + '」另存新名称。原版本、预览和调度生效图保持不变。', item.name + '-copy');
+    if (name == null) return;
+    if (!/^[A-Za-z0-9_-]{1,120}$/.test(name.trim())) return notify('图名限 1 至 120 位英文字母、数字、下划线与短横线',true);
+    perform(() => request('/api/maps/'+item.id+'/rename', {name:name.trim()}), '已另存新版本，原图与调度生效版不变');
+    return;
+  }
   if (button.dataset.deleteMap) {
     if (snapshot?.map_capabilities?.archive !== true) return;
     const target = snapshot.maps.find(item => String(item.id) === button.dataset.deleteMap);
@@ -540,6 +549,7 @@ function renderMaps() {
         <button type="button" class="map-button-success" data-map="${map.id}" ${map.id === selected && (!snapshot.map_application || running) ? 'disabled' : ''}>${action}</button>${apply}
         <a class="button" href="/api/maps/${map.id}/file" download>下载</a>
         <a class="button map-button-warning" href="/map-editor?id=${map.id}">编辑</a>
+        ${snapshot.rk ? `<button type="button" data-rename-map="${map.id}" title="按新名称另存版本，保留原图">重命名</button>` : ''}
         <button type="button" class="map-button-danger" data-delete-map="${map.id}" ${preserve ? 'disabled' : ''}>删除</button>
       </div></td></tr>`;
   });
