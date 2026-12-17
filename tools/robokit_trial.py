@@ -249,12 +249,17 @@ class Trial:
 
     def spawn(self, *args):
         marker = None
+        supervised = '--exit-on-stdin-close' in args
         if args[0] == 'console/sim/robokit_controller.py':
             marker = self.folder / f'controller-{len(self.children)}.ready'
             args = (*args, '--ready-file', marker)
         p = subprocess.Popen(
             [sys.executable, '-X', 'utf8', '-X', 'faulthandler', '-B', '-u', *map(str, args)],
-            stdin=subprocess.PIPE if '--exit-on-stdin-close' in args else None,
+            stdin=subprocess.PIPE if supervised else None,
+            # Ctrl+C must reach the launcher first. It takes a last snapshot and then
+            # closes the service pipe, followed by the controller's checkpoint pipe.
+            start_new_session=supervised and os.name == 'posix',
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if supervised and os.name == 'nt' else 0,
             stdout=self.log,
             stderr=subprocess.STDOUT,
             cwd=ROOT,

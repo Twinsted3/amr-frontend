@@ -1,7 +1,9 @@
 """The documented local launcher must own its children, never take over another ledger."""
 from pathlib import Path
 import json
+import os
 import random
+import signal
 import socket
 import subprocess
 import sys
@@ -55,6 +57,51 @@ class LocalTest(unittest.TestCase):
             for row in profile['vehicles'] + profile.get('reserve', []):
                 self.assertEqual(row['host'], '127.0.0.1')
                 self.assertNotIn('maintenance', row['interfaces'])
+
+    @unittest.skipUnless(os.name == 'posix', 'isolated POSIX terminal group signal')
+    def test_interrupt_preserves_the_last_snapshot_and_controller_checkpoints(self):
+        base, port = loopback_ports()
+        with tempfile.TemporaryDirectory() as storage:
+            root = Path(storage) / 'interrupt'
+            folder = root / 'run-0001'
+            with subprocess.Popen(
+                [
+                    sys.executable,
+                    '-B',
+                    str(ROOT / 'tools/robokit_local.py'),
+                    str(root),
+                    '--http',
+                    str(port),
+                    '--base',
+                    str(base),
+                    '--scenario',
+                    'plant',
+                ],
+                cwd=ROOT,
+                start_new_session=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            ) as child:
+                try:
+                    deadline = time.monotonic() + 18
+                    ready = folder / 'ready.json'
+                    while not ready.is_file() and child.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertIsNone(child.poll())
+                    self.assertEqual(os.getpgid(child.pid), child.pid)
+                    self.assertEqual(json.loads(ready.read_text())['pid'], child.pid)
+                    os.killpg(child.pid, signal.SIGINT)
+                    stdout = child.communicate(timeout=30)[0]
+                    self.assertEqual(child.returncode, 0, stdout)
+                    self.assertEqual(json.loads((folder / 'stopped.json').read_text())['exit_codes'], [0, 0])
+                    self.assertEqual(
+                        json.loads((folder / 'end-state.json').read_text())['active_map_name'], 'plant'
+                    )
+                    self.assertTrue(all((root / 'appliances' / f'V{i}.json').is_file() for i in (1, 2)))
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                        child.wait(timeout=30)
 
     def test_launcher_owns_both_processes_and_preserves_disabled_roster(self):
         base, port = loopback_ports()
