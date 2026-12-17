@@ -271,7 +271,13 @@ class Handler(BaseHTTPRequestHandler):
                     document = dispatch.map(map_id, raw=True)
                     metadata = dispatch.map_metadata(map_id)
                 fleet = self.server.fleet
-                can_use = not (fleet and fleet.address) or fleet.snapshot().get('map_application', False)
+                runtime = fleet.snapshot() if fleet and fleet.address else {}
+                can_use = not (fleet and fleet.address) or runtime.get('map_application', False)
+                if self.server.mode == 'sim' and fleet:
+                    from sim.editor_layers import reference_layer
+                    references = reference_layer(fleet, dispatch, map_id, document, runtime)
+                    if references:
+                        metadata['warehouse_obstacles'] = references
                 self.reply({'map': document, 'map_path': document['header']['mapName'], **metadata,
                             'versioned_save': True, 'can_use': can_use})
                 return
