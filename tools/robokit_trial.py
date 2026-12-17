@@ -269,6 +269,15 @@ class Trial:
             wait(bound, 30)
         return p
 
+    def with_witness(self):
+        """Capture full packets and activity for a single short browser deployment."""
+        if self.n > 20 or self.motion_audit or '--motion-log' in self.controller_args:
+            raise ValueError('完整抓包仅用于单进程回环浏览器复核')
+        self.controller_args.extend(
+            ('--wire-log', self.folder / 'wire.jsonl', '--motion-log', self.folder / 'motion.jsonl')
+        )
+        return self
+
     def api(self, path, body=None):
         try:
             with urlopen(

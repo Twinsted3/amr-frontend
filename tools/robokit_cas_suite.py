@@ -64,7 +64,20 @@ def main():
             json.dumps(result, ensure_ascii=False, indent=2), encoding='utf8'
         )
         print(case, row, flush=True)
-    return int(any(item['exit_code'] for item in result['cases'].values()))
+    result['end_revision'] = subprocess.check_output(
+        ['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True
+    ).strip()
+    result['end_changes'] = subprocess.check_output(
+        ['git', 'status', '--porcelain', '-uall'], cwd=ROOT, text=True
+    ).splitlines()
+    result['clean_version'] = (
+        result['revision'] == result['end_revision'] and not result['changes'] and not result['end_changes']
+    )
+    (folder / 'summary.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf8')
+    return int(
+        result['revision'] != result['end_revision']
+        or any(item['exit_code'] for item in result['cases'].values())
+    )
 
 
 if __name__ == '__main__':

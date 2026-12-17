@@ -128,5 +128,5 @@ if __name__ == '__main__':
     parser.add_argument('--origin', default='LM1')
     parser.add_argument('--target', default='LM2')
     args = parser.parse_args()
-    with Trial(args.folder, base=33104, http=18594, speed=4) as trial:
+    with Trial(args.folder, base=33104, http=18594, speed=4).with_witness() as trial:
         run(trial, args.map.resolve(), args.origin, args.target)

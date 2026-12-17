@@ -176,7 +176,9 @@ if __name__ == '__main__':
     args = p.parse_args()
     if args.finish_cycle:
         args.business = True
-    with Trial(args.folder, base=30204, http=18464, drop=True, speed=10 if args.business else 3) as trial:
+    with Trial(
+        args.folder, base=30204, http=18464, drop=True, speed=10 if args.business else 3
+    ).with_witness() as trial:
         if args.business:
             business(trial, args.finish_cycle)
         else:

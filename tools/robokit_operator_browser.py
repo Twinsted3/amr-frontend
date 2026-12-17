@@ -297,7 +297,7 @@ if __name__ == '__main__':
     parser.add_argument('--profiles', action='store_true', help='十二车翻页、选车和调试位姿')
     args = parser.parse_args()
     if args.profiles:
-        with Trial(args.folder, n=12, base=38604, http=18546) as trial:
+        with Trial(args.folder, n=12, base=38604, http=18546).with_witness() as trial:
             exercise(trial, profiles=True)
         sys.exit(0)
     if args.holding:
@@ -307,7 +307,7 @@ if __name__ == '__main__':
         cfg = roster(2, trial.base)
         cfg['holding_stations'] = holding_stations(2, 'throat')
         trial.config.write_text(json.dumps(cfg), encoding='utf8')
-        with trial as t:
+        with trial.with_witness() as t:
             exercise(t, holding=True)
         sys.exit(0)
     trial = Trial(args.folder, base=26404, http=18536, speed=1 if args.actions else 8)
@@ -315,7 +315,17 @@ if __name__ == '__main__':
     config['reserve'] = [roster(2, trial.base)['vehicles'][1]]
     trial.config.write_text(json.dumps(config), encoding='utf8')
     trial.charge_rate = 0.01
-    with trial as t:
+    with trial.with_witness() as t:
         if not args.actions:
-            t.spawn('console/sim/robokit_controller.py', '--first', 2, '--base', t.base + 100)
+            t.spawn(
+                'console/sim/robokit_controller.py',
+                '--first',
+                2,
+                '--base',
+                t.base + 100,
+                '--wire-log',
+                t.folder / 'wire-2.jsonl',
+                '--motion-log',
+                t.folder / 'motion-2.jsonl',
+            )
         exercise(t, args.actions)
