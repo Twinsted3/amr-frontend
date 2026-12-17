@@ -15,12 +15,14 @@ import time
 from collections import deque
 
 if __package__:
+    from .robokit_incidents import incidents
     from .robokit_laser import recordings, inspect_archive
     from .robokit_peer import Handler, Vehicle
     from .robokit_motion import Motion
     from .robokit_floor import PalletRack
     from .robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token
 else:
+    from robokit_incidents import incidents
     from robokit_laser import recordings, inspect_archive
     from robokit_peer import Handler, Vehicle
     from robokit_motion import Motion
@@ -99,6 +101,7 @@ class Controller(Motion, Vehicle):
         self.effects = None
         self.omit = set()
         self.faults = set()
+        self.incident = None
         self.commands = {}
         self.init_motion()
 
@@ -160,6 +163,8 @@ class Controller(Motion, Vehicle):
         elapsed = max(0.0, now - self.last)
         self.last = now
         self.advance(elapsed)
+        if self.incident:
+            self.incident.observe(self)
         if self.charging or self.debug or self.height_target is not None or self.jog_until > now:
             self.trace_motion('sample')
             self.checkpoint()
@@ -767,6 +772,7 @@ if __name__ == '__main__':
     parser.add_argument('--raw-index-reply', type=int, help='隔离样例对 1780 约定的响应编号，非官方编号')
     parser.add_argument('--inventory', help='独立模拟货架，JSON 为站点到唯一 RFID 正整数的映射')
     parser.add_argument('--motion-log', help='控制器运动、作业、充电和终态记录')
+    parser.add_argument('--disturb', action='append', default=[], metavar='V1=empty-lock', help='单车在途故障')
     parser.add_argument('--state-dir', help='控制器独立恢复目录，禁止与调度库共用')
     parser.add_argument('--manual-parking', help='单车停机检修演练，恢复时从已取消的路中位置人工移回普通站')
     parser.add_argument('--ready-file', help='监听全部建立后，在新文件内写入进程号')
@@ -777,6 +783,10 @@ if __name__ == '__main__':
         '--stored-map', action='append', default=[], metavar='V2=sample.smap', help='在指定模拟车预存独立 SMAP 文件，不激活'
     )
     args = parser.parse_args()
+    try:
+        disturbances = incidents(args.disturb)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.legacy_scan_udp and args.version != 1:
         parser.error('UDP 只在旧版场景启用')
     if args.raw_index_reply is not None and not (args.spatial_maps and 1 <= args.raw_index_reply <= 65535):
@@ -823,6 +833,7 @@ if __name__ == '__main__':
 
     def configure(peer):
         peer.rack = rack
+        peer.incident = disturbances.get(peer.identity['vehicle_id'])
         peer.maps.update(existing.get(peer.identity['vehicle_id'], {}))
         peer.legacy_scan_udp = args.legacy_scan_udp
         peer.spatial_maps = args.spatial_maps

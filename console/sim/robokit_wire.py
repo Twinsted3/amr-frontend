@@ -281,6 +281,8 @@ class Handler(socketserver.StreamRequestHandler):
             push_id = getattr(peer, 'push_id', 19301)
             if peer.push_enabled:
                 raw = peer.push()
+                if getattr(peer, 'incident', None):
+                    raw = peer.incident.delivery(peer, self.client_address, raw)
                 if 'included_fields' in options or 'excluded_fields' in options:
                     raw = {
                         k: v
