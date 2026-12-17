@@ -94,7 +94,7 @@ def exercise(url, folder):
             browser.close()
 
 
-def business(trial):
+def business(trial, finish_cycle=False):
     trial.provision()
     with sync_playwright() as runner:
         browser = runner.chromium.launch(channel='msedge')
@@ -135,6 +135,14 @@ def business(trial):
                 page.locator('#cas-task-save').click()
                 row = page.locator('tbody tr').filter(has_text='test-' + kind)
                 row.locator('[data-cas-action=execute]').click()
+                if finish_cycle and kind == 'transport':
+                    fleet = browser.new_page(viewport={'width': 1536, 'height': 960})
+                    fleet.on('pageerror', lambda error: errors.append(str(error)))
+                    fleet.goto(trial.url + '/tasks/fleet')
+                    fleet.locator('[data-act=finish_cycle]').click()
+                    expect(fleet.locator('#rk-jobs')).to_contain_text('当前轮驶离后结束循环')
+                    fleet.screenshot(path=trial.folder / 'finish-cycle.png')
+                    fleet.close()
                 if kind in ('inspection', 'maintenance'):
                     expect(row).to_contain_text('待人工确认')
                     row.locator('[data-cas-action=receipt]').click()
@@ -143,9 +151,10 @@ def business(trial):
             assert not errors, errors
             assert trial.report()['completed'] == 4
             job = next(j for j in trial.state()['tasks'] if j['kind'] == 'transport')
-            assert job['rounds_done'] == 2 and job['goals'] == ['P', 'A1', 'D', 'B1']
+            assert bool(job.get('finish_cycle')) == finish_cycle
+            assert job['rounds_done'] == (1 if finish_cycle else 2) and job['goals'] == ['P', 'A1', 'D', 'B1']
             assert job['completed_legs'][1][-1]['fork_mid_height'] == 0.25
-            print('CAS transport x2, custom heights, via, charge and departure confirmed')
+            print('CAS transport, custom heights, via, charge and departure confirmed', job['rounds_done'])
         except Exception:
             page.screenshot(path=trial.folder / 'failure.png')
             print(page.locator('body').inner_text()[-800:], errors)
@@ -158,10 +167,13 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('folder')
     p.add_argument('--business', action='store_true')
+    p.add_argument('--finish-cycle', action='store_true', help='在两轮搬运的首轮选择本轮后结束')
     args = p.parse_args()
+    if args.finish_cycle:
+        args.business = True
     with Trial(args.folder, base=30204, http=18464, drop=True, speed=10 if args.business else 3) as trial:
         if args.business:
-            business(trial)
+            business(trial, args.finish_cycle)
         else:
             exercise(trial.url, trial.folder)
         report = trial.report()
