@@ -585,8 +585,10 @@ class DeviceOperations:
                     excluded=data.get('excluded_fields'),
                 )
                 require(u.wire.configured.wait(1.6), '本连接推送配置未核实')
-                result = {}
-                sequence = None
+                if u.wire.push_failure:
+                    raise u.wire.push_failure
+                result = u.wire.push_reply
+                sequence = u.wire.push_sequence
             else:
                 result = call(op, data, binary=binary) if binary is not None else call(op, data)
                 sequence = u.wire.exchange[1]
@@ -595,7 +597,7 @@ class DeviceOperations:
             self.device_result(
                 ticket,
                 'rejected',
-                u.wire.exchange[1] if u.wire.exchange else None,
+                u.wire.push_sequence if op == 9300 else u.wire.exchange[1] if u.wire.exchange else None,
                 released=movement and exc.code in (40000, 40001, 40002, 40003, 40101, 40202),
             )
             raise
@@ -630,7 +632,28 @@ class DeviceOperations:
                 'parameters'
             ]['name']
             confirmed = call(6031, dict(name=name)) == (binary if op == 6034 else data[:-20])
-        elif op != 9300:
+        elif op in (4091, 9300):
+            confirmed, feedback = u.wire.verify_push(u.name, data, fresh_connection=op == 4091)
+        elif op == 1675:
+            require(
+                result.get('type') == data['type']
+                and result.get('fileName') == data['fileName']
+                and isinstance(result.get('imageBase64'), str),
+                '相机返回类型、模板或图像不匹配',
+            )
+            image = base64.b64decode(result['imageBase64'], validate=True)
+            require(image, '相机图像为空')
+            feedback = dict(bytes=len(image), template=data['fileName'], request=data['type'])
+            if data['type'] == 'getImage':
+                confirmed = True
+        elif op == 6910:
+            require(result.get('api_type') == data['api_type'], '复盘动作返回不一致')
+            if data['api_type'] == 'replay':
+                require(
+                    all(isinstance(result.get(k), str) for k in ('start', 'end') if k in result), '复盘起止时间格式错误'
+                )
+            feedback = {k: result[k] for k in ('api_type', 'start', 'end') if k in result}
+        else:
             confirmed, feedback = expected_feedback(op, data, u)
         if confirmed and op in (4800, 4801, 4802, 4803, 4009):
             # Reconcile the post-command stream as well as 1050. A pre-clear

@@ -103,8 +103,8 @@ def writes(shape):
         (1903, 'start_indicator', {}),
         (1904, 'stop_indicator', {}),
         (3106, 'run_saved', dict(name='station_check')),
-        (4091, 'global_push', dict(interval=100, persistent=False, excluded_fields=['unused'])),
-        (9300, 'session_push', dict(interval=90, excluded_fields=['unused'])),
+        (4091, 'global_push', dict(interval=150, persistent=False, excluded_fields=['slowed'])),
+        (9300, 'session_push', dict(interval=75, excluded_fields=['maps'])),
         (4151, 'clear_motor', dict(motor_name='drive')),
         (4350, 'body_obstacles', dict(rect, name='local')),
         (4351, 'world_obstacles', [dict(rect, name='world'), dict(rect, name='extra')]),
@@ -166,7 +166,14 @@ class Scenario(Trial):
         self.shape = 'goods' if legacy else 'shelf'
         config = roster(1, base)
         config['vehicles'][0].update(interfaces=OPTIONS, shape_target=self.shape)
-        self.controller_args = ['--wire-log', self.folder / 'packets.jsonl', '--draft', self.shape]
+        self.controller_args = [
+            '--wire-log',
+            self.folder / 'packets.jsonl',
+            '--draft',
+            self.shape,
+            '--effect-log',
+            self.folder / 'effects.jsonl',
+        ]
         if legacy:
             config['vehicles'][0].update(
                 version=1, push_id=9301, map_transfer='combined', legacy_location=True, map_suffix='.smap'
@@ -428,6 +435,29 @@ def unavailable(folder, examples, version, base):
             child.wait(timeout=10)
 
 
+def verify_effects(folder, legacy):
+    rows = list(map(json.loads, (folder / 'effects.jsonl').read_text().splitlines()))
+
+    def values(op, field):
+        return [r[field] for r in rows if r['op'] == op]
+
+    assert all(r['vehicle'] == 'V1' for r in rows)
+    if legacy:
+        assert values(4356, 'goods') == ['']
+        return len(rows)
+    assert values(1901, 'battery') == [True] and values(1902, 'battery') == [False]
+    assert values(1903, 'indicator') == [True] and values(1904, 'indicator') == [False]
+    assert values(6003, 'relay') == [True, False]
+    assert values(4357, 'shelf') == ['shelf/standard.shelf'] and values(4356, 'shelf') == ['']
+    assert values(4091, 'push') == [dict(interval=150, excluded_fields=['slowed'])]
+    recording = values(6910, 'trace')
+    assert recording[0].isdecimal() and recording[1:] == [None, 'replay', None]
+    assert values(6910, 'recordings')[-1] == ['fixture']
+    regions = values(1675, 'projection')
+    assert regions[0] == {} and len(regions[1]['pallet/local.pallet']) == 3
+    return len(rows)
+
+
 def run(folder, base, http):
     folder.mkdir(parents=True)
     results = {}
@@ -436,7 +466,10 @@ def run(folder, base, http):
             trial.exercise()
         examples, pushes, count = wire_frames(folder / key)
         (folder / key / 'vectors.json').write_text(json.dumps(examples, indent=2), encoding='utf8')
-        results[key] = dict(exchanges=count, pushes=pushes, supported=sorted(examples))
+        effects = verify_effects(folder / key, index == 1)
+        results[key] = dict(
+            exchanges=count, pushes=pushes, supported=sorted(examples), observed_effects=effects
+        )
         unavailable(folder / (key + '-unsupported'), examples, 1 if index else 2, base + 200 + index * 100)
         results[key]['unavailable'] = sorted(examples)
     ids = set(results['current']['supported']) | set(results['legacy']['supported'])

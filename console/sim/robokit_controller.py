@@ -94,6 +94,7 @@ class Controller(Motion, Vehicle):
         self.legacy_scan_udp = False
         self.raw_index_reply = None
         self.raw_scans = {}
+        self.effects = None
         self.omit = set()
         self.faults = set()
         self.commands = {}
@@ -328,6 +329,28 @@ class Controller(Motion, Vehicle):
                 if op == 3067:
                     self.phase = None
                     self.track.clear()
+                if self.effects and op in (1675, 1901, 1902, 1903, 1904, 4091, 4356, 4357, 6003, 6910):
+                    equipment = self.equipment
+                    print(
+                        json.dumps(
+                            dict(
+                                at_ns=time.perf_counter_ns(),
+                                vehicle=self.identity['vehicle_id'],
+                                op=op,
+                                battery=equipment.script_state['battery'],
+                                indicator=equipment.script_state['indicator'],
+                                relay=equipment.relay,
+                                shelf=equipment.shelf,
+                                goods=equipment.goods_shape,
+                                projection=equipment.projection,
+                                trace=equipment.trace,
+                                recordings=sorted(equipment.recordings),
+                                push=self.push_options,
+                            )
+                        ),
+                        file=self.effects,
+                        flush=True,
+                    )
                 self.trace_motion('rpc-' + str(op), first if op in (3001, 3002, 3067, 3068) else None)
                 self.checkpoint(True)
             return result
@@ -662,6 +685,7 @@ if __name__ == '__main__':
     )
     parser.add_argument('--accept-log', help='独立记录本进程控制器接单时刻')
     parser.add_argument('--wire-log', help='按连接记录独立模拟器收到和发出的完整帧，仅用于隔离协议复核')
+    parser.add_argument('--effect-log', help='模拟选配设备实际状态，仅供独立事后核对')
     parser.add_argument('--drain', type=float, default=0.001)
     parser.add_argument('--start-low', action='store_true', help='每四车第三辆以低电启动')
     parser.add_argument('--initial-soc', action='append', default=[], metavar='V1=0.35', help='首次启动时按车设置电量')
@@ -710,6 +734,7 @@ if __name__ == '__main__':
     audit = open(args.accept_log, 'x', encoding='utf8') if args.accept_log else None
     trace = open(args.wire_log, 'x', encoding='utf8') if args.wire_log else None
     motions = open(args.motion_log, 'x', encoding='utf8') if args.motion_log else None
+    effects = open(args.effect_log, 'x', encoding='utf8') if args.effect_log else None
 
     rack = PalletRack(args.inventory) if args.inventory else None
 
@@ -722,7 +747,10 @@ if __name__ == '__main__':
         peer.kinematic = args.kinematic
         peer.faults.update(args.fault)
         peer.trace_output = trace
+        peer.effects = effects
         if args.draft:
+            if args.draft == 'goods':
+                peer.equipment.goods_shape = 'fixture'
             peer.unsupported.clear()
             peer.shape_target = args.draft
         peer.unsupported.update(args.without)

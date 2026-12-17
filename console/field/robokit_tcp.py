@@ -226,6 +226,9 @@ class Connection:
         self.count = 0
         self.error = '等待 19301 推送'
         self.push_request = None
+        self.push_reply = None
+        self.push_failure = None
+        self.push_sequence = None
         self.configured = threading.Event()
         self.reader = threading.Thread(target=self._stream, daemon=True, name='robokit-push')
         self.reader.start()
@@ -401,7 +404,67 @@ class Connection:
             if self.sample is None or self.push_request is not None:
                 raise ValueError('无有效推送或配置正在处理')
             self.configured.clear()
+            self.push_reply = self.push_failure = self.push_sequence = None
             self.push_request = options
+
+    def verify_push(self, device, settings, *, fresh_connection):
+        """Observe a new subscription for global changes or the existing one for 9300."""
+        begin = time.monotonic()
+        deadline = begin + 2.4
+        times = []
+        stamps = []
+        keys = []
+        channel = self._open(19301) if fresh_connection else None
+        try:
+            seen = self.count
+            while len(times) < 5:
+                if channel:
+                    _, kind, data = receive(channel, self.stop, deadline, self.version)
+                    if kind != self.push_id:
+                        raise ValueError('推送编号不符')
+                    at = time.monotonic()
+                else:
+                    if not self.wait_sample(seen, deadline):
+                        raise ValueError('未收到更新的推送')
+                    with self.sample_lock:
+                        if self.sample is None:
+                            raise ValueError('状态流中断')
+                        seen = self.count
+                        at, data = self.sample
+                if (
+                    data.get('vehicle_id') != device
+                    or not isinstance(data.get('current_lock'), dict)
+                    or not self.owns(data['current_lock'])
+                    or not isinstance(data.get('create_on'), str)
+                ):
+                    raise ValueError('推送设备、时间或控制权不符')
+                keys.append(set(data))
+                stamps.append(data['create_on'])
+                times.append(at)
+        finally:
+            if channel:
+                channel.close()
+        excluded = set(settings.get('excluded_fields', []))
+        included = settings.get('included_fields')
+        fields = all(
+            not excluded.intersection(row) and (included is None or row <= set(included)) for row in keys
+        )
+        intervals = [round((b - a) * 1e3, 3) for a, b in zip(times, times[1:])]
+        target = settings['interval']
+        middle = sorted(intervals)[1:3]
+        ok = (
+            fields
+            and len(set(stamps)) == len(stamps)
+            and abs(sum(middle) / 2 - target) <= max(20, target * 0.25)
+        )
+        return ok, dict(
+            interval_ms=intervals,
+            requested_ms=target,
+            matched_fields=fields,
+            frames=len(times),
+            source='new' if channel else 'session',
+            persisted_after_restart=None,
+        )
 
     def _stream(self):
         while not self.stop.is_set():
@@ -419,8 +482,13 @@ class Connection:
                         reply = receive(sock, self.stop, deadline or time.monotonic() + 1.2, self.version)
                         _, kind, data = reply
                         if kind == 19300 and deadline:
-                            check_reply(reply, seq, 9300)
+                            error = None
+                            try:
+                                checked = check_reply(reply, seq, 9300)
+                            except Rejected as exc:
+                                checked, error = None, exc
                             with self.sample_lock:
+                                self.push_reply, self.push_failure, self.push_sequence = checked, error, seq
                                 self.push_request = None
                                 self.configured.set()
                             deadline = None

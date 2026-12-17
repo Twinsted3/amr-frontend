@@ -143,3 +143,26 @@ class ChannelTests(WireRig):
         time.sleep(0.25)
         self.assertEqual(set(self.wire.latest()[0]), {'vehicle_id', 'create_on'})
         self.assertFalse(self.peer.calls[4091])
+
+    def test_push_rejection_is_not_reported_as_a_successful_stream_change(self):
+        call = self.connect()
+        call(4005, {'nick_name': 'tester'})
+        self.peer.unsupported.add(9300)
+        self.wire.configure_push(80, excluded=['maps'])
+        self.assertTrue(self.wire.configured.wait(2))
+        self.assertIsInstance(self.wire.push_failure, Rejected)
+        self.assertIsNone(self.wire.push_reply)
+        self.assertTrue(self.wire.owns(call(1060)))
+        self.peer.unsupported.remove(9300)
+        self.wire.configure_push(100, excluded=['maps'])
+        self.assertTrue(self.wire.configured.wait(2))
+        self.assertIsNone(self.wire.push_failure)
+        self.assertEqual(self.wire.push_sequence, 2)
+        ok, measure = self.wire.verify_push(
+            'V1', dict(interval=100, excluded_fields=['maps']), fresh_connection=False
+        )
+        self.assertTrue(ok, measure)
+        mismatch, _ = self.wire.verify_push(
+            'V1', dict(interval=100, excluded_fields=['maps']), fresh_connection=True
+        )
+        self.assertFalse(mismatch)
