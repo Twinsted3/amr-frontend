@@ -11,7 +11,7 @@
   };
   const priorities = {low: '低', medium: '中', high: '高'};
   const groups = {
-    queued:['pending','待分配'], sending:['running','发送中'], checking:['running','核对中'],
+    awaiting_receipt:['paused','待人工确认'],queued:['pending','待分配'], sending:['running','发送中'], checking:['running','核对中'],
     paused:['paused','已暂停'], charging:['running','充电中'],
     draft: ['pending', '待执行'], QUEUED: ['pending', '待分配'],
     accepting: ['running', '等待接单'], accepted: ['running', '已接单'], executing: ['running', '执行中'],
@@ -121,7 +121,7 @@
   function liveRecords() {
     if(live.profile==='rk') return (live.tasks||[]).filter(j=>j.kind!=='chain').map(j=>({
       ...j,bucket:'native',token:'native:'+j.id,taskName:j.id,robot:j.vehicle||j.spec.robot,
-      taskType:j.kind==='charge'?'charging':j.kind==='move'?'standby':j.kind,
+      waypoint:j.spec.work?.via||[],taskType:j.kind==='charge'?'charging':j.kind==='move'?'standby':j.kind,
       startPos:slot(j.spec.pickup||j.start),endPos:slot(j.spec.target),endPoint:j.spec.exit,
       pry:j.priority===100?'high':j.priority===-100?'low':'medium',created_at:new Date(j.created*1000).toISOString()
     }));
@@ -205,10 +205,11 @@
         if(operation!=='execute')return '待执行';
         if(!live.motion||!live.active_map_id||live.error)return '请核对执行权限及图版';
         if(row.bucket==='chain')return '';
-        if(!live.simulated||!['transport','charging'].includes(row.taskType))return '作业回执未核定';
+        if(!live.simulated||!['transport','charging','maintenance','inspection'].includes(row.taskType))return '作业回执未核定';
         return row.endPoint && row.endPos ? '' : '需填写目标位置和停靠点';
       }
       if(!live.motion)return '只读部署';
+      if(operation==='receipt'&&row.state==='awaiting_receipt')return '';
       if(operation==='pause'&&row.state==='executing'||operation==='resume'&&row.state==='paused')return '';
       if(operation==='cancel'&&(row.state==='queued'||['executing','paused'].includes(row.state)&&
            ['move','chain'].includes(row.kind))) return '';
@@ -248,7 +249,8 @@
       : [row.id, row.taskName, types[row.taskType], formatPoint(row.startPos), formatPoint(row.endPos),
         row.waypoint?.join('、'), row.endPoint, row.runHeight == null ? '—' : Number(row.runHeight).toFixed(2),
         row.isCycle ? '是' : '否', group[1], priorities[row.pry]];
-    const buttons = actions.map(([operation, label]) => {
+    const commands=live.profile==='rk'&&row.state==='awaiting_receipt' ? [...actions,['receipt','记录回执']] : actions;
+    const buttons = commands.map(([operation, label]) => {
       const blocked = unavailable(row, operation);
       return '<button type="button" data-task-token="' + escape(row.token) + '" data-cas-action="' + operation +
         '"' + (blocked ? ' disabled title="' + escape(blocked) + '"' : '') + '>' + label + '</button>';
@@ -357,6 +359,8 @@
         ['是否循环', row.isCycle ? '是' : '否'], ['执行车辆', row.vehicle_id || row.robot || row.next_robot],
         ['最新反馈', row.detail || row.reason]);
     }
+    if(row.receipt)labels.push(['模拟人工回执',row.receipt.note],['确认时间',formatTime(row.receipt.at)]);
+    if(row.spec?.work?.repeats>1)labels.push(['已完成轮次',(row.rounds_done||0)+' / '+row.spec.work.repeats]);
     const markup = '<dl class="cas-task-detail-data">' + labels.map(([label, value]) =>
       '<div><dt>' + escape(label) + '</dt><dd>' + escape(value || '—') + '</dd></div>').join('') + '</dl>';
     const chain = row.bucket === 'chain' ? '<h3>任务链 JSON</h3><pre>' +
@@ -555,9 +559,16 @@
       busy=true;
       draw();
       try{
-        if(operation==='execute')await get('/api/field/execute-record',
-          {kind:mode,id:row.id,revision:row.revision,map_id:live.active_map_id});
-        else await get('/api/field/fleet/tasks',{id:row.id,operation});
+        if(operation==='execute'){
+          const repeats=row.isCycle?Number(window.prompt('本次执行几轮搬运？每轮驶离后重新申请路权（2–100）','2')):1;
+          if(row.isCycle&&(!Number.isInteger(repeats)||repeats<2||repeats>100))throw Error('未指定有效循环次数，未提交');
+          await get('/api/field/execute-record',{kind:mode,id:row.id,revision:row.revision,map_id:live.active_map_id,repeats});
+        }
+        else if(operation==='receipt'){
+          const note=window.prompt('仅用于模拟。在站点 '+row.spec.target+' 核实完成后填写结果，确认后车辆将驶离');
+          if(!note?.trim())throw Error('未提交回执，保留工位');
+          await get('/api/field/fleet/tasks',{id:row.id,operation,grant:row.grant,note});
+        }else await get('/api/field/fleet/tasks',{id:row.id,operation});
         notice('请求已登记，执行结果以控制器反馈为准。');
       }catch(error){notice(error.message,true);}
       finally{busy=false;await refresh(true);}

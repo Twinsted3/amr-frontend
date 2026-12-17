@@ -4,6 +4,9 @@ import hashlib
 import json
 import math
 import os
+from http.server import BaseHTTPRequestHandler
+import struct
+import zlib
 import select
 import socketserver
 import threading
@@ -62,6 +65,8 @@ class Controller(Vehicle):
         self.operations = []
         self.load = False
         self.delay = 0.0
+        self.height_target = None
+        self.charge_rate = 0.12
         self.debug = None
         self.nav = 0
 
@@ -73,6 +78,12 @@ class Controller(Vehicle):
 
     def tick(self):
         now = time.monotonic()
+        if self.height_target is not None and not any(self.emergency.values()):
+            diff = self.height_target - self.fork['fork_height']
+            step = max(0, now - self.last) * 0.8
+            self.fork['fork_height'] += math.copysign(min(abs(diff), step), diff)
+            if abs(diff) <= step:
+                self.height_target = None
         if self.debug and not any(self.emergency.values()):
             duration = min(now - self.last, self.debug['left'])
             self.debug['left'] -= duration
@@ -84,7 +95,7 @@ class Controller(Vehicle):
                 self.nav = 4
                 self.debug = None
         if self.charging:
-            self.soc = min(1.0, self.soc + (now - self.last) * 0.12)
+            self.soc = min(1.0, self.soc + (now - self.last) * self.charge_rate)
         if self.last < self.jog_until:
             dt = min(now, self.jog_until) - self.last
             self.angle += self.turn * dt
@@ -117,6 +128,8 @@ class Controller(Vehicle):
             self.history[self.finished] = 4
             if self.queue:
                 self.history[self.queue[0]['task_id']] = 2
+            if 'fork_mid_height' in segment:
+                self.fork['fork_height'] = segment['fork_mid_height']
             self.soc = max(0, self.soc - 0.001)
             op = segment.get('operation')
             if op:
@@ -136,6 +149,7 @@ class Controller(Vehicle):
             charging=self.charging,
             auto_charge=self.attached,
             current=20.0 if self.charging else 0.0,
+            voltage=48.0,
         )
         s[1020] = dict(task_type=7 if self.nav else 0, task_status=self.nav)
         if self.debug:
@@ -179,6 +193,8 @@ class Controller(Vehicle):
                 or m.get('source_id') != start
                 or (start, target) not in self.edges
             ):
+                return {'ret_code': 40001}
+            if 'fork_mid_height' in m and (not loaded or not 0.085 <= m['fork_mid_height'] <= 1.6):
                 return {'ret_code': 40001}
             if 'operation' in m:
                 if (
@@ -245,6 +261,7 @@ class Controller(Vehicle):
             if channel == 19210 and op == 6004:
                 self.emergency['soft_emc'] = data['status']
                 self.jog_until = 0
+                self.height_target = None
                 if self.debug:
                     self.debug = None
                     self.nav = 6
@@ -255,8 +272,9 @@ class Controller(Vehicle):
                 channel == 19210
                 and op == 6100
                 and not self.scanning
-                and data == {'slam_type': 1, 'real_time': False}
+                and data in ({'slam_type': 1, 'real_time': False}, {'slam_type': 2, 'real_time': True})
             ):
+                self.scan_start = time.monotonic()
                 self.scanning, self.build_at = True, 0
             elif channel == 19210 and op == 6101 and self.scanning:
                 self.scanning, self.build_at = False, time.monotonic() + 0.35
@@ -311,14 +329,65 @@ class Controller(Vehicle):
                 self.velocity, self.turn = data['vx'], data['w']
                 self.jog_until = time.monotonic() + data['duration'] / 1000
             elif channel == 19210 and op == 6040 and 0.08 <= data.get('height', -1) <= 1.6:
-                self.fork['fork_height'] = data['height']
+                self.height_target = data['height']
             elif channel == 19210 and op == 6041:
-                pass
+                self.height_target = None
             elif channel == 19210 and op == 6005 and self.attached:
                 self.charging = data['status']
             else:
                 return bad
             return {'ret_code': 0}
+
+
+def scan_png(peer):
+    # Progressively reveal the same synthetic floor boundary returned by 1025.
+    with peer.lock:
+        if not peer.scanning:
+            return None
+        progress = min(1.0, 0.12 + (time.monotonic() - peer.scan_start) / 12)
+        x, y = peer.x, peer.y
+    w, h = 560, 360
+    rows = [bytearray([18]) * w for _ in range(h)]
+
+    def plot(x, y, color, size):
+        col, line = int((x + 3) * 22), int((13 - y) * 21)
+        for r in range(max(0, line - size), min(h, line + size + 1)):
+            for c in range(max(0, col - size), min(w, col + size + 1)):
+                rows[r][c] = color
+
+    for i in range(0, w, 22):
+        for r in range(0, h, 4):
+            rows[r][i] = 46
+    pts = scan_map()['normalPosList']
+    for p in pts[: int(len(pts) * progress)]:
+        plot(p['x'], p['y'], 216, 1)
+    plot(x, y, 255, 4)
+
+    def chunk(key, payload):
+        return struct.pack('>I', len(payload)) + key + payload + struct.pack('>I', zlib.crc32(key + payload))
+
+    return (
+        bytes.fromhex('89504e470d0a1a0a')
+        + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 0, 0, 0, 0))
+        + chunk(b'IDAT', zlib.compress(b''.join(bytes(1) + bytes(row) for row in rows)))
+        + chunk(b'IEND', b'')
+    )
+
+
+class ScanHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        png = scan_png(self.server.peer) if self.path == '/slam' else None
+        if not png:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/png')
+        self.send_header('Content-Length', str(len(png)))
+        self.end_headers()
+        self.wfile.write(png)
 
 
 class LoopbackServer(socketserver.ThreadingTCPServer):
@@ -335,8 +404,10 @@ class Station:
         self.servers = []
         self.stop = threading.Event()
         try:
-            for port in (19204, 19205, 19206, 19207, 19210, 19301):
-                s = LoopbackServer(('127.0.0.1', base + port - 19204), Handler)
+            for port in (19204, 19205, 19206, 19207, 19210, 19213, 19301):
+                s = LoopbackServer(
+                    ('127.0.0.1', base + port - 19204), ScanHandler if port == 19213 else Handler
+                )
                 s.daemon_threads = True
                 s.peer, s.stop, s.channel, s.version = self.peer, self.stop, port, version
                 s.timeout = 0.15
@@ -367,14 +438,19 @@ if __name__ == '__main__':
     parser.add_argument('--count', type=int, default=1)
     parser.add_argument('--version', type=int, choices=(1, 2), default=2)
     parser.add_argument('--speed', type=float, default=1.0)
+    parser.add_argument('--charge-rate', type=float, default=0.12, help='模拟每秒电量增幅')
     parser.add_argument('--drop-reply', action='store_true')
     args = parser.parse_args()
     if not 1 <= args.count <= 100:
         parser.error('车辆数须为 1 至 100')
+    if not 0 < args.charge_rate <= 1:
+        parser.error('模拟补能速率无效')
     peers = [
         Station(args.base + 100 * i, args.first + i, args.version, args.speed, args.drop_reply)
         for i in range(args.count)
     ]
+    for station in peers:
+        station.peer.charge_rate = args.charge_rate
     print(f'{len(peers)} controllers ready on loopback', flush=True)
     try:
         threading.Event().wait()

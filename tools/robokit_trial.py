@@ -132,6 +132,7 @@ class Trial:
         self.config = self.folder / 'config.json'
         self.config.write_text(json.dumps(roster(n, base)), encoding='utf8')
         self.db = self.folder / 'runtime.db'
+        self.charge_rate = 0.12
         self.children = []
         self.log = (self.folder / 'process.log').open('wb')
 
@@ -201,6 +202,8 @@ class Trial:
                     min(20, self.n - i),
                     '--first',
                     i + 1,
+                    '--charge-rate',
+                    self.charge_rate,
                     '--speed',
                     self.speed,
                     *(['--drop-reply'] if self.drop else []),

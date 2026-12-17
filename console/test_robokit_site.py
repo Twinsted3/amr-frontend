@@ -393,3 +393,94 @@ class SiteTests(unittest.TestCase):
         self.op('finish')
         self.assertTrue(self.op('result')['scan_draft'])
         self.assertFalse(self.site.health()['dispatch_ready'])
+
+    def manage(self, op, name='V1', **kwargs):
+        return self.site.manage({'op': op, 'id': name, 'revision': self.site.revision, **kwargs})
+
+    def test_roster_revision_reconnect_and_persistence(self):
+        self.start()
+        self.op('release')
+        self.manage('edit', alias='甲车')
+        with self.assertRaises(ValueError):
+            self.manage('edit', alias='旧编辑', revision=1)
+        with self.assertRaises(ValueError):
+            self.manage('disconnect')
+        self.manage('exclude')
+        self.manage('disconnect')
+        self.assertFalse(self.site.health()['dispatch_ready'])
+        self.assertFalse(self.site.snapshot()['vehicles']['V1']['online'])
+        self.site.close()
+        self.site = RoboKitFleet(self.db, self.cfg, True)
+        self.assertEqual(self.site.roster['V1']['alias'], '甲车')
+        self.assertFalse(self.site.units)
+        self.manage('connect')
+        wait(lambda: self.site.health()['online'] == 1)
+        self.acquire()
+        self.mid = self.add(layout(1))
+        self.site.apply(self.mid)
+        self.op('locate', station='A1', map_id=self.mid)
+        wait(lambda: self.site.units['V1'].public()['localization_valid'])
+        self.manage('include')
+        wait(lambda: self.site.health()['dispatch_ready'])
+        self.submit(dict(id='test', target='B1'))
+        with self.assertRaises(ValueError):
+            self.manage('exclude')
+        self.task('succeeded')
+
+    def test_roster_add_remove_allowlist(self):
+        cfg = roster(2, self.base if hasattr(self, 'base') else 25004)
+        cfg['reserve'] = [cfg['vehicles'].pop()]
+        self.site = RoboKitFleet(self.db, cfg, True)
+        with self.assertRaises(ValueError):
+            self.manage('add', 'V3')
+        self.manage('add', 'V2')
+        with self.assertRaises(ValueError):
+            self.manage('edit', 'V2', host='127.0.0.1')
+        self.assertFalse(self.site.roster['V2']['connected'])
+        self.manage('remove', 'V2')
+        self.assertNotIn('V2', self.site.roster)
+
+    def test_preview_is_bound_to_owned_active_scan(self):
+        self.start()
+        with self.assertRaises(ValueError):
+            self.site.preview('V1')
+        self.op('scan')
+        wait(lambda: self.site.units['V1'].observe().get('slam_status') == 1)
+        with self.assertRaises(ValueError):
+            self.site.preview('V2')
+        first = self.site.preview('V1')
+        self.assertTrue(first.startswith(bytes.fromhex('89504e47')))
+        time.sleep(0.25)
+        self.assertNotEqual(first, self.site.preview('V1'))
+        self.op('finish')
+        with self.assertRaises(ValueError):
+            self.site.preview('V1')
+        self.op('result')
+
+    def test_height_pending_stop_and_recheck(self):
+        self.start()
+        self.op('raise')
+        self.assertAlmostEqual(self.peer.fork['fork_height'], 0.135)
+        self.op('lower')
+        self.assertAlmostEqual(self.peer.fork['fork_height'], 0.085)
+        self.assertFalse(self.op('fork', height=1.5)['confirmed'])
+        with self.assertRaises(ValueError):
+            self.op('jog', direction='forward')
+        self.op('fork_stop')
+        wait(lambda: not self.site.fork_request)
+        self.assertLess(self.peer.fork['fork_height'], 1.5)
+        self.assertEqual(self.peer.calls[6041], 1)
+
+    def test_controller_charge_interruption_keeps_exit(self):
+        self.start()
+        self.peer.charge_rate = 0.01
+        self.provision()
+        self.submit(dict(id='test', type='charge', robot='V1', target='CP', exit='B1'))
+        self.task('charging')
+        with self.assertRaises(ValueError):
+            self.control('stop_charge')
+        self.site.request(dict(id='test', operation='stop_charge', robot='V1'), time.perf_counter_ns())
+        self.task('cancelled')
+        self.assertFalse(self.peer.attached or self.peer.charging)
+        self.assertEqual(self.peer.station, 'B1')
+        self.assertEqual(self.peer.calls[6005], 2)

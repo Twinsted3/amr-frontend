@@ -141,7 +141,12 @@ class RoboKitFleet(Commissioning):
     def submit(self, orders, mid, received, *, from_record=False):
         require(self.motion and not self.error and not self.stop.is_set(), '未开放任务执行')
         require(
-            self.mid and mid == self.mid and type(mid) is int and not self.pending and not self.scan,
+            self.mid
+            and mid == self.mid
+            and type(mid) is int
+            and not self.pending
+            and not self.scan
+            and not self.fork_request,
             '请核实当前地图及扫图状态',
         )
         require(isinstance(orders, list) and 1 <= len(orders) <= 100, '每批 1 至 100 单')
@@ -150,12 +155,16 @@ class RoboKitFleet(Commissioning):
             for spec in orders:
                 require(
                     isinstance(spec, dict)
-                    and set(spec) <= {'id', 'robot', 'target', 'priority', 'type', 'pickup', 'exit', 'chain'},
+                    and set(spec)
+                    <= {'id', 'robot', 'target', 'priority', 'type', 'pickup', 'exit', 'chain', 'work'},
                     '订单字段无效',
                 )
                 key, robot, dest = spec.get('id'), spec.get('robot'), spec.get('target')
                 kind = spec.get('type', 'move')
-                require(from_record or ('chain' not in spec and kind != 'chain'), '请从任务链原记录执行')
+                require(
+                    from_record or ('work' not in spec and 'chain' not in spec and kind != 'chain'),
+                    '请从任务链原记录执行',
+                )
                 require(
                     isinstance(key, str)
                     and re.fullmatch(TASK_ID, key)
@@ -165,7 +174,11 @@ class RoboKitFleet(Commissioning):
                 )
                 require(
                     dest in kinds
-                    and (kind in ('move', 'chain') or self.lab and kind in ('transport', 'charge')),
+                    and (
+                        kind in ('move', 'chain')
+                        or self.lab
+                        and kind in ('transport', 'charge', 'maintenance', 'inspection')
+                    ),
                     '未知目标或未开放的业务',
                 )
                 goals = [dest]
@@ -179,12 +192,20 @@ class RoboKitFleet(Commissioning):
                         require(
                             pickup != dest and kinds.get(pickup) == kinds[dest] == 'ActionPoint', '取卸需两个不同 AP'
                         )
-                        goals.insert(0, pickup)
+                        work = spec.get('work', {})
+                        via = work.get('via', [])
+                        require(all(kinds.get(n) == 'LocationMark' for n in via), '必经点须为普通站点')
+                        goals = [pickup, *via, dest]
+                    elif kind in ('maintenance', 'inspection'):
+                        require(from_record and kinds[dest] == 'LocationMark', '人工工序仅接受已登记的普通站')
+                        via = spec['work']['via']
+                        require(all(kinds.get(n) == 'LocationMark' for n in via), '人工工序途经点需要普通站')
+                        goals = [*via, dest]
                     else:
                         require(kinds[dest] == 'ChargePoint', '充电需 CP')
                     goals.append(exit_node)
                     for a, b in zip(goals, goals[1:]):
-                        shortest_edges(self.geometry, a, b)
+                        self.path(a, b)
                 else:
                     require(kinds[dest] == 'LocationMark', '普通移动请选择 LM 停车点')
                 previous = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (key,)).fetchone()
@@ -236,28 +257,59 @@ class RoboKitFleet(Commissioning):
                 spec.update(type='chain', target=nodes[-1], chain=nodes)
             else:
                 require(
-                    record['map_id'] == self.mid
-                    and not record['isCycle']
-                    and not record['waypoint']
-                    and record['runHeight'] is None
-                    and record['endPoint']
-                    and record['endPos'],
-                    '请确认图版、目标与驶离点，暂不支持循环、指定高度或途经点',
+                    record['map_id'] == self.mid and record['endPoint'] and record['endPos'],
+                    '请确认图版、目标和驶离点',
                 )
                 a, b = record['startPos'], record['endPos']
-                require(b['forkHeight'] is None, '不接受自定义叉高')
+                repeats = body.get('repeats', 1)
+                require(
+                    type(repeats) is int and (2 <= repeats <= 100 if record['isCycle'] else repeats == 1),
+                    '循环任务执行时须明确 2 至 100 次，普通任务只能执行一次',
+                )
                 if record['taskType'] == 'transport':
                     require(
-                        a
-                        and a['forkHeight'] is None
-                        and a['operation'] in ('none', 'pickup')
-                        and b['operation'] in ('none', 'dropoff'),
+                        a and a['operation'] in ('none', 'pickup') and b['operation'] in ('none', 'dropoff'),
                         '请核对取货、卸货动作',
                     )
-                    spec.update(type='transport', pickup=a['station'])
+                    lift = a['forkHeight'] if a['forkHeight'] is not None else 0.22
+                    down = b['forkHeight'] if b['forkHeight'] is not None else 0.085
+                    travel = record['runHeight'] if record['runHeight'] is not None else lift
+                    require(
+                        self.lab
+                        and all(finite(h) and 0.085 <= h <= 1.6 for h in (lift, down, travel))
+                        and lift > down
+                        and travel > down,
+                        '模拟叉高范围 0.085–1.60 m，取货及运输高度应高于卸货高度',
+                    )
+                    spec.update(
+                        type='transport',
+                        pickup=a['station'],
+                        work=dict(
+                            via=record['waypoint'], lift=lift, down=down, travel=travel, repeats=repeats
+                        ),
+                    )
+                    if repeats > 1:
+                        self.path(record['endPoint'], a['station'])
+                elif record['taskType'] in ('maintenance', 'inspection'):
+                    require(
+                        self.lab
+                        and repeats == 1
+                        and b['operation'] == 'none'
+                        and record['runHeight'] is None
+                        and (not a or a['operation'] == 'none'),
+                        '此处只支持模拟到站、人工记录与驶离',
+                    )
+                    via = ([a['station']] if a else []) + record['waypoint']
+                    spec.update(type=record['taskType'], work={'via': via})
                 else:
                     require(
-                        record['taskType'] == 'charging' and not a and b['operation'] == 'none',
+                        record['taskType'] == 'charging'
+                        and not a
+                        and b['operation'] == 'none'
+                        and repeats == 1
+                        and not record['waypoint']
+                        and record['runHeight'] is None
+                        and b['forkHeight'] is None,
                         '该业务未配置可核实的作业回执',
                     )
                     spec.update(type='charge')
@@ -278,6 +330,59 @@ class RoboKitFleet(Commissioning):
                 return {'received': len(body['orders'])}
             j = next((j for j in self.open_jobs() if j['id'] == body.get('id')), None)
             require(j and j.get('vehicle') not in self.busy, '任务不存在或发送中')
+            if op == 'receipt':
+                note = body.get('note')
+                require(
+                    self.lab
+                    and j['kind'] in ('inspection', 'maintenance')
+                    and j['state'] == 'awaiting_receipt'
+                    and j['grant'] == body.get('grant')
+                    and not j.get('receipt')
+                    and isinstance(note, str)
+                    and 1 <= len(note.strip()) <= 256,
+                    '请核对当前作业、授权及人工确认记录',
+                )
+                u = self.units[j['vehicle']]
+                p = u.guard()
+                self.verify_map(u, p)
+                require(
+                    self.at(p, j['spec']['target']) and p['fork'].get('fork_pressure_actual') == 0,
+                    '尚未核实空载及人工工位停靠',
+                )
+                self.save(
+                    j,
+                    'checking',
+                    '已记录模拟人工回执，等待驶离核对',
+                    receipt=dict(note=note.strip(), at=now(), source='operator-simulation', grant=j['grant']),
+                )
+                return j
+            if op == 'finish_cycle':
+                require(
+                    j['kind'] == 'transport'
+                    and j['spec'].get('work', {}).get('repeats', 1) > 1
+                    and j['state'] != 'queued',
+                    '没有运行中的循环作业',
+                )
+                self.save(j, j['state'], '当前轮驶离后结束循环', finish_cycle=True)
+                return j
+            if op == 'stop_charge':
+                require(
+                    self.lab
+                    and j['kind'] == 'charge'
+                    and j.get('power') == 'starting'
+                    and body.get('robot') == j.get('vehicle'),
+                    '仅可中止本车当前充电作业',
+                )
+                u = self.units[j['vehicle']]
+                p = u.guard(permit=False)
+                self.verify_map(u, p)
+                require(
+                    self.at(p, j['goals'][0]) and p.get('auto_charge') is True and p.get('charging') is True,
+                    '未核实桩位或充电反馈',
+                )
+                self.save(j, 'checking', '已请求停止补能，待断电、退出核对', power='stopping', interrupted=True)
+                u.wire.call(6005, {'status': False})
+                return j
             if j['state'] == 'queued':
                 if op == 'cancel':
                     self.save(j, 'cancelled')
@@ -353,12 +458,19 @@ class RoboKitFleet(Commissioning):
     def dispatch_leg(self, j, u):
         k = j['leg']
         segments = [dict(source_id=a, id=b, task_id=uid()) for a, b in j['legs'][k]]
-        if j['kind'] == 'transport' and k < 2:
-            segments[-1].update(
-                operation=('ForkLoad' if k == 0 else 'ForkUnload'),
-                start_height=0.085 if k == 0 else 0.22,
-                end_height=0.22 if k == 0 else 0.085,
-            )
+        if j['kind'] == 'transport':
+            work = j['spec'].get('work', {})
+            drop = len(j['legs']) - 2
+            lift = work.get('lift', 0.22)
+            down = work.get('down', 0.085)
+            travel = work.get('travel', lift)
+            if k == 0:
+                segments[-1].update(operation='ForkLoad', start_height=down, end_height=lift)
+            elif k <= drop:
+                for segment in segments:
+                    segment.update(fork_mid_height=travel)
+                if k == drop:
+                    segments[-1].update(operation='ForkUnload', start_height=travel, end_height=down)
         self.save(j, 'sending', segments=segments, progress=[], intent_ns=time.perf_counter_ns())
         if not k and not j.get('commit_ns'):
             j['commit_ns'] = time.perf_counter_ns()
@@ -466,6 +578,9 @@ class RoboKitFleet(Commissioning):
         self.verify_map(u, p)
         require(u.owned(p.get('current_lock')), '控制权未确认')
         k = j['leg']
+        if j['state'] == 'awaiting_receipt':
+            require(self.at(p, j['spec']['target']) and stationary(p) and idle_queue(p), '人工工位状态已变化')
+            return
         if j.get('power'):
             require(
                 p.get('manual_charge') is False
@@ -568,14 +683,26 @@ class RoboKitFleet(Commissioning):
             require(abs(math.remainder(point['dir'] - p['angle'], math.tau)) < 0.1, '终点朝向不符')
         if j['kind'] == 'transport':
             fork = u.wire.call(1028)
+            work = j['spec'].get('work', {})
+            loaded = k < len(j['legs']) - 2
+            expected = (
+                work.get('lift', 0.22)
+                if k == 0
+                else work.get('travel', 0.22)
+                if loaded
+                else work.get('down', 0.085)
+            )
             for f in (fork, p.get('fork', {})):
                 require(
                     finite(f.get('fork_pressure_actual'))
                     and finite(f.get('fork_height'))
-                    and abs(f['fork_height'] - (0.22 if k == 0 else 0.085)) < 0.005
-                    and (f['fork_pressure_actual'] > 0 if k == 0 else f['fork_pressure_actual'] == 0),
+                    and abs(f['fork_height'] - expected) < 0.005
+                    and (f['fork_pressure_actual'] > 0 if loaded else f['fork_pressure_actual'] == 0),
                     '等待货叉高度和载荷核对',
                 )
+        if j['kind'] in ('maintenance', 'inspection') and k == len(j['legs']) - 2 and not j.get('receipt'):
+            self.save(j, 'awaiting_receipt', '已停靠，仅模拟人工工序。请记录核实结果，确认后才驶离', progress=states)
+            return
         if j['kind'] == 'charge' and k == 0:
             require(p.get('auto_charge') is True and p.get('charging') is False, '等待模拟桩接触')
             u.guard(permit=False)
@@ -585,7 +712,28 @@ class RoboKitFleet(Commissioning):
             return
         check_permits(p)
         if k + 1 == len(j['legs']):
-            self.save(j, 'succeeded', progress=states, end=now(), complete_ns=time.perf_counter_ns())
+            work = j['spec'].get('work', {})
+            if work.get('repeats', 1) > 1:
+                j['rounds_done'] = j.get('rounds_done', 0) + 1
+                self.event(u.name, 'cycle-exit', str(j['rounds_done']), j['id'])
+                if j['rounds_done'] < work['repeats'] and not j.get('finish_cycle'):
+                    for key in (
+                        'grant',
+                        'vehicle',
+                        'segments',
+                        'progress',
+                        'start',
+                        'legs',
+                        'leg',
+                        'completed_legs',
+                    ):
+                        j.pop(key, None)
+                    self.save(j, 'queued', '已驶离，下一轮重新选车和申请路权')
+                    return
+            if j.get('interrupted'):
+                self.save(j, 'cancelled', '已中止充电并确认驶离', progress=states, end=now())
+            else:
+                self.save(j, 'succeeded', progress=states, end=now(), complete_ns=time.perf_counter_ns())
         else:
             j.setdefault('completed_legs', []).append(j['segments'])
             j['leg'] += 1
@@ -593,6 +741,7 @@ class RoboKitFleet(Commissioning):
 
     def occupancy(self, jobs):
         active = {j['vehicle']: j for j in jobs if j.get('vehicle')}
+        require(len(self.units) == len(self.roster), '车辆连接不完整，原占用保留')
         areas, idle = {}, {}
         occupied = set()
         for name, u in self.units.items():
@@ -617,7 +766,8 @@ class RoboKitFleet(Commissioning):
                 try:
                     check_permits(p)
                     require(not p.get('slam_status') and p['fork'].get('fork_pressure_actual') == 0, '未核实空载')
-                    idle[name] = p
+                    if self.roster[name]['enabled']:
+                        idle[name] = p
                 except ValueError:
                     pass
             require(occupied.isdisjoint(cells), '车辆占用重叠')
@@ -761,6 +911,12 @@ class RoboKitFleet(Commissioning):
         while not self.stop.wait(0.07):
             try:
                 with self.lock:
+                    if self.fork_request and self.motion and not self.error:
+                        try:
+                            self.verify_fork()
+                        except (OSError, ValueError):
+                            self.fork_sample = None
+                        continue
                     if not self.motion or self.error or not self.mid or self.pending or self.scan:
                         continue
                     jobs = self.open_jobs()
@@ -794,7 +950,14 @@ class RoboKitFleet(Commissioning):
                     "SELECT body FROM rk_jobs WHERE state IN ('cancelled','succeeded','failed','rejected') ORDER BY seq DESC LIMIT 30"
                 )
             )
-            units = {n: u.public() for n, u in self.units.items()}
+            units = {
+                n: (
+                    self.units[n].public()
+                    if n in self.units
+                    else dict(id=n, online=False, owned=False, fault='已断开')
+                )
+                for n in self.roster
+            }
             can = (
                 self.writable and not self.error and not self.scan and not self.busy and not self.open_jobs()
             )
@@ -803,10 +966,16 @@ class RoboKitFleet(Commissioning):
                 profile='rk',
                 vehicles=units,
                 vehicle=next(iter(units.values())),
+                roster=self.roster_view(),
+                preview=self.cfg.get('scan_preview', self.lab),
+                point_types={p['instanceName']: p['className'] for p in self.doc['advancedPointList']}
+                if self.mid
+                else {},
                 simulated=self.lab,
                 writable=self.writable,
                 motion=self.motion,
                 scan=self.scan,
+                fork_request=self.fork_request,
                 tasks=jobs,
                 stations=list(self.geometry['stations']) if self.mid else [],
                 capabilities=dict(apply_map=bool(can), apply_map_reason='' if can else '请检查控制权限、扫图和未结任务'),
@@ -831,7 +1000,7 @@ class RoboKitFleet(Commissioning):
                 ready=bool(live),
                 eligible=len(eligible),
                 online=online,
-                total=len(self.units),
+                total=len(self.roster),
                 error=self.error,
                 dispatch_ready=bool(
                     live
@@ -840,6 +1009,7 @@ class RoboKitFleet(Commissioning):
                     and self.mid
                     and not self.pending
                     and not self.scan
+                    and not self.fork_request
                     and not self.hold
                     and online == len(self.units)
                 ),

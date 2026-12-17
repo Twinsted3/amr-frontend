@@ -28,6 +28,9 @@ def exercise(url, folder):
             expect(page.locator('#rk-lock')).to_have_text('已持有控制权')
             click('scan')
             expect(page.locator('#rk-scan')).to_contain_text('扫图中')
+            expect(page.locator('#rk-image-time')).to_contain_text('模拟扫描')
+            assert page.locator('#rk-image').evaluate('im=>im.naturalWidth') == 560
+            page.screenshot(path=folder / 'preview.png', full_page=True)
             click('finish')
             expect(page.locator('#rk-scan')).to_contain_text('等待获取')
             click('result')
@@ -53,6 +56,7 @@ def exercise(url, folder):
             page.locator('[data-field-map-apply]').click()
             expect(page.locator('#field-active-map')).to_contain_text('line_01')
             visit('/vehicles')
+            page.locator('[data-tab=position]').click()
             page.locator('#rk-location').select_option('LM1')
             click('locate')
             expect(page.locator('#rk-cars')).to_contain_text('已定位')
@@ -92,10 +96,20 @@ def business(trial):
         page.set_default_timeout(10000)
         errors = []
         page.on('pageerror', lambda error: errors.append(str(error)))
-        page.on('dialog', lambda dialog: dialog.accept())
+        page.on(
+            'dialog',
+            lambda dialog: dialog.accept('2' if '几轮' in dialog.message else 'test-confirmed')
+            if dialog.type == 'prompt'
+            else dialog.accept(),
+        )
         try:
             page.goto(trial.url + '/tasks')
-            for kind, target in [('transport', 'D'), ('charging', 'CP')]:
+            for kind, target in [
+                ('transport', 'D'),
+                ('charging', 'CP'),
+                ('inspection', 'A1'),
+                ('maintenance', 'A1'),
+            ]:
                 page.locator('#cas-task-new').click()
                 page.locator('[name=taskType]').select_option(kind)
                 page.locator('[name=pathName]').fill('test-' + kind)
@@ -105,15 +119,27 @@ def business(trial):
                 page.locator('[name=endStation]').select_option(target)
                 if kind == 'transport':
                     page.locator('[name=endOperation]').select_option('dropoff')
+                    page.locator('[name=startHeight]').fill('0.32')
+                    page.locator('[name=endHeight]').fill('0.10')
+                    page.locator('[name=runHeight]').fill('0.25')
+                    page.locator('#cas-task-add-waypoint').click()
+                    page.locator('[aria-label=必经站点]').select_option('A1')
+                    page.locator('.cas-task-switch').click()
                 page.locator('[name=endPoint]').select_option('B1')
                 page.locator('#cas-task-save').click()
                 row = page.locator('tbody tr').filter(has_text='test-' + kind)
                 row.locator('[data-cas-action=execute]').click()
-                expect(row).to_contain_text('已完成', timeout=25000)
+                if kind in ('inspection', 'maintenance'):
+                    expect(row).to_contain_text('待人工确认')
+                    row.locator('[data-cas-action=receipt]').click()
+                expect(row).to_contain_text('已完成', timeout=48000)
                 page.screenshot(path=trial.folder / (kind + '.png'))
             assert not errors, errors
-            assert trial.report()['completed'] == 2
-            print('CAS transport, charge and departure confirmed')
+            assert trial.report()['completed'] == 4
+            job = next(j for j in trial.state()['tasks'] if j['kind'] == 'transport')
+            assert job['rounds_done'] == 2 and job['goals'] == ['P', 'A1', 'D', 'B1']
+            assert job['completed_legs'][1][-1]['fork_mid_height'] == 0.25
+            print('CAS transport x2, custom heights, via, charge and departure confirmed')
         except Exception:
             page.screenshot(path=trial.folder / 'failure.png')
             print(page.locator('body').inner_text()[-800:], errors)
@@ -127,9 +153,9 @@ if __name__ == '__main__':
     p.add_argument('folder')
     p.add_argument('--business', action='store_true')
     args = p.parse_args()
-    with Trial(args.folder, base=30204, http=18464, drop=True, speed=3) as trial:
+    with Trial(args.folder, base=30204, http=18464, drop=True, speed=10 if args.business else 3) as trial:
         if args.business:
             business(trial)
         else:
             exercise(trial.url, trial.folder)
-        assert trial.report()['completed'] == 2
+        assert trial.report()['completed'] == (4 if args.business else 2)

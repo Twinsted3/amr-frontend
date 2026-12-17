@@ -9,3 +9,12 @@
 #rk-result{white-space:pre-wrap;overflow:auto;max-height:240px;margin:0;padding:14px;background:#edf4fa;border-radius:6px}
 .rk table{min-width:760px;width:100%;font-size:13px}.rk td,.rk th{padding:9px;text-align:left}.rk td button{margin:2px}
 .rk{grid-template-columns:minmax(0,1fr)}
+.rk-feedback{position:sticky;top:6px;z-index:3}#rk-result{max-height:100px;padding:9px 14px;border-left:3px solid #3887cd}
+.rk .rk-row h2{margin:0 16px 0 0}#rk-dialog{border:1px solid #c3d7ea;border-radius:9px;padding:26px;min-width:min(420px,92vw)}#rk-dialog::backdrop{background:#061b3580}
+#rk-entry{display:grid;gap:18px}#rk-entry label{justify-content:space-between}#rk-entry .rk-row{justify-content:end}
+#rk-preview{background:#112237;text-align:center;margin-top:14px;padding:12px}#rk-preview img{max-width:100%;max-height:400px}#rk-preview p{color:#e3effb}
+#rk-canvas{background:#102232;width:100%;max-height:390px;cursor:crosshair;display:block;margin-top:14px;border-radius:6px}
+.rk button:disabled{opacity:.56;cursor:not-allowed}
+.rk .rk-tabs{display:flex;gap:18px;padding:0 18px;overflow-x:auto}.rk-tabs button{border:0;border-radius:0;background:none;padding:14px 0;height:auto;font-size:15px;white-space:nowrap;color:#445773;border-bottom:3px solid transparent}.rk-tabs button[aria-pressed=true]{color:#116bc7;font-weight:600;border-color:#116bc7}
+#rk-scan-jog{padding-top:10px}.rk .rk-head{padding:12px 18px}#rk-controls,#rk-tasks,.rk{gap:10px}
+.rk-section:has(.rk-stop){display:flex;gap:16px;flex-wrap:wrap;align-items:center}.rk-section:has(.rk-stop) h2{margin:0}

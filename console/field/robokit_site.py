@@ -11,6 +11,7 @@ import time
 from common.telemetry import now, invalid_constant, finite_float, normalize
 from field.robokit_lab import require, stationary, statuses, check_permits
 from field.robokit_tcp import Connection
+from field.robokit_registry import Registry
 from field.site_operations import finite, valid_pose
 
 
@@ -23,12 +24,24 @@ def configuration(path):
     require(
         isinstance(cfg, dict)
         and set(cfg)
-        <= {'mode', 'vehicles', 'warehouse', 'write', 'allow_motion', 'auto_charge', 'yield_stations'},
+        <= {
+            'mode',
+            'vehicles',
+            'warehouse',
+            'write',
+            'allow_motion',
+            'auto_charge',
+            'yield_stations',
+            'reserve',
+            'scan_preview',
+        },
         '配置字段无效',
     )
     require(
         cfg.get('mode') in ('loopback', 'field')
-        and all(type(cfg.get(k, False)) is bool for k in ('write', 'allow_motion', 'auto_charge')),
+        and all(
+            type(cfg.get(k, False)) is bool for k in ('write', 'allow_motion', 'auto_charge', 'scan_preview')
+        ),
         '必须明确模式，权限使用布尔值',
     )
     require(
@@ -43,6 +56,9 @@ def configuration(path):
     )
     robots = cfg.get('vehicles')
     require(isinstance(robots, list) and 1 <= len(robots) <= 100, '配置 1 至 100 台车')
+    reserve = cfg.get('reserve', [])
+    require(isinstance(reserve, list) and len(robots) + len(reserve) <= 100, '最多配置 100 台受信设备')
+    robots = robots + reserve
     addresses, ids, devices = set(), set(), set()
     for r in robots:
         require(
@@ -67,7 +83,7 @@ def configuration(path):
                 and port == 19204,
                 '现场车辆需指定实际 IPv4 与标准端口',
             )
-        ports = {(str(host), port + i) for i in (0, 1, 2, 3, 6, 97)}
+        ports = {(str(host), port + i) for i in (0, 1, 2, 3, 6, 9, 97)}
         require(not ports & addresses and r['id'] not in ids and r['device'] not in devices, '车号、设备或端口冲突')
         ids.add(r['id'])
         devices.add(r['device'])
@@ -186,6 +202,9 @@ class Unit:
                 stopped=stationary(p),
                 soc=p.get('battery_level'),
                 charging=p.get('charging'),
+                current=p.get('current'),
+                voltage=p.get('voltage'),
+                attached=p.get('auto_charge'),
                 fork=p.get('fork'),
                 scan=p.get('slam_status'),
                 reloc=p.get('reloc_status'),
@@ -201,7 +220,7 @@ class Unit:
         return result
 
 
-class Commissioning:
+class Commissioning(Registry):
     def __init__(self, dispatch, cfg, enable):
         self.dispatch, self.db, self.cfg = dispatch, dispatch.db, cfg
         self.lab = cfg['mode'] == 'loopback'
@@ -229,15 +248,21 @@ class Commissioning:
             state = dispatch.state()
             profile = [cfg['warehouse'], cfg['vehicles']]
             require(state.setdefault('rk_profile', profile) == profile, '运行库绑定的站场或车队配置不一致')
+            self.load_registry(state)
+            require(self.lab or not self.motion or len(self.roster) == 1, '现场禁止多车自动运行')
             dispatch.store_state(state)
             self.mid = state.get('map_id')
             self.pending = state.get('rk_pending')
             self.scan = state.get('rk_scan', {})
+            self.fork_request = state.get('rk_fork', {})
+            self.fork_sample = None
             self.tokens = state.get('rk_tokens', {})
             self.geometry = dispatch.map(self.mid) if self.mid else None
             self.doc = dispatch.map(self.mid, raw=True) if self.mid else None
-        self.units = {r['id']: Unit(r, self.writable) for r in cfg['vehicles']}
-        self.pool = ThreadPoolExecutor(max_workers=min(len(self.units), 16), thread_name_prefix='rk')
+        self.units = {
+            n: Unit(self.catalog[n], self.writable) for n, r in self.roster.items() if r['connected']
+        }
+        self.pool = ThreadPoolExecutor(max_workers=min(len(self.catalog), 16), thread_name_prefix='rk')
         self.busy = set()
 
     def event(self, name, action, detail='', job=''):
@@ -257,10 +282,11 @@ class Commissioning:
         require(not self.stop.is_set() and not self.error, self.error or '服务已停止')
         require(self.writable, '只读部署')
         require(not self.busy and not self.open_jobs(), '请先核对未结束任务')
+        require(not self.fork_request, '货叉指令尚未核实，禁止继续操作')
 
     def map_state(self):
         with self.lock:
-            mid = self.mid if not self.pending else None
+            mid = self.mid if not self.pending and len(self.units) == len(self.roster) else None
             if mid:
                 try:
                     for unit in self.units.values():
@@ -302,7 +328,9 @@ class Commissioning:
 
     def vehicles(self):
         result = []
-        for i, u in enumerate(self.units.values(), 1):
+        with self.lock:
+            units = list(self.units.values())
+        for i, u in enumerate(units, 1):
             try:
                 p = u.observe()
                 telemetry = dict(
@@ -378,6 +406,7 @@ class Commissioning:
     def apply(self, mid):
         with self.lock:
             self.fence()
+            require(len(self.units) == len(self.roster), '请先连接全部已登记车辆')
             require(not self.scan and type(mid) is int, '扫图尚未结束或地图编号错误')
             with self.dispatch.lock:
                 doc = self.dispatch.map(mid, raw=True)
@@ -401,7 +430,34 @@ class Commissioning:
             self.event('*', 'map-confirmed', mid)
             return self.map_state()
 
+    def verify_fork(self):
+        item = self.fork_request
+        u = self.units[item['vehicle']]
+        p = u.observe()
+        require(stationary(p) and u.owned(p.get('current_lock')), '货叉核对等待停车和控制权')
+        height = u.wire.call(1028).get('fork_height')
+        reported = p.get('fork', {}).get('fork_height')
+        if not (
+            finite(height)
+            and finite(reported)
+            and abs(height - reported) < 0.005
+            and (item.get('stop') or abs(height - item['height']) < 0.005)
+        ):
+            self.fork_sample = None
+            return
+        if not self.fork_sample or abs(height - self.fork_sample[0]) >= 0.005:
+            self.fork_sample = (height, p['create_on'])
+        elif p['create_on'] != self.fork_sample[1]:
+            self.persist(rk_fork={})
+            self.fork_request = {}
+            self.fork_sample = None
+            self.event(u.name, 'fork-stopped' if item.get('stop') else 'fork-confirmed', height)
+
     def operate(self, body):
+        with self.lock:
+            return self._operate(body)
+
+    def _operate(self, body):
         op, name = body.get('op'), body.get('vehicle')
         require(isinstance(name, str) and name in self.units and isinstance(op, str), '请选择已登记车辆和操作')
         u = self.units[name]
@@ -418,6 +474,19 @@ class Commissioning:
                     identity_matches=matches, device=info, lock=call(1060), scan=call(1025), tasks=call(1110)
                 )
             u.identify()
+            if op == 'verify':
+                p = u.observe()
+                return dict(
+                    owned=u.owned(call(1060)),
+                    stopped=stationary(p) and stationary(call(1005)),
+                    emergency=call(1012),
+                    fork=call(1028),
+                    battery=call(1007),
+                    position=call(1004),
+                    localization=call(1021),
+                    map=call(1300),
+                    queue=call(1110),
+                )
             if op == 'maps':
                 return call(1300)
             if op == 'download':
@@ -437,6 +506,11 @@ class Commissioning:
                 require(u.owned(call(1060)), '获取控制权未确认')
                 return {'owned': True}
             require(u.owned(call(1060)), '控制权不属于本服务')
+            if op == 'fork_stop' and self.fork_request:
+                require(self.fork_request['vehicle'] == name, '待核货叉属于另一车辆')
+                self.fork_request['stop'] = True
+                self.fork_sample = None
+                self.persist(rk_fork=self.fork_request)
             if op in ('stop', 'fork_stop', 'soft_stop'):
                 self.event(name, op)
                 return (
@@ -464,11 +538,12 @@ class Commissioning:
                     self.scan = {'vehicle': name, 'state': 'starting'}
                     self.persist(rk_scan=self.scan)
                     self.event(name, op)
-                    call(6100, {'slam_type': 1, 'real_time': False})
-                    require(call(1025).get('slam_status') == 1, '等待控制器确认扫图')
+                    preview = self.cfg.get('scan_preview', self.lab)
+                    call(6100, {'slam_type': 2 if preview else 1, 'real_time': preview})
+                    require(call(1025).get('slam_status') in (1, 2), '等待控制器确认扫图')
                     self.scan['state'] = 'scanning'
                 elif op == 'finish':
-                    require(self.scan and call(1025).get('slam_status') == 1, '当前无本次扫图')
+                    require(self.scan and call(1025).get('slam_status') in (1, 2), '当前无本次扫图')
                     self.scan['state'] = 'building'
                     self.persist(rk_scan=self.scan)
                     self.event(name, op)
@@ -547,23 +622,47 @@ class Commissioning:
                 u.debug = code
                 call(code, args)
                 return call(1020)
-            if op == 'fork':
+            if op in ('fork', 'raise', 'lower'):
                 height = body.get('height')
+                if op != 'fork':
+                    current = call(1028).get('fork_height')
+                    require(finite(current), '无法读取当前叉高')
+                    height = round(current + (0.05 if op == 'raise' else -0.05), 3)
                 require(self.lab and self.motion and finite(height) and 0.085 <= height <= 1.6, '仅模拟车支持限定高度')
-                u.guard()
+                p = u.guard()
+                require(p['fork'].get('fork_pressure_actual') == 0, '调试只允许空载')
+                self.fork_request = dict(vehicle=name, height=height)
+                self.fork_sample = None
+                self.persist(rk_fork=self.fork_request)
                 self.event(name, op, height)
                 call(6040, {'height': height})
-                return call(1028)
+                for _ in range(8):
+                    time.sleep(0.075)
+                    self.verify_fork()
+                    if not self.fork_request:
+                        return dict(confirmed=True, height=height)
+                return dict(confirmed=False, height=height)
             p = u.guard()
             self.verify_map(u, p, loc=False)
             require(body.get('map_id') == self.mid and type(body.get('map_id')) is int, '图版已变化')
             if op == 'cancel_loc':
                 self.event(name, op)
-                return call(2004)
+                call(2004)
+                code = call(1021).get('reloc_status')
+                return {'reloc_status': code, 'confirmed': code == 0, 'detail': '取消定位结果以控制器状态为准'}
             require(op == 'locate', '不支持的操作')
             station = body.get('station')
             args = {'isAuto': True}
-            if station:
+            if body.get('pose') is not None:
+                pose = body['pose']
+                require(not station and valid_pose(pose) and abs(pose[2]) <= math.pi, '坐标或朝向无效')
+                points = list(self.geometry['stations'].values()) + self.geometry['background']
+                require(
+                    all(min(a[i] for a in points) <= pose[i] <= max(a[i] for a in points) for i in (0, 1)),
+                    '重定位点超出当前地图',
+                )
+                args = dict(x=pose[0], y=pose[1], angle=pose[2])
+            elif station:
                 require(station in self.geometry['stations'], '站点无效')
                 x, y = self.geometry['stations'][station]
                 angle = body.get('angle', 0)
@@ -571,7 +670,27 @@ class Commissioning:
                 args = dict(x=x, y=y, angle=angle)
             self.event(name, op, args)
             call(2002, args)
-            return {'reloc_status': call(1021).get('reloc_status')}
+            reply = call(1021)
+            current = call(1004)
+            actual = [current.get(k) for k in ('x', 'y', 'angle')]
+            ok = (
+                reply.get('reloc_status') == 1
+                and valid_pose(actual)
+                and finite(current.get('confidence'))
+                and current['confidence'] >= 0.8
+            )
+            if not args.get('isAuto'):
+                ok = (
+                    ok
+                    and math.dist(actual[:2], [args['x'], args['y']]) < 0.08
+                    and abs(math.remainder(args['angle'] - actual[2], math.tau)) < 0.1
+                )
+            return {
+                'reloc_status': reply.get('reloc_status'),
+                'pose': actual,
+                'readback': ok,
+                'detail': '派单前另核对实时定位、站点及图版',
+            }
 
     def events(self):
         with self.dispatch.lock:

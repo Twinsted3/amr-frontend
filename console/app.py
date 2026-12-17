@@ -136,6 +136,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.fleet is None and simulation_route(path):
                 self.reply({'error': '接口不存在'}, 404)
                 return
+            if path == '/api/field/scan.png' and getattr(self.server,'rk',False):
+                self.reply(self.server.field_operations.preview(task_filters(url.query).get('vehicle')),media='image/png')
+                return
             if path == '/api/field/fleet' and (getattr(self.server, 'rk', False) or getattr(self.server, 'robokit_pair', False)):
                 self.reply(self.server.field_operations.snapshot())
                 return
@@ -358,6 +361,9 @@ class Handler(BaseHTTPRequestHandler):
                             if match[1]=='chain':
                                 rk.persist(**{'chain_'+item['id']:[item['revision'],rk.mid]})
                         self.reply(item)
+                        return
+                    if path == '/api/field/roster':
+                        self.reply(rk.manage(body))
                         return
                     if path == '/api/field/controller':
                         self.reply(rk.operate(body))

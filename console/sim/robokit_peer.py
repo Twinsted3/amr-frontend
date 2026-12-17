@@ -211,6 +211,9 @@ class Handler(socketserver.StreamRequestHandler):
                 result = peer.request(self.server.channel, op, data, self.client_address)
                 if result is None:
                     break
+                if self.server.channel==19210 and op==6100 and data.get('real_time'):
+                    # Binary data can race with the JSON reply on this port.
+                    self.wfile.write(struct.pack('>BBHIH6s',90,version,0,3,17002,bytes(6))+bytes((255,0,13)))
                 self.send(seq, op + 10000, result, op)
         except (OSError, ValueError, TypeError, RecursionError):
             pass

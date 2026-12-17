@@ -8,27 +8,66 @@
     <a class="button" id="rk-link" href="/tasks">任务管理</a>
   </div>
   <p id="rk-hold" role="status"></p>
+  <div class="rk-feedback"><pre id="rk-result" role="status" aria-live="polite">等待操作</pre></div>
+  <section class="panel rk-section" id="rk-roster">
+    <div class="rk-row"><h2>车辆档案</h2>
+      <button id="rk-add" class="primary">新增车辆</button>
+      <button id="rk-edit">编辑</button><button id="rk-remove">删除</button>
+      <button id="rk-connect">连接</button><button id="rk-disconnect">断开</button>
+      <button id="rk-include">纳入调度</button><button id="rk-exclude">退出调度</button>
+      <button id="rk-refresh">刷新</button></div>
+    <p id="rk-profile"></p>
+    <dialog id="rk-dialog"><form id="rk-entry">
+      <h2 id="rk-form-title">新增车辆</h2>
+      <label>受信设备 <select id="rk-device" required></select></label>
+      <p id="rk-host"></p>
+      <label>显示名称 <input id="rk-alias" required maxlength="48" autocomplete="off"></label>
+      <div class="rk-row"><button type="button" id="rk-back">取消</button><button class="primary">保存</button></div>
+    </form></dialog>
+  </section>
   <div class="panel rk-section" id="rk-cars"></div>
   <div id="rk-controls">
     <section class="panel rk-section"><h2>控制权与诊断</h2>
       <div class="rk-row"><button data-op="acquire" class="primary">申请控制权</button><button data-op="release">释放控制权</button>
-      <button data-op="status">查询控制器</button><button data-op="soft_stop" class="rk-stop">软急停</button>
+      <button data-op="status">查询控制器</button><button data-op="verify">复核车况</button><button data-op="soft_stop" class="rk-stop">软急停</button>
       <button data-op="soft_reset">取消软急停</button></div>
     </section>
-    <section class="panel rk-section"><h2>扫图与地图库</h2>
+    <div id="rk-tabs" class="panel rk-tabs" role="group" aria-label="调试功能">
+      <button data-tab="scan" aria-pressed="true">扫图与地图库</button>
+      <button data-tab="motion">车辆控制</button>
+      <button data-tab="position">车辆位置调整</button>
+      <button data-tab="charge">自动充电</button>
+    </div>
+    <section class="panel rk-section" data-pane="scan">
       <div class="rk-row"><button data-op="scan" class="primary">开始扫图</button><button data-op="finish">结束扫图</button>
       <button data-op="result">建图结果</button><button data-op="maps">地图列表</button>
       <select id="rk-source" aria-label="控制器地图"></select><button data-op="download">下载至地图库</button></div>
       <p id="rk-scan"></p>
+      <div id="rk-scan-jog" class="rk-row" hidden>扫图点动
+        <button data-dir="forward">前进</button><button data-dir="reverse">后退</button>
+        <button data-dir="left">左转</button><button data-dir="right">右转</button><button data-op="stop">停止点动</button>
+      </div>
+      <div id="rk-preview" hidden><img id="rk-image" alt="当前控制器扫图过程"><p id="rk-image-time"></p></div>
     </section>
-    <section class="panel rk-section"><h2>定位与位置调整</h2>
+    <section class="panel rk-section" data-pane="position" hidden>
       <div class="rk-row"><label>站点 <select id="rk-location"></select></label>
       <label>朝向（rad） <input id="rk-angle" type="number" step=".01" value="0"></label>
       <button data-op="locate" class="primary">重定位</button><button data-op="cancel_loc">取消重定位</button></div>
     </section>
-    <section class="panel rk-section"><h2>单车调试</h2>
+    <section class="panel rk-section" id="rk-position" data-pane="position" hidden>
+      <div class="rk-row"><h2>车辆位置调整</h2>
+        <label>X（m）<input id="rk-x" type="number" step=".001"></label>
+        <label>Y（m）<input id="rk-y" type="number" step=".001"></label>
+        <button data-op="locate_xy">手动重定位</button>
+        <button id="rk-in">＋</button><button id="rk-out">−</button><button id="rk-fit">适合窗口</button>
+      </div>
+      <p id="rk-pose">请先应用地图。点击地图选择坐标，确认后才发送，朝向沿用上方输入。</p>
+      <canvas id="rk-canvas" width="1024" height="300" aria-label="当前地图和车辆位置" hidden></canvas>
+    </section>
+    <section class="panel rk-section" data-pane="motion" hidden>
       <div class="rk-row"><button data-dir="forward">前进</button><button data-dir="reverse">后退</button>
       <button data-dir="left">左转</button><button data-dir="right">右转</button><button data-op="stop">停止点动</button>
+      <button data-op="raise">货叉提升</button><button data-op="lower">货叉下降</button>
       <label>叉高（m） <input id="rk-height" type="number" value="0.22" step=".005"></label>
       <button data-op="fork">设定叉高</button><button data-op="fork_stop">停止货叉</button></div>
       <div class="rk-row" id="rk-debug-motion">
@@ -39,6 +78,10 @@
       </div>
       <p>单次点动最长 250 ms。调试与自动任务互斥。货叉定高、复位仅在隔离模拟开放。</p>
     </section>
+    <section class="panel rk-section" data-pane="charge" hidden><div class="rk-row"><h2>自动充电</h2>
+        <label>充电点 <select id="rk-cp"></select></label><label>驶离 <select id="rk-leave"></select></label>
+        <button class="primary" id="rk-charge">开始充电</button><button id="rk-unplug">停止充电</button>
+      </div><p id="rk-power"></p></section>
   </div>
   <div id="rk-tasks" hidden>
     <section class="panel rk-section"><h2>新建任务</h2>
@@ -58,5 +101,5 @@
   <details class="panel rk-section" id="rk-audit">
     <summary>联调日志 · 最近 100 条</summary><div id="rk-events"></div>
   </details>
-  <pre id="rk-result" role="status" aria-live="polite">等待操作</pre>
+
 </div>

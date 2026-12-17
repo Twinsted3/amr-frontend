@@ -4,6 +4,9 @@
   "write": true,
   "allow_motion": true,
   "auto_charge": true,
+  "reserve": [
+    {"id": "V2", "device": "DEV-2", "model": "SFL-CDD20-Y", "version": 2, "host": "127.0.0.1", "base": 24104}
+  ],
   "vehicles": [
     {"id": "V1", "device": "DEV-1", "model": "SFL-CDD20-Y", "version": 2, "host": "127.0.0.1", "base": 24004}
   ]
