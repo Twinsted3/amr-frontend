@@ -1,9 +1,11 @@
 """Sidecar sampler for the PID of our own Linux loopback workload, including its child processes."""
 import argparse
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import time
 
@@ -31,7 +33,32 @@ def process(pid):
     )
 
 
-def sample(root, folder):
+def connection_counts(groups, proc=Path('/proc')):
+    """Count only IPv4 loopback sockets held by these processes. Never store the socket table."""
+    owners = {}
+    result = {role: dict(established=0, listening=0, other=0) for role in groups}
+    for role, ids in groups.items():
+        for pid in ids:
+            try:
+                for fd in (proc / str(pid) / 'fd').iterdir():
+                    try:
+                        link = os.readlink(fd)
+                    except FileNotFoundError:
+                        continue
+                    if link.startswith('socket:['):
+                        owners[link[8:-1]] = role
+            except FileNotFoundError:
+                continue
+    with (proc / 'net/tcp').open(encoding='ascii') as table:
+        for line in table:
+            data = line.split()
+            if len(data) < 10 or not data[1].startswith('0100007F:') or data[9] not in owners:
+                continue
+            result[owners[data[9]]][{'01': 'established', '0A': 'listening'}.get(data[3], 'other')] += 1
+    return result
+
+
+def sample(root, folder, *, connections=False):
     start = time.monotonic_ns()
     proc = Path('/proc')
     cpu = list(map(int, (proc / 'stat').read_text().splitlines()[0].split()[1:9]))
@@ -53,9 +80,13 @@ def sample(root, folder):
             if pid == root:
                 raise
     files = {p.name: p.stat().st_size for p in folder.glob('runtime.db*') if p.is_file()}
+    sockets = connection_counts(pids) if connections else None
+    wall = time.time_ns()
+    end = time.monotonic_ns()
     return dict(
         ns=start,
-        taken_ns=time.monotonic_ns() - start,
+        taken_ns=end - start,
+        loopback_sockets=sockets,
         pids=pids,
         usage=groups,
         db=files,
@@ -69,7 +100,7 @@ def sample(root, folder):
         packets_tx=link[9],
         drops_tx=link[11],
         errors_tx=link[10],
-        at_ns=time.time_ns(),
+        at_ns=wall,
     )
 
 
@@ -82,11 +113,20 @@ def observe(pid, folder, output, period):
         raise RuntimeError('expected an isolated RoboKit workload driver')
     identity = (Path('/proc') / str(pid) / 'stat').read_text().split(') ', 1)[1].split()[19]
     with output.open('x', encoding='utf8') as stream:
+        next_sockets = 0
         while True:
             try:
                 if (Path('/proc') / str(pid) / 'stat').read_text().split(') ', 1)[1].split()[19] != identity:
                     break
-                print(json.dumps(sample(pid, folder), separators=(',', ':')), file=stream, flush=True)
+                now = time.monotonic()
+                connections = now >= next_sockets
+                print(
+                    json.dumps(sample(pid, folder, connections=connections), separators=(',', ':')),
+                    file=stream,
+                    flush=True,
+                )
+                if connections:
+                    next_sockets = now + 10
             except (FileNotFoundError, ProcessLookupError):
                 break
             time.sleep(period)
@@ -105,7 +145,54 @@ def dist(values):
     )
 
 
-def review(log):
+def clock_report(rows, folder=None):
+    # The wall reading is taken at the end of sampling. Subtract the sampling
+    # duration so that a single expensive /proc walk is not a clock adjustment.
+    steps = []
+    for a, b in zip(rows, rows[1:]):
+        delta = (b['at_ns'] - a['at_ns']) - ((b['ns'] + b['taken_ns']) - (a['ns'] + a['taken_ns']))
+        if abs(delta) >= 100_000_000:
+            steps.append(
+                dict(
+                    begin_ns=a['ns'] + a['taken_ns'],
+                    end_ns=b['ns'] + b['taken_ns'],
+                    begin_utc=datetime.fromtimestamp(a['at_ns'] / 1e9, timezone.utc).isoformat(
+                        timespec='milliseconds'
+                    ),
+                    end_utc=datetime.fromtimestamp(b['at_ns'] / 1e9, timezone.utc).isoformat(
+                        timespec='milliseconds'
+                    ),
+                    wall_minus_monotonic_ms=round(delta / 1e6, 3),
+                )
+            )
+    summary = dict(
+        threshold_ms=100,
+        steps=steps,
+        backward=sum(s['wall_minus_monotonic_ms'] < 0 for s in steps),
+        forward=sum(s['wall_minus_monotonic_ms'] > 0 for s in steps),
+    )
+    if folder is not None:
+        # Group wall-clock labels only. A wall reading can recur during a rollback.
+        # Do not infer a negative duration or a causal relationship from these labels.
+        url = (folder / 'runtime.db').resolve().as_uri() + '?mode=ro'
+        db = sqlite3.connect(url, uri=True)
+        try:
+            summary['unknown'] = dict(
+                db.execute("SELECT detail,count(*) FROM rk_events WHERE event='unknown' GROUP BY detail")
+            )
+            summary['out_of_order_by_utc_second'] = [
+                dict(second=t, records=n, vehicles=v)
+                for t, n, v in db.execute(
+                    "SELECT substr(at,1,19),count(*),count(distinct vehicle) FROM rk_events "
+                    "WHERE event='unknown' AND detail='车辆推送乱序或重复' GROUP BY 1 ORDER BY 1"
+                )
+            ]
+        finally:
+            db.close()
+    return summary
+
+
+def review(log, folder=None):
     rows = list(map(json.loads, log.read_text(encoding='utf8').splitlines()))
     groups = Counter(
         str(tuple(sorted((key, len(group)) for key, group in row['pids'].items()))) for row in rows
@@ -117,7 +204,10 @@ def review(log):
     begin = active[0]['ns']
     for a, b in zip(active, active[1:]):
         dt = (b['ns'] - a['ns']) / 1e9
+        if dt <= 0:
+            raise ValueError('non-monotonic sample times')
         values['interval_s'].append(dt)
+        values['collection_ms'].append(b['taken_ns'] / 1e6)
         total = b['cpu_ticks'] - a['cpu_ticks']
         if total > 0:
             values['host_cpu_pct'].append(100 * (1 - (b['cpu_idle'] - a['cpu_idle']) / total))
@@ -132,6 +222,8 @@ def review(log):
             values[key + '_mem_pct'].append(right['rss_bytes'] * 100 / b['mem_total'])
             for n in ('rss_bytes', 'threads', 'fd'):
                 values[key + '_' + n].append(right[n])
+            for state, value in (b.get('loopback_sockets') or {}).get(key, {}).items():
+                values[key + '_tcp_' + state].append(value)
     return dict(
         samples=len(rows),
         complete=len(active),
@@ -141,6 +233,7 @@ def review(log):
         groups=groups,
         drops_tx=active[-1]['drops_tx'] - active[0]['drops_tx'],
         errors_tx=active[-1]['errors_tx'] - active[0]['errors_tx'],
+        clocks=clock_report(active, folder),
         statistics={k: dist(v) for k, v in values.items()},
         trend=[
             dict(elapsed_s=(row['ns'] - begin) / 1e9, usage=row['usage'], db_bytes=sum(row['db'].values()))
@@ -161,4 +254,4 @@ if __name__ == '__main__':
             parser.error('observation requires a Linux driver PID, its folder and a 0.1–60 s period')
         observe(args.pid, args.folder, args.log, args.period)
     else:
-        print(json.dumps(review(args.log), indent=2))
+        print(json.dumps(review(args.log, args.folder), indent=2, ensure_ascii=False))
