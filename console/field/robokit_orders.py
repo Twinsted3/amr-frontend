@@ -1,0 +1,268 @@
+"""Revision-checked changes to a job, and read-only authorization history."""
+from datetime import datetime, timezone
+import json
+import re
+import time
+
+from field.operations import TASK_ID
+from field.robokit_evidence import require, load_matches, stationary
+from field.site_operations import finite
+
+EMPTY = ('move', 'return', 'standby')
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+
+
+class OrderOperations:
+    def history(self, query):
+        require(
+            query.keys() <= {'before', 'limit', 'id', 'state'}
+            and all(len(v) == 1 and v[0] for v in query.values()),
+            '未知或重复的任务查询条件',
+        )
+        params = {k: v[0] for k, v in query.items()}
+        for key in ('before', 'limit'):
+            require(re.fullmatch(r'[1-9][0-9]{0,17}', params.get(key, '1')), '翻页参数无效')
+        limit = int(params.get('limit', 25))
+        require(limit <= 100, '每页最多 100 条')
+        clauses = []
+        values = []
+        if 'before' in params:
+            clauses.append('seq<?')
+            values.append(int(params['before']))
+        for key in ('id', 'state'):
+            if key in params:
+                require(re.fullmatch(TASK_ID, params[key]), '单号或状态无效')
+                clauses.append(key + '=?')
+                values.append(params[key])
+        sql = 'SELECT seq,body FROM rk_jobs' + (' WHERE ' + ' AND '.join(clauses) if clauses else '')
+        with self.dispatch.lock:
+            rows = self.db.execute(sql + ' ORDER BY seq DESC LIMIT ?', (*values, limit + 1)).fetchall()
+            jobs = [dict(seq=seq, **json.loads(data)) for seq, data in rows[:limit]]
+            result = dict(jobs=jobs, before=jobs[-1]['seq'] if len(rows) > limit else None)
+            if 'id' in params and jobs:
+                job = jobs[0]
+                bind = (job['id'],)
+                result.update(
+                    intents=[
+                        dict(grant=g, leg=k, vehicle=v, map_id=m, segments=json.loads(s))
+                        for g, k, v, m, s in self.db.execute(
+                            'SELECT grant_id,leg,vehicle,map_id,segments FROM rk_intents WHERE job=? ORDER BY rowid',
+                            bind,
+                        )
+                    ],
+                    cargo=[
+                        json.loads(row[0])
+                        for row in self.db.execute(
+                            'SELECT evidence FROM rk_cargo WHERE job=? ORDER BY rowid', bind
+                        )
+                    ],
+                    events=[
+                        dict(seq=i, at=t, vehicle=v, event=e, detail=d)
+                        for i, t, v, e, d in self.db.execute(
+                            'SELECT seq,at,vehicle,event,detail FROM rk_events WHERE job=? ORDER BY seq DESC LIMIT 500',
+                            bind,
+                        )
+                    ],
+                )
+            return result
+
+    def require_current(self, j, body):
+        require(
+            self.can_run()
+            and body.get('confirm') is True
+            and type(body.get('map_id')) is int
+            and body['map_id'] == j['map_id'] == self.mid
+            and type(body.get('revision')) is int
+            and j.get('revision', 0) == body['revision']
+            and j.get('grant') == body.get('grant')
+            and j.get('vehicle') == body.get('robot'),
+            '当前状态、授权、车辆、任务修订或地图版本已变化',
+        )
+
+    def propose_change(self, j, body):
+        self.require_current(j, body)
+        operation = body['operation']
+        queued = j['state'] == 'queued'
+        spec = j['spec']
+        source = j.get('vehicle') or spec.get('robot')
+        require(
+            not j.get('change')
+            and not j.get('cut')
+            and not j.get('cancel')
+            and not j.get('energy')
+            and not j.get('yield_order')
+            and not j.get('exchange')
+            and not j.get('clearance')
+            and (queued or j['state'] in ('paused', 'holding')),
+            '仅可变更排队单、确认停稳的普通中间段或停车等待线',
+        )
+        if operation == 'expedite':
+            require(
+                queued and self.supports('priority_change', source) and not j.get('urgent'),
+                '仅可将未插队的排队任务提至紧急队列',
+            )
+            self.save(j, 'queued', '已插入紧急队列，保留既有授权', priority=100, urgent=timestamp())
+            self.arrival.set()
+            return j
+        require(
+            self.supports('transfer', source)
+            and (j['kind'] in EMPTY or (queued and operation == 'reassign' and j['kind'] == 'transport')),
+            '工艺段或已授权作业不允许直接转派或替换',
+        )
+        if operation == 'reassign':
+            target = body.get('new_robot')
+            require(
+                isinstance(target, str)
+                and target != source
+                and target in self.units
+                and self.roster[target]['enabled']
+                and self.supports('transfer', target)
+                and not any(r['vehicle'] == target for r in j.get('retired', [])),
+                '新车号无效或未核准转派',
+            )
+            replacement = dict(spec, robot=target)
+            require(not self.qualified(target, replacement), '接续车车型、能力或载荷不匹配')
+        else:
+            target = body.get('target')
+            require(
+                isinstance(target, str) and target in self.roads().transit and target != spec['target'],
+                '替换目标须为本地图不同的普通停车站',
+            )
+            replacement = dict(spec, target=target)
+        change = dict(
+            operation=operation, before=spec, after=replacement, at=timestamp(), revision=body['revision']
+        )
+        if queued:
+            self.apply_change(j, change)
+        elif j['state'] == 'holding':
+            p = self.confirm_gate(j)
+            if operation == 'replace':
+                self.path(p['current_station'], target)
+            self.apply_change(j, change, j['progress'], j['gate'])
+        else:
+            self.cut_order(j, body, change)
+        return j
+
+    def cut_order(self, j, body, change=None):
+        require(
+            j['state'] == 'paused'
+            and j['kind'] in EMPTY
+            and not any(j.get(k) for k in ('cut', 'gate', 'clearance', 'change', 'yield_order', 'cancel'))
+            and j['grant'] == body.get('grant')
+            and self.supports('truncation', j['vehicle']),
+            '只可截断本授权已停稳的普通调度单',
+        )
+        u = self.units[j['vehicle']]
+        require('routes' in u.caps.interfaces, '未配置按段截停')
+        p = u.guard(idle=False)
+        self.verify_map(u, p)
+        self.verify_active(u)
+        self.verify_roads(u)
+        require(
+            stationary(p)
+            and stationary(u.wire.call(1005))
+            and load_matches(p['fork'])
+            and load_matches(u.wire.call(1028)),
+            '截停需要确认停车及空载',
+        )
+        states = self.read_segments(u, j, p)
+        idx = next((i for i, s in enumerate(j['segments']) if s['task_id'] == body.get('task_id')), None)
+        require(
+            idx is not None
+            and idx < len(states) - 1
+            and states[idx] in (1, 3)
+            and 3 in states
+            and not any(s.get('operation') for s in j['segments']),
+            '只可选本车未结束的中间移动段',
+        )
+        seg = j['segments'][idx]
+        require(seg['id'] in self.roads().transit, '截停点不是普通站')
+        if change and change['operation'] == 'replace':
+            self.path(seg['id'], change['after']['target'])
+        self.save(
+            j,
+            'checking',
+            '已请求截停，继续保留全段授权，核实暂停后再继续至截停点',
+            cut=dict(index=idx, target=seg['id'], task_id=seg['task_id']),
+            change=change,
+        )
+        u.wire.call(3068, {'task_id': seg['task_id']})
+        return j
+
+    def apply_change(self, j, change, states=None, parked=None):
+        j.setdefault('original_spec', j['spec'])
+        if states is not None:
+            change.update(
+                vehicle=j['vehicle'],
+                grant=j['grant'],
+                segments=j['segments'],
+                statuses=states,
+                cut=j.get('cut'),
+                parked=parked,
+                retired_at=timestamp(),
+            )
+            for key in (
+                'vehicle',
+                'grant',
+                'segments',
+                'progress',
+                'legs',
+                'leg',
+                'start',
+                'completed_legs',
+                'change',
+                'cut',
+                'cancel',
+                'gate',
+                'stopped_ns',
+                'reserve_soc',
+                'replayed',
+                'missing',
+            ):
+                j.pop(key, None)
+        if j.get('conflict'):
+            change['conflict'] = j.pop('conflict')
+        self.conflicts.pop(j['id'], None)
+        j.setdefault('changes', []).append(change)
+        j['spec'] = change['after']
+        if j['kind'] in EMPTY:
+            j['goals'] = [j['spec']['target']]
+        self.save(j, 'queued', '已记录变更，等待重新选车和申请路权')
+        self.arrival.set()
+
+    def parked_proof(self, j, u):
+        p = u.guard()
+        self.verify_map(u, p)
+        self.verify_active(u)
+        live = u.wire.call(1004)
+        require(
+            self.at(p, j['goals'][0])
+            and self.at(live, j['goals'][0])
+            and finite(live.get('confidence'))
+            and 0.8 <= live['confidence'] <= 1
+            and load_matches(p.get('fork'))
+            and load_matches(u.wire.call(1028)),
+            '未核实待命位置或空载',
+        )
+        if j.get('segments'):
+            require(all(code == 4 for code in self.read_segments(u, j, p)), '待命到站缺少终态')
+        return p
+
+    def start_standby(self, j, u):
+        self.parked_proof(j, u)
+        self.save(j, 'standby', '待命中，确认停稳后方可结束', parked_at=time.time(), progress=[4] * len(j['segments']))
+
+    def finish_standby(self, j, u, manual=False):
+        self.parked_proof(j, u)
+        self.save(
+            j,
+            'succeeded',
+            '人工结束待命' if manual else '待命时间已到',
+            end=timestamp(),
+            complete_ns=time.perf_counter_ns(),
+            woken=manual,
+        )
+        return j

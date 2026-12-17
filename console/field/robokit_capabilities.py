@@ -27,6 +27,7 @@ FUNCTIONS = frozenset(
         'closures',
         'maintenance',
         'priority_change',
+        'parking',
     }
 )
 OPTION_KEYS = {

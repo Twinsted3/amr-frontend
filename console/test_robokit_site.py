@@ -140,6 +140,59 @@ class SiteTests(unittest.TestCase):
         self.assertFalse(self.peer.owner)
         self.assertEqual(self.peer.calls[4005], 0)
 
+    def test_standby_is_exclusive_and_no_motion_case_has_no_false_send(self):
+        self.start()
+        self.provision()
+        self.submit(dict(id='test', target='A1', type='standby', wait_s=0), dict(id='next', target='B1'))
+        j = self.task('standby')
+        self.assertNotIn('output_ns', j)
+        self.assertEqual(self.peer.calls[3066], 0)
+        self.task('queued', 'next')
+        action = dict(
+            operation='finish_standby',
+            id='test',
+            robot='V1',
+            grant=j['grant'],
+            revision=j['revision'],
+            map_id=self.mid,
+            confirm=True,
+        )
+        for change in (
+            dict(map_id=True),
+            dict(robot='V2'),
+            dict(revision=j['revision'] - 1),
+            dict(grant='stale'),
+        ):
+            with self.assertRaises(ValueError):
+                self.site.request(dict(action, **change), time.perf_counter_ns())
+        self.site.request(action, time.perf_counter_ns())
+        self.assertTrue(self.task('succeeded')['woken'])
+        self.task('succeeded', 'next')
+        self.assertEqual(self.peer.calls[3066], 1)
+        self.assertEqual(self.site.history(dict(id=['test']))['intents'], [])
+        with self.assertRaises(ValueError):
+            self.site.history(dict(limit=['101']))
+
+    def test_queued_revision_and_original_request_survive_change(self):
+        self.start()
+        self.provision(shared=True)
+        spec = dict(id='test', target='B1', model='restricted')
+        self.submit(spec)
+        j = self.task('queued')
+        body = dict(
+            operation='replace', id='test', revision=j['revision'], map_id=self.mid, target='N', confirm=True
+        )
+        self.site.request(body, time.perf_counter_ns())
+        with self.assertRaises(ValueError):
+            self.site.request(dict(body, target='M'), time.perf_counter_ns())
+        self.submit(spec)
+        self.assertEqual(self.task('queued')['goals'], ['N'])
+        with self.assertRaises(ValueError):
+            self.submit(dict(spec, target='N'))
+        self.control('cancel')
+        self.assertEqual(self.site.history(dict(id=['test']))['jobs'][0]['original_spec'], spec)
+        self.assertEqual(self.peer.calls[3066], 0)
+
     def test_refused_device_write_is_durable_and_not_repeatable(self):
         self.start(profiles=[dict(interfaces=['io'])])
         self.provision()

@@ -62,7 +62,7 @@ def warehouse():
 
 
 def run(folder, key, index):
-    trial = Trial(folder / key, n=2, base=35404 + index * 200, http=18521 + index, speed=12)
+    trial = Trial(folder / key, n=2, base=25204 + index * 200, http=18521 + index, speed=12)
     cfg = roster(2, trial.base)
     for row in cfg['vehicles']:
         row.update(interfaces=['bin', 'io'])

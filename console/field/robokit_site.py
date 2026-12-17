@@ -358,6 +358,9 @@ class Commissioning(Registry, DeviceOperations):
                     grant_id TEXT NOT NULL, leg INTEGER NOT NULL, job TEXT NOT NULL, vehicle TEXT NOT NULL,
                     map_id INTEGER NOT NULL, segments TEXT NOT NULL, PRIMARY KEY(grant_id,leg));
                 CREATE INDEX IF NOT EXISTS rk_open ON rk_jobs(state,priority DESC,seq);
+                CREATE INDEX IF NOT EXISTS rk_job_events ON rk_events(job,seq);
+                CREATE INDEX IF NOT EXISTS rk_job_cargo ON rk_cargo(job);
+                CREATE INDEX IF NOT EXISTS rk_job_intents ON rk_intents(job);
                 CREATE INDEX IF NOT EXISTS rk_active_seq ON rk_jobs(seq)
                     WHERE state NOT IN ('cancelled','succeeded','failed','rejected');
             """

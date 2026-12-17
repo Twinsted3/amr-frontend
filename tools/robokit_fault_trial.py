@@ -215,7 +215,7 @@ def run(folder, cases):
     folder.mkdir(parents=True)
     summary = []
     for i, mode in enumerate(cases):
-        trial = RecoveryCase(folder / mode, 33804 + 100 * i, 18560 + i, mode, mode == 'kinematic')
+        trial = RecoveryCase(folder / mode, 26804 + 100 * i, 18560 + i, mode, mode == 'kinematic')
         try:
             with trial:
                 trial.scenario()

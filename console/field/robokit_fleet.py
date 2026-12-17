@@ -14,6 +14,7 @@ import uuid
 from field.operations import TASK_ID
 from field.robokit_roads import Roads, RoadOperations
 from field.robokit_recovery import Recovery, missing_suffix
+from field.robokit_orders import OrderOperations, EMPTY
 from field.robokit_cargo import CargoOperations, cargo_leg, needs_load, selected_vehicle
 from field.robokit_tcp import Rejected
 from field.robokit_evidence import (
@@ -60,7 +61,7 @@ def sweep(edges):
     return zone(points)
 
 
-class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
+class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, OrderOperations):
     def __init__(self, dispatch, cfg, enable=False):
         super().__init__(dispatch, cfg, enable)
         self.cache = {}
@@ -190,6 +191,8 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
             'maintenance': 'human_work',
             'transport': 'transport',
             'charge': 'charge',
+            'return': 'parking',
+            'standby': 'parking',
         }.get(kind)
         if len(self.roster) > 1 and 'multi' not in profile.enabled:
             return '未核准多车运行'
@@ -244,6 +247,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                         'work',
                         'model',
                         'weight_kg',
+                        'wait_s',
                         'additional',
                         'handover',
                     },
@@ -270,6 +274,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                     dest in kinds
                     and (
                         kind in ('move', 'chain')
+                        or (kind in ('standby', 'return') and self.supports('parking', robot))
                         or kind in ('transport', 'charge', 'maintenance', 'inspection')
                         and self.supports(
                             'human_work' if kind in ('maintenance', 'inspection') else kind, robot
@@ -293,10 +298,18 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                     '工位与交接仅供搬运任务',
                 )
                 require('handover' not in spec or isinstance(spec['handover'], dict), '交接参数无效')
+                require(
+                    'wait_s' not in spec
+                    or kind == 'standby'
+                    and type(spec['wait_s']) is int
+                    and 0 <= spec['wait_s'] <= 86400,
+                    '仅待命单可指定 0 至 86400 秒，0 为人工结束',
+                )
+                require(kind not in EMPTY or 'exit' not in spec, '普通移动不附加独立驶离点')
                 goals = [dest]
                 if kind == 'chain':
                     goals = spec['chain'][1:]
-                elif kind != 'move':
+                elif kind not in EMPTY:
                     exit_node = spec.get('exit')
                     require(kinds.get(exit_node) == 'LocationMark', '需要独立的驶离点')
                     if kind == 'transport':
@@ -323,7 +336,10 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                 previous = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (key,)).fetchone()
                 if previous:
                     prior = json.loads(previous[0])
-                    require(prior['spec'] == spec and prior['map_id'] == mid, '订单号已被其他内容使用')
+                    require(
+                        prior.get('original_spec', prior['spec']) == spec and prior['map_id'] == mid,
+                        '订单号已被其他内容使用',
+                    )
                     continue
                 require(
                     len(self.units) == len(self.roster)
@@ -335,6 +351,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                     id=key,
                     spec=spec,
                     grant_seed=uid(),
+                    revision=1,
                     priority=spec.get('priority', 0),
                     map_id=mid,
                     goals=goals,
@@ -510,49 +527,22 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                 return {'received': len(body['orders'])}
             j = next((j for j in self.open_jobs() if j['id'] == body.get('id')), None)
             require(j and j.get('vehicle') not in self.busy, '任务不存在或发送中')
+            if 'revision' in body:
+                require(type(body['revision']) is int and body['revision'] == j.get('revision', 0), '任务修订已变化')
+            if 'grant' in body:
+                require(body['grant'] == j.get('grant'), '任务授权已变化')
             if op == 'resend':
                 return self.resend(j, body)
             if op == 'retry_leg':
                 return self.retry_leg(j, body)
             if op == 'stop_after':
-                require(
-                    j['state'] == 'paused'
-                    and j['kind'] == 'move'
-                    and not j.get('cut')
-                    and not j.get('gate')
-                    and not j.get('clearance')
-                    and j['grant'] == body.get('grant')
-                    and self.supports('truncation', j['vehicle']),
-                    '只可截断本授权已停稳的普通调度单',
-                )
-                u = self.units[j['vehicle']]
-                require('routes' in u.caps.interfaces, '未配置按段截停')
-                p = u.guard(idle=False)
-                self.verify_map(u, p)
-                require(
-                    stationary(p) and stationary(u.wire.call(1005)) and load_matches(p['fork']), '截停需要确认停车及空载'
-                )
-                states = self.read_segments(u, j, p)
-                idx = next(
-                    (i for i, s in enumerate(j['segments']) if s['task_id'] == body.get('task_id')), None
-                )
-                require(
-                    idx is not None
-                    and idx < len(states) - 1
-                    and states[idx] in (1, 3)
-                    and 3 in states
-                    and not any(s.get('operation') for s in j['segments']),
-                    '只可选本车未结束的中间移动段',
-                )
-                seg = j['segments'][idx]
-                self.save(
-                    j,
-                    'checking',
-                    '已请求截停，继续保留全段授权',
-                    cut=dict(index=idx, target=seg['id'], task_id=seg['task_id']),
-                )
-                u.wire.call(3068, {'task_id': seg['task_id']})
-                return j
+                return self.cut_order(j, body)
+            if op in ('replace', 'reassign', 'expedite'):
+                return self.propose_change(j, body)
+            if op == 'finish_standby':
+                self.require_current(j, body)
+                require(j['kind'] == 'standby' and j['state'] == 'standby', '未处于待命状态')
+                return self.finish_standby(j, self.units[j['vehicle']], manual=True)
             if op == 'cancel' and j['state'] == 'holding':
                 self.confirm_gate(j)
                 self.save(j, 'cancelled', '已核实等待线停稳，取消未下发的后段', end=now())
@@ -616,7 +606,13 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                     self.save(j, 'cancelled')
                 else:
                     require(op == 'priority' and valid_business_priority(body.get('priority')), '排队中只可调级或撤销')
-                    self.save(j, 'queued', priority=body['priority'])
+                    require(
+                        self.supports('priority_change', selected_vehicle(j))
+                        and not j.get('energy')
+                        and not j.get('yield_order'),
+                        '未获准调整系统任务优先级',
+                    )
+                    self.save(j, 'queued', priority=body['priority'], urgent=None)
                 return j
             require(
                 op in ('pause', 'resume', 'cancel')
@@ -625,8 +621,9 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                 and (op == 'cancel' or (op == 'resume') == (j['state'] == 'paused')),
                 '任务状态不允许操作',
             )
+            require(op != 'cancel' or not j.get('cut'), '已截停的任务请先驶至指定中间站')
             require(op != 'cancel' or j['segments'][-1].get('operation') != 'ForkHeight', '定高段需核实货叉后再退出')
-            require(op != 'cancel' or j['kind'] in ('move', 'chain'), '作业中需要先核实货态、桩位与退出方案')
+            require(op != 'cancel' or j['kind'] in (*EMPTY, 'chain'), '作业中需要先核实货态、桩位与退出方案')
             u = self.units[j['vehicle']]
             p = u.guard(idle=False, permit=op == 'resume')
             self.verify_map(u, p)
@@ -866,6 +863,19 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
         k = j['leg']
         if j.get('blocked_send'):
             raise ValueError('发送前校验未通过，原段尚未发出。' + j['blocked_send']['detail'])
+        if j['kind'] == 'standby' and j.get('parked_at'):
+            require(
+                self.at(p, j['goals'][0]) and stationary(p) and idle_queue(p) and load_matches(p.get('fork')),
+                '待命车辆位置、停车、空载或队列变化',
+            )
+            check_permits(p)
+            delay = j['spec'].get('wait_s', 0)
+            if j['state'] != 'standby':
+                self.parked_proof(j, u)
+                self.save(j, 'standby', '已核实待命状态')
+            elif delay and time.time() - j['parked_at'] >= delay:
+                self.finish_standby(j, u)
+            return
         if j['state'] == 'holding':
             self.holding_pose(j, u, p)
             return
@@ -950,6 +960,11 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                     states[:limit] == [4] * limit and self.at(p, j['cut']['target']) and idle_queue(p),
                     '截停位置或前段状态不符，保留原占用',
                 )
+                if j.get('change'):
+                    u.guard()
+                    self.verify_map(u, u.observe())
+                    self.apply_change(j, j['change'], states, j['cut']['target'])
+                    return
                 self.save(j, 'cancelled', '已确认截停并取消后续段', progress=states, end=now())
                 return
             if (
@@ -957,7 +972,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                 and 5 in states
                 and not j.get('gate')
                 and not j.get('clearance')
-                and j['kind'] == 'move'
+                and j['kind'] in EMPTY
                 and not j['spec'].get('robot')
                 and not j.get('cancel')
                 and len(self.units) > 1
@@ -989,7 +1004,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                     j.pop(key)
                 self.save(j, 'queued', '原车已核实停靠，另选空车')
                 return
-            require(j['kind'] in ('move', 'chain'), '作业中断，需核实货物和设备状态')
+            require(j['kind'] in (*EMPTY, 'chain'), '作业中断，需核实货物和设备状态')
             self.save(j, 'failed' if 5 in states else 'cancelled', progress=states, end=now())
             return
         end = j['goals'][k]
@@ -1023,7 +1038,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
         if j.get('clearance') and k == 0:
             require(
                 self.supports('holding', u.name)
-                and j['kind'] == 'move'
+                and j['kind'] in EMPTY
                 and j['clearance'] == end
                 and idle_queue(p)
                 and load_matches(p.get('fork'))
@@ -1042,6 +1057,9 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
             )
             return
         if k + 1 == len(j['legs']):
+            if j['kind'] == 'standby':
+                self.start_standby(j, u)
+                return
             if self.advance_exchange(j, u):
                 return
             work = j['spec'].get('work', {})
@@ -1116,7 +1134,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
     def holding_pose(self, j, u, p):
         require(
             self.supports('holding', u.name)
-            and j['kind'] == 'move'
+            and j['kind'] in EMPTY
             and j['leg'] == 0
             and len(j['legs']) == 1
             and j['goals'] == [j['gate']]
@@ -1247,7 +1265,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
         moving = {
             j['vehicle']
             for j in jobs
-            if j.get('vehicle') and j['state'] not in ('holding', 'paused', 'awaiting_receipt')
+            if j.get('vehicle') and j['state'] not in ('holding', 'paused', 'awaiting_receipt', 'standby')
         }
         stops = self.cfg.get('holding_stations', []) if self.supports('holding') else []
         pending = [j for j in jobs if j['state'] == 'queued']
@@ -1264,6 +1282,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
         pending.sort(
             key=lambda j: (
                 not bool(j.get('energy')),
+                not bool(j.get('urgent')),
                 -(j['priority'] + min(200, int((time.time() - j['created']) / 300) * 100)),
             )
         )
@@ -1283,6 +1302,9 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                     continue
                 p = idle[name]
                 start = p['current_station']
+                if j['kind'] == 'standby' and start == j['goals'][0]:
+                    best = 0.0, name, start, [], areas[name], False
+                    break
                 if start not in sources or start == j['goals'][0]:
                     reason = '已在目标站' if start == j['goals'][0] else '当前站到首个目标不可达'
                     continue
@@ -1311,17 +1333,13 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
                             via=legs[0],
                         )
                     replacement = None
-                    if (
-                        self.supports('detour', name)
-                        and self.cfg.get('reroute', True)
-                        and j['kind'] == 'move'
-                    ):
+                    if self.supports('detour', name) and self.cfg.get('reroute', True) and j['kind'] in EMPTY:
                         replacement = self.roads().alternative(start, j['goals'][0], areas, name)
                     if (
                         not replacement
                         and stops
                         and self.supports('holding', name)
-                        and j['kind'] == 'move'
+                        and j['kind'] in EMPTY
                         and set(blockers) <= moving
                     ):
                         prefix = self.roads().approach(legs[0], stops, areas, name)
@@ -1342,11 +1360,19 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
             _, name, start, legs, cells, detoured = best
             if not j.get('planned_ns'):
                 j['planned_ns'] = time.perf_counter_ns()
+            if not legs:
+                require(j['kind'] == 'standby' and j['goals'] == [start], '待命位置无效')
+                idle.pop(name)
+                j.update(
+                    vehicle=name, start=start, leg=0, legs=[], segments=[], grant=uid(), local_standby=True
+                )
+                self.start_standby(j, self.units[name])
+                continue
             gate = legs[-1][-1][1] if legs[-1][-1][1] != j['goals'][-1] else None
             if gate:
-                require(j['kind'] == 'move' and gate in stops, '非指定等待点')
+                require(j['kind'] in EMPTY and gate in stops, '非指定等待点')
                 j.update(gate=gate, goals=[gate])
-            elif stops and self.supports('holding', name) and j['kind'] == 'move' and not detoured:
+            elif stops and self.supports('holding', name) and j['kind'] in EMPTY and not detoured:
                 # On the original graph, stop beyond the merge before retiring its approach.
                 # The whole remaining route stays reserved until this intermediate stop is confirmed.
                 cuts = self.cfg.get('clearance_stations', [])
@@ -1381,7 +1407,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
         bays = self.cfg.get('yield_stations', [])
         if not bays or len(pending) != 2 or len(self.cycles) != 1 or len(self.cycles[0]) != 2:
             return
-        if any(j['kind'] != 'move' for j in pending):
+        if any(j['kind'] not in EMPTY for j in pending):
             return
         orders = {j['spec'].get('robot'): j for j in pending}
         if set(orders) != set(self.cycles[0]) or not set(orders) <= set(idle):

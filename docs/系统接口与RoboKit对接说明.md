@@ -22,6 +22,23 @@
 
 示例订单为 `{"map_id":2,"orders":[{"id":"demo1","type":"move","target":"LM2","priority":0}]}`。替换为当前已核实的图版和合法站点。返回 received 表示已处理请求数。终态和货态从 state 与实际回读核实。搬运用 transport、pickup、target 和 exit，补能用 charge、target 和 exit。车型要求可传 model，预计载荷为 weight_kg。指定车用 robot，不指定时交由调度分配。
 
+### 变更、待命与历史
+
+任务类型 return 为明确目的站的空载返程。standby 到指定普通站后保留车辆和站点，wait_s 取 0 至 86400 秒，缺省 0 表示人工结束。原地待命核对位置、控制权、空载及队列，不虚构移动报文或发送时刻。计时结束和人工结束均重新核对实车状态。
+
+操作仍发往 `/api/field/fleet/tasks`。读取当前单据后提交 id、operation、map_id、revision 和 confirm=true。已授权任务还须原 robot 和 grant。revision 为该任务修订号，随状态变化递增，旧表单须刷新。
+
+| operation | 参数与结果 |
+|---|---|
+| expedite | 将排队任务提至紧急队列。不能抢走已授予的路权 |
+| replace | target 为另一个 LM。仅空载类任务，原始单号重复提交时返回当前记录 |
+| reassign | new_robot 为已纳入、能力匹配的其他车。未取货的普通排队搬运可调车。交接和已授权的作业段禁止强制转派 |
+| finish_standby | 仅在 standby 阶段有效，核实停车与空载后释放本次任务 |
+
+替换或转派空载在途单前，先 pause，等待状态为 paused。选择有后段的普通站 task_id，按 3068 截停，核实后段取消后才可 resume 至中间站。旧车终态、位置、停稳、空载和队列对账后才申请新授权。已在 holding 等待线的任务可核实后直接退役未下发路径。首次合法请求时间、发送记录和旧授权留在原单。
+
+`GET /api/field/fleet/history?limit=25` 按登记序号降序返回历史。下一页追加 before 返回值，末页为 null。可筛选 state，或用 id 精确查询单号、历次授权、货物确认和最近 500 条相关事件。查询无控制写入。见[订单复跑工具](../tools/robokit_order_trial.py)。
+
 ### 多工位与交接
 
 单车搬运可追加 `"additional":[{"pickup":"Q","target":"D"}]`，按顺序完成 1 至 15 对附加取卸后才驶离。取卸点为 AP，工位路径须倒入正出，进入与退出经过同一 LM。配置 prepoint 时必须与该 LM 相符。前置站、工艺高度、叉载、终态或停车证据不一致均保留占用。

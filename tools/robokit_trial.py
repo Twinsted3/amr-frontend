@@ -212,6 +212,10 @@ class Trial:
         self.log = (self.folder / 'process.log').open('wb')
 
     def spawn(self, *args):
+        marker = None
+        if args[0] == 'console/sim/robokit_controller.py':
+            marker = self.folder / f'controller-{len(self.children)}.ready'
+            args = (*args, '--ready-file', marker)
         p = subprocess.Popen(
             [sys.executable, '-X', 'utf8', '-X', 'faulthandler', '-B', '-u', *map(str, args)],
             stdout=self.log,
@@ -219,6 +223,14 @@ class Trial:
             cwd=ROOT,
         )
         self.children.append(p)
+        if marker is not None:
+
+            def bound():
+                if p.poll() is not None:
+                    raise RuntimeError(f'controller {p.pid} did not bind, see process.log')
+                return marker.exists() and marker.read_text(encoding='ascii').strip() == str(p.pid)
+
+            wait(bound, 30)
         return p
 
     def api(self, path, body=None):

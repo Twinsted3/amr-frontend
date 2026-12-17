@@ -7,6 +7,7 @@ from field.robokit_evidence import require
 class Roads:
     def __init__(self, geo, doc, raster):
         self.raster = raster
+        self.stations = geo['stations']
         self.edges = {(e['from'], e['to']): e for e in geo['edges']}
         require(len(self.edges) == len(geo['edges']), '路线重名')
         self.outgoing = {s: [] for s in geo['stations']}
@@ -29,6 +30,16 @@ class Roads:
 
     def held(self, job):
         legs = job['legs']
+        if job.get('local_standby'):
+            require(
+                job['kind'] == 'standby'
+                and not legs
+                and not job['segments']
+                and job['goals'] == [job['start']]
+                and job['start'] in self.transit,
+                '待命授权异常',
+            )
+            return self.raster([{'points': [self.stations[job['start']]]}])
         require(len(legs) == len(job['goals']) and 0 <= job['leg'] < len(legs), '缺少授权路径')
         current = legs[job['leg']]
         require(

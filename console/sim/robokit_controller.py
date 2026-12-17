@@ -574,9 +574,11 @@ class Station:
         self.stop = threading.Event()
         try:
             for port in (19204, 19205, 19206, 19207, 19210, 19213, 19301):
-                s = LoopbackServer(
-                    ('127.0.0.1', base + port - 19204), ScanHandler if port == 19213 else Handler
-                )
+                here = ('127.0.0.1', base + port - 19204)
+                try:
+                    s = LoopbackServer(here, ScanHandler if port == 19213 else Handler)
+                except OSError as exc:
+                    raise OSError(exc.errno, f'V{number} cannot listen at {here} for {port}: {exc}') from exc
                 s.daemon_threads = True
                 s.peer, s.stop, s.channel, s.version = self.peer, self.stop, port, version
                 s.timeout = 0.15
@@ -636,6 +638,7 @@ if __name__ == '__main__':
     parser.add_argument('--inventory', help='独立模拟货架，JSON 为站点到唯一 RFID 正整数的映射')
     parser.add_argument('--motion-log', help='控制器运动、作业、充电和终态记录')
     parser.add_argument('--state-dir', help='控制器独立恢复目录，禁止与调度库共用')
+    parser.add_argument('--ready-file', help='监听全部建立后，在新文件内写入进程号')
     parser.add_argument('--forget-history', action='store_true', help='重启时清空任务记录，保留地图、位置和货态')
     parser.add_argument('--kinematic', action='store_true', help='采用限速、加减速及参考叉高速度')
     args = parser.parse_args()
@@ -681,6 +684,9 @@ if __name__ == '__main__':
     ]
     if rack:
         rack.verify([station.peer for station in peers])
+    if args.ready_file:
+        with open(args.ready_file, 'x', encoding='ascii') as marker:
+            print(os.getpid(), file=marker)
     print(f'{len(peers)} controllers ready on loopback', flush=True)
     try:
         threading.Event().wait()
