@@ -16,7 +16,7 @@ from field.operations import TASK_ID
 from field.task_records import TABLES as CAS_TABLES, UUID as CAS_UUID
 from field.robokit_roads import CellMask, Roads, RoadOperations
 from field.robokit_recovery import Recovery, missing_suffix
-from field.robokit_orders import OrderOperations, EMPTY
+from field.robokit_orders import OrderOperations, EMPTY, public_order
 from field.robokit_cargo import CargoOperations, cargo_leg, needs_load, phases, selected_vehicle
 from field.robokit_tcp import Rejected
 from field import robokit_forks as forks
@@ -2135,7 +2135,7 @@ class RoboKitFleet(
                 path_pending=self.closure_pending,
                 deferred_path=self.deferred_path,
                 path_names=list(self.edge_names) if self.mid and self.routing_graph() else [],
-                tasks=jobs,
+                tasks=[public_order(j) for j in jobs],
                 stations=list(self.geometry['stations']) if self.mid else [],
                 capabilities=dict(
                     apply_map=bool(can),

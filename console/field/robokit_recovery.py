@@ -29,7 +29,14 @@ class Recovery(PreviousCargo):
         if j['kind'] == 'transport' and phases(j)[j['leg']] == 'exit':
             require_dropoff(j)
         if needs_load(j):
-            require(j.get('custody', {}).get('holder') == u.name, '保留原授权，带货归属不符')
+            custody = j.get('custody') or {}
+            require(
+                custody.get('state') in ('aboard', 'dropoff_pending')
+                and j.get('grant')
+                and custody.get('grant') == j['grant']
+                and custody.get('holder') == custody.get('vehicle') == u.name,
+                '保留原授权，带货归属不符',
+            )
         return self.stopped_readings(j, u, p, states)['fork_height']
 
     def stopped_readings(self, j, u, p, states, *, completed=False):

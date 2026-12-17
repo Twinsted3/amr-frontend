@@ -15,6 +15,14 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec='milliseconds')
 
 
+def public_order(job):
+    """Hide an unverified holder from older ledgers without rewriting their evidence."""
+    custody = job.get('custody')
+    if custody and custody.get('state') in ('pickup_pending', 'mismatch') and custody.get('holder') is not None:
+        return dict(job, custody=dict(custody, holder=None))
+    return job
+
+
 class OrderOperations:
     def history(self, query):
         require(
@@ -40,7 +48,7 @@ class OrderOperations:
         sql = 'SELECT seq,body FROM rk_jobs' + (' WHERE ' + ' AND '.join(clauses) if clauses else '')
         with self.dispatch.lock:
             rows = self.db.execute(sql + ' ORDER BY seq DESC LIMIT ?', (*values, limit + 1)).fetchall()
-            jobs = [dict(seq=seq, **json.loads(data)) for seq, data in rows[:limit]]
+            jobs = [public_order(dict(seq=seq, **json.loads(data))) for seq, data in rows[:limit]]
             result = dict(jobs=jobs, before=jobs[-1]['seq'] if len(rows) > limit else None)
             if 'id' in params and jobs:
                 job = jobs[0]

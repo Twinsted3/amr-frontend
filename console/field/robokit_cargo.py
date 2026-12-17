@@ -61,7 +61,8 @@ def cargo_leg(j, segments):
             state='pickup_pending',
             station=j['goals'][j['leg']],
             vehicle=j['vehicle'],
-            holder=j['goals'][j['leg']],
+            # The pickup address is a reservation, not evidence of a pallet.
+            holder=None,
             round=j.get('rounds_done', 0) + 1,
             tag=j.get('exchange', {}).get('tag'),
             grant=j['grant'],
@@ -289,7 +290,7 @@ class CargoOperations(ProfiledDocks):
             tags = u.wire.call(1015).get('rfids')
             evidence.update(tag=transfer['tag'], observed=tags)
             if not tag_matches(tags, [transfer['tag']] if loaded else []):
-                j['custody'] = dict(evidence, state='mismatch', holder=u.name if loaded else station)
+                j['custody'] = dict(evidence, state='mismatch', holder=None)
                 raise ValueError('交接货物标签不一致，禁止放行')
             if stage in ('pickup', 'dropoff'):
                 evidence['detection'] = self.bin_state(u, station, not loaded)

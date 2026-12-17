@@ -224,6 +224,7 @@ def run(folder, key, index):
         elif key == 'wrong-tag':
             time.sleep(0.5)
             assert result['custody']['observed'] == [1001] and result['custody']['state'] == 'mismatch'
+            assert result['custody']['holder'] is None
             assert (
                 result['state'] == 'unknown'
                 and result['vehicle'] == 'V1'

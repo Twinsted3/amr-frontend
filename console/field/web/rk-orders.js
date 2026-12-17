@@ -56,12 +56,25 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(j.spec.work?.repeats>1&&!j.finish_cycle&&['paused','executing','checking'].includes(j.state))op.push('finish_cycle');
     return op;
   };
+  function cargoDetail(j){
+    const c=j.custody, loc=c.station||'待核对';
+    const round=j.spec.work?.repeats>1&&Number.isInteger(c.round)?'第 '+c.round+' 轮 · ':'';
+    if(c.state==='pickup_pending')return round+'取货点 '+loc+' · 取货未确认，货物归属待核对';
+    if(c.state==='mismatch'){
+      const read=Array.isArray(c.observed)?(c.observed.join(',')||'空'):'无有效读数';
+      return round+'RFID 不符 · 货物归属待核对 · 指定标签 '+(c.tag??'—')+' · 实读 '+read;
+    }
+    if(c.state==='dropoff_pending')return round+'卸货点 '+loc+' · 卸货未确认 · '+
+      (c.holder?'上次确认在 '+c.holder:'货物归属待核对');
+    if(!['aboard','at_station'].includes(c.state)||!c.holder)return round+'货物归属待核对';
+    // A legacy review stores two sample timestamps in observed, not tag IDs.
+    return round+'货物归属 '+c.holder+(c.tag!=null?' · RFID '+c.tag:'');
+  }
   function detail(j){
     const list=[j.road_hold&&getState()?.road_holds?.[j.vehicle]?.job!==j.id?'原车已核实清场':j.detail];
     if(getState()?.vehicles?.[j.vehicle]?.soft&&['executing','paused'].includes(j.state))
       list.push(j.state==='paused'?'软急停生效，请核实后复位':'软急停生效，须先暂停队列');
-    if(j.custody) list.push('货物归属 '+(j.custody.holder||'待核对')+
-      (j.custody.observed?.length?' · RFID '+j.custody.observed.join(','):''));
+    if(j.custody)list.push(cargoDetail(j));
     if(j.exchange)list.push('交接 '+j.exchange.source+' → '+j.exchange.station+' → '+j.exchange.receiver);
     if(j.gate&&j.leg===0)list.push('等待线 '+j.gate);
     if(j.cut&&j.state==='paused') list.push('继续至 '+j.cut.target+' 停稳后核对');
@@ -310,8 +323,8 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
         j.dock_reviews.map(v=>tr([v.vehicle,v.task_id,v.note])));
       if(j.legacy_review)html+='<h3>旧单货物复核</h3>'+table(['车辆','取货段号','复核依据'],
         [tr([j.legacy_review.vehicle,j.legacy_review.segment,j.legacy_review.note])]);
-      if(info.cargo.length)html+='<h3>取卸和驶离凭证</h3>'+table(['车辆','阶段','站点','货叉高度（m）','载荷（kg）','标签'],
-        info.cargo.map(c=>tr([c.vehicle,({pickup:'取货',legacy_load_review:'旧单复核',dropoff:'卸货',travel:'带货行驶',approach:'前置站',exit:'空载驶离'})[c.stage]||c.stage,c.station,c.height,c.mass,c.tag])));
+      if(info.cargo.length)html+='<h3>取卸和驶离凭证</h3>'+table(['轮次','车辆','阶段','站点','货叉高度（m）','载荷（kg）','标签'],
+        info.cargo.map(c=>tr([c.round??'—',c.vehicle,({pickup:'取货',legacy_load_review:'旧单复核',dropoff:'卸货',travel:'带货行驶',approach:'前置站',exit:'空载驶离'})[c.stage]||c.stage,c.station,c.height,c.mass,c.tag])));
       html+='<h3>最新事件</h3>'+table(['时间','车辆','状态','记录'],
         info.events.map(r=>tr([formatTime(r.at),r.vehicle,labels[r.event]||r.event,r.detail])));
       setMarkup($('rk-trace'),html);

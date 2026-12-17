@@ -219,6 +219,44 @@ class SiteTests(unittest.TestCase):
             self.op('device', **data)
         self.assertTrue(self.op('device', **dict(data, ticket='new-output'))['confirmed'])
 
+    def test_pickup_address_is_not_cargo_evidence(self):
+        self.start(speed=1)
+        self.provision()
+        self.submit(dict(id='test', type='transport', pickup='P', target='D', exit='B1'))
+        job = self.task('executing')
+        history = self.site.history({'id': ['test']})
+        self.assertEqual(history['cargo'], [])
+        for current in (job, history['jobs'][0]):
+            custody = current['custody']
+            self.assertEqual((custody['state'], custody['station']), ('pickup_pending', 'P'))
+            self.assertIsNone(custody['holder'])
+            self.assertEqual(custody['grant'], job['grant'])
+
+    def test_older_unconfirmed_holder_is_not_a_receipt(self):
+        from field.robokit_orders import public_order
+
+        for status, holder in [('pickup_pending', 'P'), ('mismatch', 'V1')]:
+            source = dict(custody=dict(state=status, holder=holder, vehicle='V1', station='P', round=2))
+            view = public_order(source)
+            self.assertEqual(view['custody'], dict(source['custody'], holder=None))
+            self.assertEqual(source['custody']['holder'], holder)
+        for status, holder in [('aboard', 'V1'), ('dropoff_pending', 'V1'), ('at_station', 'D')]:
+            job = dict(custody=dict(state=status, holder=holder))
+            self.assertEqual(public_order(job)['custody']['holder'], holder)
+
+    def test_loaded_resume_rejects_unverified_or_unrelated_custody(self):
+        self.start()
+        controller = self.site.units['V1']
+        job = dict(kind='transport', grant='original', leg=1, phases=['pickup', 'dropoff', 'exit'])
+        proof = dict(state='aboard', grant='original', holder='V1', vehicle='V1')
+        for change in (
+            dict(state='pickup_pending'), dict(state='mismatch'), dict(state='at_station'),
+            dict(grant='different'), dict(holder='V2'), dict(vehicle='V2'), dict(state=None),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, '带货归属不符'):
+                self.site.resume_evidence(dict(job, custody=dict(proof, **change)), controller, {}, [])
+        self.assertEqual(self.peer.calls[3002], 0)
+
     def test_cargo_typed_tags_and_reservation(self):
         from field.robokit_cargo import tag_matches
 
