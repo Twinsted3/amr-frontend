@@ -772,6 +772,7 @@ if __name__ == '__main__':
     parser.add_argument('--raw-index-reply', type=int, help='隔离样例对 1780 约定的响应编号，非官方编号')
     parser.add_argument('--inventory', help='独立模拟货架，JSON 为站点到唯一 RFID 正整数的映射')
     parser.add_argument('--motion-log', help='控制器运动、作业、充电和终态记录')
+    parser.add_argument('--track-dir', help='长稳专用，位置样本分车存储，运动事件仍记入 motion-log')
     parser.add_argument('--disturb', action='append', default=[], metavar='V1=empty-lock', help='单车在途故障')
     parser.add_argument('--state-dir', help='控制器独立恢复目录，禁止与调度库共用')
     parser.add_argument('--manual-parking', help='单车停机检修演练，恢复时从已取消的路中位置人工移回普通站')
@@ -783,6 +784,8 @@ if __name__ == '__main__':
         '--stored-map', action='append', default=[], metavar='V2=sample.smap', help='在指定模拟车预存独立 SMAP 文件，不激活'
     )
     args = parser.parse_args()
+    if args.track_dir and (not args.motion_log or not os.path.isdir(args.track_dir)):
+        parser.error('分车轨迹需要 motion-log 和独立的试验目录')
     try:
         disturbances = incidents(args.disturb)
     except ValueError as exc:
@@ -839,6 +842,10 @@ if __name__ == '__main__':
         peer.spatial_maps = args.spatial_maps
         peer.raw_index_reply = args.raw_index_reply
         peer.motion_log = motions
+        if args.track_dir:
+            number = int(peer.identity['vehicle_id'][1:])
+            peer.track_log = open(os.path.join(args.track_dir, f'V{number}.bin'), 'xb', buffering=0)
+            peer.track_log.write(struct.pack('<4sI', b'RKT1', number))
         peer.kinematic = args.kinematic
         peer.pallet_recognition = not args.without_recognition
         peer.faults.update(args.fault)

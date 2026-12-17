@@ -228,6 +228,7 @@ class RoboKitFleet(
                 self.write_job(j, 'sending', **changes)
         stamp = time.perf_counter_ns()
         for j, u, _ in batch:
+            j['leg_commit_ns'] = stamp
             if not j['leg'] and not j.get('commit_ns'):
                 j.update(commit_ns=stamp, command=j['segments'][0]['task_id'])
             self.busy.add(u.name)
@@ -833,6 +834,7 @@ class RoboKitFleet(
 
     def transmit(self, j, u):
         sent = False
+        reply_ns = None
         if not j.get('output_ns'):
             j['sender_ns'] = time.perf_counter_ns()
         try:
@@ -896,6 +898,7 @@ class RoboKitFleet(
                 u.wire.last_motion_ns = None
                 sent = True
                 u.wire.call(3066, {'move_task_list': j['segments']})
+                reply_ns = time.perf_counter_ns()
             state, reason = 'checking', '已应答，等待逐段回读'
         except Exception as e:
             state, reason = (
@@ -923,7 +926,9 @@ class RoboKitFleet(
                     'vehicle': u.name,
                     'task_id': j['segments'][0]['task_id'],
                     'sequence': u.wire.motion_sequence,
+                    'commit_ns': j.get('leg_commit_ns'),
                     'output_ns': u.wire.last_motion_ns,
+                    'reply_ns': reply_ns,
                 }
             )
         self.sent_results.put((j, state, reason, times))
@@ -980,6 +985,9 @@ class RoboKitFleet(
         if not tail or tail[0] in (5, 6):
             if not all(statuses(d).get(ids[last]) == states[last] for d in (p, report)):
                 raise AwaitPush('等待终态交叉核对')
+        sent = j.get('wire_sends')
+        if sent and sent[-1]['task_id'] == ids[0] and 'feedback_ns' not in sent[-1]:
+            sent[-1].update(feedback_ns=time.perf_counter_ns(), feedback_states=states)
         return states
 
     def reconcile(self, j, u):

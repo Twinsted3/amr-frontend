@@ -75,6 +75,40 @@ class EvidenceTests(unittest.TestCase):
             shortest_edges(geo, 'A', 'B', outgoing=roads.forward, transit=roads.transit), edges[2:]
         )
 
+    def test_compact_tracks_reject_wrong_vehicle_gaps_and_out_of_grant_movement(self):
+        from robokit_track_audit import Reader
+        import io
+        import struct
+
+        def reader(rows, number=1, tail=b''):
+            raw = (
+                struct.pack('<4sI', b'RKT1', number) + b''.join(struct.pack('<Qdd', *r) for r in rows) + tail
+            )
+            return Reader(io.BytesIO(raw), 1, (10, 'A'), [(20, 50, 'A', 'B')], {'A': (0, 0), 'B': (4, 0)})
+
+        valid = [(10, 0, 0), (20, 0, 0), (30, 2, 0), (50, 4, 0)]
+        r = reader(valid)
+        self.assertEqual(r.take(25)[-1], (25, 1.0, 0.0))
+        self.assertEqual(r.take(40), [(25, 1.0, 0.0), (30, 2.0, 0.0), (40, 3.0, 0.0)])
+        self.assertEqual(r.take(56)[-1], (56, 4.0, 0.0))
+        with self.assertRaisesRegex(ValueError, 'header'):
+            reader(valid, number=3)
+        with self.assertRaisesRegex(ValueError, 'partial'):
+            reader(valid, tail=b'a').take(90)
+        for item in [(30, 2, 0.5), (30, -0.001, 0), (30, 4.5, 0), (29, float('nan'), 0), (19, 0, 0)]:
+            with self.assertRaises(ValueError):
+                reader(valid[:2] + [item] + valid[-1:]).take(90)
+        with self.assertRaises(ValueError):
+            reader(valid + [(80, 3, 0)]).take(90)
+
+    def test_conflict_episode_merges_overlapping_periods_only_on_same_corridor(self):
+        from robokit_shift_audit import distinct, zone_id
+
+        self.assertEqual(distinct({1: [(0, 10), (2, 4), (9, 11), (12, 17)], 2: [(2, 6)]}), 3)
+        self.assertEqual(zone_id([['N3', 'M3']]), 3)
+        self.assertEqual(zone_id([['H6', 'J6']]), 1)
+        self.assertIsNone(zone_id([['P3', 'A4']]))
+
     def test_continuous_crossing_between_samples(self):
         first = [(1, -10, 0), (101, 10, 0)]
         across = [(1, 0, -10), (101, 0, 10)]

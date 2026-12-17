@@ -253,12 +253,33 @@ def audit(folder):
         for first, second in zip(rows, rows[1:]):
             require(first[1] <= second[0], f'overlap {first[2]} and {second[2]}')
     geometry = None
-    if options.get('motion_audit'):
+    if options.get('compact_tracks'):
+        from robokit_track_audit import review
+
+        geometry = review(folder)
+        require(not geometry['violations'], 'overlap found on compact tracks')
+    elif options.get('motion_audit'):
         from robokit_geometry import review
 
         geometry = review(folder)
         require(not geometry['violations'], 'overlap found by independent trajectory check')
+    extra = {}
+    if options.get('timing_revision') == 2 or options.get('compact_tracks'):
+        from robokit_shift_audit import audit_shift
+
+        require(
+            all(
+                j.get('wire_sends')
+                and all(
+                    w.get('feedback_ns') and w.get('commit_ns') and 'reply_ns' in w for w in j['wire_sends']
+                )
+                for j in jobs.values()
+            ),
+            'missing grant, wire output or vehicle feedback',
+        )
+        extra['shift'] = audit_shift(folder, jobs, received, batches, automatic)
     return dict(
+        **extra,
         elapsed=elapsed_report(folder, window, options, jobs, batches) if options.get('seconds') else None,
         verified_crossings=sum(len(r) for r in crossings.values()),
         geometry=geometry,

@@ -244,6 +244,7 @@ class Trial:
         self.children = []
         self.controller_args = []
         self.motion_audit = False
+        self.compact_tracks = False
         self.log = (self.folder / 'process.log').open('wb')
 
     def spawn(self, *args):
@@ -315,6 +316,9 @@ class Trial:
 
     def __enter__(self):
         try:
+            if self.compact_tracks:
+                (self.folder / 'tracks').mkdir()
+                self.motion_audit = True
             self.peers = [
                 self.spawn(
                     'console/sim/robokit_controller.py',
@@ -334,6 +338,7 @@ class Trial:
                     '--accept-log',
                     self.folder / f'accepted-{i}.jsonl',
                     *(['--motion-log', self.folder / f'motion-{i}.jsonl'] if self.motion_audit else []),
+                    *(['--track-dir', self.folder / 'tracks'] if self.compact_tracks else []),
                     *(['--drop-reply'] if self.drop else []),
                     *self.controller_args,
                 )

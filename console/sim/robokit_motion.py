@@ -3,6 +3,7 @@ from collections import deque
 import json
 import math
 import os
+import struct
 from pathlib import Path
 import threading
 import time
@@ -16,6 +17,8 @@ class Motion:
         self.cargo = None
         self.rack = None
         self.motion_log = None
+        self.track_log = None
+        self.charge_start = None
         self.state_file = None
         self.last_trace = 0.0
         self.kinematic = False
@@ -157,11 +160,23 @@ class Motion:
         if event == 'sample' and ts - self.last_trace < 0.075:
             return
         self.last_trace = ts
+        stamp = time.perf_counter_ns()
+        if self.track_log:
+            # Per-vehicle append-only records. Keep the same sampling cadence as the full JSON witness.
+            self.track_log.write(struct.pack('<Qdd', stamp, self.x, self.y))
+            if event == 'rpc-6005':
+                self.charge_start = self.soc if self.charging else None
+            if event == 'sample':
+                if self.charging and self.charge_start is not None and self.soc > self.charge_start:
+                    event = 'charge-increase'
+                    self.charge_start = None
+                else:
+                    return
         if not seg and self.queue:
             seg = self.queue[0]
         s = seg or {}
         row = dict(
-            ns=time.perf_counter_ns(),
+            ns=stamp,
             vehicle=self.identity['vehicle_id'],
             device=self.identity['id'],
             map=self.identity.get('current_map_md5'),

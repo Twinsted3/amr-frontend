@@ -9,6 +9,7 @@ import time
 from robokit_endurance import read_state
 from robokit_trial import Trial, process_sample, roster, holding_stations, layout
 from robokit_trial_audit import audit
+from robokit_shift_audit import census
 
 
 def write(folder, key, data):
@@ -58,13 +59,14 @@ def settings(t, args):
         if value != 0.85:
             t.controller_args += ['--initial-soc', f'V{i}={value}']
     t.motion_audit = args.motion_audit
+    t.compact_tracks = args.compact_tracks
     t.drain = args.drain
     t.charge_rate = args.charge_rate
     write(t.folder, 'config.json', cfg)
     write(
         t.folder,
         'options.json',
-        dict(vars(args), forecast=True, auto=True, drop=True, stream=True, levels=levels),
+        dict(vars(args), forecast=True, auto=True, drop=True, stream=True, levels=levels, timing_revision=2),
     )
     write(t.folder, 'layout.smap', layout(t.n, args.traffic))
 
@@ -161,6 +163,7 @@ def run(t, args):
                 raise
             finally:
                 write(t.folder, 'arrivals.json', arrivals)
+                write(t.folder, 'census.json', census(t.folder))
                 t.report()
     result = audit(t.folder)
     write(t.folder, 'independent.json', result)
@@ -180,6 +183,7 @@ if __name__ == '__main__':
     p.add_argument('--traffic', choices=('linked', 'shift', 'side', 'network'), default='shift')
     p.add_argument('--policy', choices=('classic', 'distance', 'balanced', 'adaptive'), default='adaptive')
     p.add_argument('--motion-audit', action='store_true')
+    p.add_argument('--compact-tracks', action='store_true', help='长稳按车记录二进制位置与 JSON 作业事件')
     p.add_argument('--burst', action='store_true')
     p.add_argument('--idle-forecast', action='store_true')
     p.add_argument('--no-detour', action='store_true')
