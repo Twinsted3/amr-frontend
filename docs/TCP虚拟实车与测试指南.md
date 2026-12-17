@@ -1,0 +1,133 @@
+# TCP 虚拟实车与测试指南
+
+此处用真实本机套接字和合成车辆验证完整服务。操作人员先按[README](../README.md)做首单。需要查找按钮、停机与处置步骤时用[手动操作指南](../手动操作指南.md)。需要读帧时对照[接口说明](系统接口与RoboKit对接说明.md)。下面命令在完整工程根目录运行。每轮使用独立目录，所有地址均为回环，勿接入现场。
+
+## 环境与隔离
+
+- 已用 Ubuntu 24.04、Python 3.12、Windows PowerShell 和 Edge 验证。回环服务、控制器、任务及几何核查工具依赖 Python 标准库和完整仓库中的共享模块。保留 `console`、`tools`、`dispatch_core` 和 `warehouse_dispatch_ws_20261104`，不需要启动 ROS 2 或机器人。运行 Git 来源对照或旧库升级另需 Git 和相应本地历史。自动 Edge 试验需在调用脚本的 Windows Python 环境中安装 Playwright 和 Microsoft Edge。
+- 服务由 `console/app.py --mode field` 启动。它向设备各端口建立连接。控制器进程通过 `console/sim/robokit_controller.py` 监听。每车独立维护设备标识、连接、锁、地图、位姿、在车任务和货叉。批量时每个控制器进程可承载多车，货架交接只在同一组支持库位的控制器内验证。不从订单库生成设备反馈。
+- 配置 `mode=loopback` 的地址固定为 127.0.0.1。第 i 辆的基端口为 `base + 100 × (i − 1)`，常规端口偏移为协议端口减 19204，推送偏移 97，扫描图片为基端口加 9。大规模试验先检查整个端口区间及 HTTP 端口。不同试验不要争用同组端口。跨端只转发浏览器访问的 HTTP 端口，控制器端口留在 Ubuntu。
+- 配置式车队的起点为[单车示例](../console/field/robokit-loopback.example.json)。启动器使用受控生成的隔离清单。底层服务器写操作需命令行授权、清单允许、设备配置和实时状态共同满足。每车 `features` 与 `interfaces` 分别表示业务功能和接口组，声明新协议不自动允许业务控制。控制器参数和服务器能力可有意不一致，用于拒绝试验。
+- 首次启动检查 `/api/health` 和 `/api/field/state` 的进程号、在线数、环境、锁归属、地图版本与未结单。进入页面、切换车辆或刷新本身不应取权或运动。原库用原运行目录重启，控制器保留原有检查点，不向旧库补写假终态。现场部署限制保持独立。
+
+## 联合场景复跑
+
+以下示例仅用于按脚本原样复跑。每组重新选一个不存在的目录。第一次先在 Ubuntu 终端启动并保持运行。例如工厂场景用以下命令。
+
+~~~bash
+python3 -B tools/robokit_local.py runtime/joint-plant --scenario plant --base 30604 --http 18982 --speed 5 --exercise-faults
+~~~
+
+在 Windows 建立到本次 Ubuntu 的本地 SSH 转发。把登录名和主机替换为本次虚拟机，保留窗口。确认 `http://127.0.0.1:18982/api/health` 的 pid 等于 Ubuntu 当前 `run-0001/ready.json` 的 **server**，不要使用启动器的 pid。另开 PowerShell，在同一完整版本的源码目录执行第二段。
+
+~~~powershell
+ssh -N -T -o ExitOnForwardFailure=yes -L 127.0.0.1:18982:127.0.0.1:18982 用户名@Ubuntu主机
+~~~
+
+~~~powershell
+$health = Invoke-RestMethod http://127.0.0.1:18982/api/health
+$health
+python -B tools/robokit_joint_browser.py runtime/ui-plant --stage plant --port 18982 --server-pid $health.pid
+~~~
+
+工厂用例有意在第五笔暂停时结束。按以下命令在 Ubuntu 另一终端停止并重启。停机确认后再执行下一行。核实新一代 ready.json 服务进程号已变化。
+
+~~~bash
+python3 -B tools/robokit_local.py runtime/joint-plant --stop
+python3 -B tools/robokit_local.py runtime/joint-plant --resume
+~~~
+
+~~~powershell
+$health = Invoke-RestMethod http://127.0.0.1:18982/api/health
+$health
+python -B tools/robokit_joint_browser.py runtime/ui-resume --stage resume --port 18982 --server-pid $health.pid
+~~~
+
+第二次完成后在 Ubuntu 停止，按运行库和控制器原始记录核查。检查全部 5 单成功、两代会话、15 批和 18 段完成，取卸各两次。关转发窗口前先确认本轮服务结束。
+
+~~~bash
+python3 -B tools/robokit_local.py runtime/joint-plant --stop
+python3 -B tools/robokit_joint_audit.py runtime/joint-plant
+~~~
+
+另两组沿用同样的启动、端口转发、进程核对、浏览器、停止与核查顺序，每组均带 `--exercise-faults`。这些速度用于缩短虚拟车测试时间。只对上述标准流程使用 joint_audit，个人手动改变订单、重启次数或场景后用 `tools/robokit_database.py 目录/runtime.db` 查看实际账目。
+
+| 新目录 | scenario 和浏览器 stage | base / http / speed | 期望 |
+|---|---|---|---|
+| runtime/joint-blank | blank | 30204 / 18981 / 5 | 一次启动。无图起步，建站、载图、定位、往返，2 批 2 段 |
+| runtime/joint-fleet | fleet | 31004 / 18983 / 10 | 一次启动。4 车 5 单、15 批 36 段，核对失权、互斥、标签交接、多工位、充电与离桩 |
+
+## 模块验证和反例
+
+从仓库根为每组创建一个全新的工作区。不要用 Python 的 `-O` 优化参数，测试程序使用断言核对本地结果。Ubuntu Bash 中先执行下列两行，后续命令共用这个新目录，但每个子目录只运行一次。
+
+~~~bash
+mkdir -p runtime
+testroot=$(mktemp -d "$PWD/runtime/accept-XXXXXX")
+~~~
+
+| 验证目标 | 仓库内命令 | 判断方法 |
+|---|---|---|
+| 报文及缺失能力 | `python3 -B tools/robokit_protocol_trial.py "$testroot/protocol"` | 观察 current、legacy、对应负例，核对帧头、序号、原始请求和实际应答、推送、拒绝和设备状态 |
+| 辅助通道 | `python3 -B tools/robokit_maplog_trial.py "$testroot/maplog"` | 17002、旧版 UDP、三维附件、错误应答及拒绝路径。1780 应答号仍是样例 |
+| 地图切换 | `python3 -B tools/robokit_cutover_trial.py "$testroot/cutover"` | 四车和五车在途拒绝，部分拒载和重启后冻结，退回旧图后再上新版本 |
+| 任务变更 | `python3 -B tools/robokit_order_trial.py "$testroot/order"` | 排队、停稳、截停、替换、改派和带货拒绝 |
+| 取卸与交接 | `python3 -B tools/robokit_cargo_trial.py "$testroot/cargo"` | 原车、标签、库位与交接车一致，异常保留归属 |
+| 前移与识别 | `python3 -B tools/robokit_fork_trial.py "$testroot/fork"` | 量程、收回、定高、识别资源、暂停和重启 |
+| 工位 | `python3 -B tools/robokit_workcell_trial.py "$testroot/workcell"` 及 `python3 -B tools/robokit_workcell_queue.py "$testroot/queue"` | 接近、倒入、作业、正出和清场。出口未空、确认迟到时保留占用 |
+| 道路与多车 | `python3 -B tools/robokit_traffic_trial.py "$testroot/traffic"` 及 `python3 -B tools/robokit_incident_trial.py "$testroot/incident"` | 有解让行、无解停车、人工处理分列，检查叠加故障与旧连接反馈 |
+| 选车与策略 | `python3 -B tools/robokit_selection_trial.py "$testroot/selection"` | 比对四种策略、改策略、等待提级和车型能力 |
+| 暂停与恢复 | `python3 -B tools/robokit_recovery_trial.py "$testroot/recovery"`，另用新目录并加 `--holding` | 同一授权对账，等待线后段只有重审通过才可发送 |
+| 故障、急停和时钟 | 顺序运行 `python3 -B tools/robokit_fault_trial.py "$testroot/fault"`、`python3 -B tools/robokit_safety_trial.py "$testroot/safety"`、`python3 -B tools/robokit_clock_trial.py "$testroot/clock"` | 明确 NotFound、已拒绝、无应答分开处理。仅改变控制器样例时间，不改计算机时钟 |
+| 升级 | `python3 -B tools/robokit_upgrade_trial.py "$testroot/upgrade"` | 依赖本地 Git 的 ee7cdcc。创建独立旧库、在线备份后升级。旧取货历史缺失时仍暂停属于预期，其他组核实旧单和新单。Windows 可加 `--browser` |
+
+每项通过还需核对预期分支。故意丢失应答时，检查锁、原段号和终态，不把无响应自动视为失败或可重发。未知状态久留时先查 `process.log`、`http.jsonl`、`wire.jsonl`、`motion*.jsonl` 或对应摘要。日志文件按场景开启，压测默认不保存全部状态帧。控制器记录由试验端读取，服务器不读取它们。
+
+Windows 在干净 Git 工作树运行 `python -B tools/robokit_cas_suite.py runtime/ui-all --complete`。如另有获准且含 LM1、LM2 的参考 SMAP，在命令末加 `--reference "本地文件路径"`。该项只在独立场景使用原始参考文件，结果不影响默认开机地图。核对 summary.json 的源码版本、clean_version、每项 exit_code 及子目录，保留失败的首次输出。轻量编辑器使用 `python -B tools/sim_editor_browser.py runtime/editor`，仅该位图测试固定 Edge 2D 画布渲染路径。
+
+## 负载与补能复验
+
+所有场景使用受控本机虚拟车。每组先确认空闲端口和独立目录，记录代码提交、已有修改、操作系统、CPU 与内存。避免同时运行另一组性能负载。单车、两车、五车和二十车可先用第一组命令缩小规模。以下示例依赖上文的新建 `testroot`。
+
+~~~bash
+python3 -B tools/robokit_trial.py "$testroot/n5" --count 5 --auto --rounds 2 --drop --motion-audit
+python3 -B tools/robokit_trial_audit.py "$testroot/n5" > "$testroot/n5/independent.json"
+python3 -B tools/robokit_trial.py "$testroot/bypass" --count 100 --auto --rounds 2 --mixed --bypass --drop --motion-audit
+python3 -B tools/robokit_trial_audit.py "$testroot/bypass" > "$testroot/bypass/independent.json"
+python3 -B tools/robokit_energy_matrix.py "$testroot/energy" --count 100 --shapes scarce symmetric single offset --schemes nearest classic adaptive --trials 2 --seconds 55 --base 20004 --http 18902
+python3 -B tools/robokit_spare_trial.py "$testroot/alternates" --count 100
+~~~
+
+- 在 `--mixed` 原图上分别去掉 `--bypass`、换用 `--handoff`，或保留 `--bypass` 再加 `--shortest-only`。另测 `--traffic throat --auto --whole-route`、`--traffic network --auto`、`--traffic linked --auto --start-low`、`--traffic linked --auto --forecast --stream`、`--traffic junction --auto`，这些替换原先的 `--mixed --bypass --auto`，每次使用新目录。拓扑、可选等待站和到单方式均会影响结果。
+- 补能矩阵按同图、同初始电量、同速度与充电速率，2 秒时给每台车一笔普通任务。nearest 把每辆车固定给最近桩，classic 由原策略分配，adaptive 允许按可用桩数打破同电量平局。第二轮反序。主等待从统一触发时刻到首次实际电量增加。每车的接触、供电、增量、停供、物理脱离和驶离点都在 per-car.json。普通单可能因指定低电车全部超过 1 s，也须报告。
+- 可替代车辆对照中，每两辆有一辆初始低电。pinned 指定原车，available 不指定，under-rated 让备选车额定载重低于订单声明值。查每单计划、承诺、实际发送、接收和完成时间。额定不足的车即使空闲也不能接该单。
+
+同一台 Ubuntu 的固定时刻混合负载用以下命令，每档更换目录。驱动在服务正常时按计划入单，过期批次仍会保留。关闭入单窗口后等待清空，再离线审计。下面使用 Bash。不中途改源码、重启机器或暂停虚拟机。
+
+~~~bash
+seconds=3600
+out="$testroot/shift-$seconds"
+python3 -B -u tools/robokit_shift.py "$out" --count 100 --speed 1.5 --drain 0.003 --seconds "$seconds" \
+  --base 20004 --http 18671 --period 72 --charge-rate .12 --seed 263 --warm 5 \
+  --idle-forecast --compact-tracks > "$out.log" 2>&1 &
+driver=$!
+python3 -B tools/robokit_resources.py "$out-host.jsonl" --pid "$driver" --folder "$out" &
+sampler=$!
+wait "$driver"
+driver_status=$?
+wait "$sampler"
+sampler_status=$?
+echo "driver=$driver_status sampler=$sampler_status"
+python3 -B tools/robokit_resources.py "$out-host.jsonl" --folder "$out" > "$out-host.json"
+~~~
+
+1. 先检查两个退出码都是 0。另一个终端用 `tail -n 2 运行目录/samples.jsonl` 看在线数、最老未结单、保护原因和等待。正常结束后查 window.json、arrivals.json、census.json、independent.json 与同级资源文件。运行失败先保留 failure.json、原库、进程日志、未结授权和实际到单，未跑完的样本单列。
+2. 同版本 1 h 完整核查后再以 28,800 秒做 8 h。后续 24 h、72 h 分档使用真实经过时间。固定计划按 4 车分组，首批齐发，后续错峰。速度和电池耗用均为测试设定，禁止用运动加速倍数换算长稳时长。
+3. 业务、自动补能和让行分账。对每笔单先查原始到达至实际 3066 成功写出，再看控制器接单和最终清场。客户端写完后才取时间，另一进程可能先入队，负差保留。跨机时间不可直接相减。到达等待线、另选车、有效绕行和清场分列。未结束、无输出和无冲突样本均须说明。
+4. 采样进程从 Linux 的 /proc 读取本次服务、控制器和驱动的 PID、CPU、驻留内存、线程和文件描述符，默认约 2 秒一次，约 10 秒统计本轮所属回环 TCP 套接字。CPU 统一除以可见逻辑核数，内存除以整机内存。网络速率取回环口，可能含本机其他通信。按角色和整机分别报告。几何审计使用采样位置、线性插值和给定圆盘，在直线试验图核对授权与运动。该模型不能标定实际货叉尺寸、制动、路面或现场载荷。
+
+## 运行库与故障处理
+
+- 目录自带的 demo.json 和 run-*/ready.json 对应同一部署。先确认运行目录、服务与设备进程、在线车辆和地图，再读取原库。禁止仅删除锁文件强制接管。故障注入只对明确启动的独立虚拟控制器生效。
+- 工作库用 SQLite 的在线备份机制取得一致快照。运行中不能只复制主库，配套保存车辆检查点、工位状态和地图。普通升级演练由专用工具在新目录做，回退时停止新版本，按版本恢复匹配的整套旧状态。新版本已经发出过车辆操作时，要先按原段核实实际状态，不能用旧账覆盖后续执行。
+- 发生拒绝、无应答或异常状态时，按业务号、车号、图版、授权号、段号和协议序号串联请求、执行与反馈。确认应用错误码、控制权、载态和路权。对仍有疑问的订单保留原占用。需要人工处置的入口和证据见[接口说明](系统接口与RoboKit对接说明.md)。

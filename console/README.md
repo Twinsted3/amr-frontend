@@ -1,5 +1,13 @@
 # AMR 调度控制台
 
+## 当前完整服务入口
+
+按[首单指南](../README.md)启动回环虚拟车和原 CAS。车队业务走 `app.py --mode field`、[车队调度](field/robokit_fleet.py)和[协议客户端](field/robokit_tcp.py)。[独立控制器](sim/robokit_controller.py)通过 TCP 收取请求。页面、指令、车辆能力及恢复条件见[接口说明](../docs/系统接口与RoboKit对接说明.md)。
+
+- 日常在仓库根执行 `python3 -B tools/robokit_local.py runtime/plant-01 --scenario plant`，默认浏览器地址为 `http://127.0.0.1:18461`。新建目录用于初次启动。原库按原目录 `--resume`，结束用 Ctrl+C 或 `--stop`。切换场景不要复用同一库。
+- 链内定高与前移、工位、货架识别、充电、跨车交接和旧库复核分别校验能力、车况及证据。时钟回退、失权、错图或载态不明时保留相应限制。详见[独立虚拟车与试验](../docs/TCP虚拟实车与测试指南.md)。
+- 无配置的 field、轻量、Gazebo 仍可单独启动。下列日期段记录相应版本的入口。旧双车工具不作为本轮完整车队服务。
+
 ## 2026-12-17 · CAS 车辆页面与 RoboKit 操作
 
 `--robokit-config` 与离线实车使用同一份 `common/web/pages/vehicles.html`、`vehicle-debug.html` 及 CAS 样式。恢复左侧列表和分页、右侧基本与状态信息、原新增和编辑弹窗。车辆调试仍是“车辆控制”“自动充电”“车辆位置调整”三个标签。扫图和控制器地图列表在车辆控制内，进入页面不自动获取控制权。车队下单仍在 `/tasks/fleet`。旧固定 Lab 和 PairLab 仍为独立实验模式。

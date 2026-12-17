@@ -50,6 +50,7 @@ python3 -B tools/robokit_local.py runtime/plant-01 --resume
 | [手动操作指南](手动操作指南.md) | 四个 CAS 页面、车辆调试、复验顺序、重启和排查 |
 | [调度算法说明](调度算法说明.md) | 实际启用的评分、路径、占用、死锁和补能 |
 | [系统接口与 RoboKit 对接说明](docs/系统接口与RoboKit对接说明.md) | API、协议端口、能力、状态和失败语义 |
+| [TCP 虚拟实车与测试指南](docs/TCP虚拟实车与测试指南.md) | 联合复验、控制器试验、回归、百车采样与故障排查 |
 | [控制台说明](console/README.md) | common 公共存储与页面、field 配置车队、sim 控制器和仿真 |
 | [共享策略](dispatch_core/) · [ROS 工作区](warehouse_dispatch_ws_20261104/README.md) | 无 ROS 的共享规则、路网与交通策略、轻量及 Gazebo 专项 |
 | [复跑工具](tools/) · [工程约定](AGENTS.md) | 试验程序和开发边界。原 CAS 参考保留在 `cas_recovery/` |
