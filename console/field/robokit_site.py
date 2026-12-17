@@ -341,6 +341,7 @@ class Commissioning(Registry, DeviceOperations):
                     job TEXT, event TEXT, detail TEXT);
                 CREATE TABLE IF NOT EXISTS rk_device_ops(ticket TEXT PRIMARY KEY,vehicle TEXT,action TEXT,
                     api INTEGER,at REAL,detail TEXT,state TEXT DEFAULT 'pending',sequence INTEGER);
+                CREATE TABLE IF NOT EXISTS rk_redo(original TEXT PRIMARY KEY, successor TEXT NOT NULL UNIQUE);
                 CREATE TABLE IF NOT EXISTS rk_jobs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE,
                     state TEXT, priority INTEGER, body TEXT);
                 CREATE TABLE IF NOT EXISTS rk_intents(
@@ -645,7 +646,7 @@ class Commissioning(Registry, DeviceOperations):
             if not (
                 u.owned(p.get('current_lock'))
                 and stationary(p)
-                and (op!='cancel_debug' or p.get('task_status')==6)
+                and (op != 'cancel_debug' or p.get('task_status') == 6)
                 and (soft is None or p.get('soft_emc') is soft)
             ):
                 seen = None
@@ -711,10 +712,13 @@ class Commissioning(Registry, DeviceOperations):
                 )
             require(self.writable, '部署为只读')
             if op == 'acquire':
-                p = u.observe()
                 require(call(1060).get('locked') is False, '已有控制方，不自动抢占')
+                u.wire.begin_session()
+                u.identify()
+                p = u.observe()
                 require(stationary(p) and stationary(call(1005)), '车辆未停稳')
                 require(self.can_acquire(u, call(1110)), '存在未核对的在车任务')
+                require(call(1060).get('locked') is False, '核对期间出现其他控制方')
                 self.event(name, op)
                 call(4005, {'nick_name': u.nick})
                 require(u.owned(call(1060)), '获取控制权未确认')
@@ -863,11 +867,10 @@ class Commissioning(Registry, DeviceOperations):
                 require(nav.get('task_type') == 7 and nav.get('task_status') == 2, '当前没有调试运动')
                 self.event(name, op)
                 call(3003)
-                result=call(1020)
-                require(result.get('task_type')==7 and result.get('task_status')==6,
-                        '调试终态未确认，禁止重新下发')
-                stopped=self.stop_feedback(u,op)
-                require(stopped['confirmed'],'调试已取消，等待停稳和控制权复核')
+                result = call(1020)
+                require(result.get('task_type') == 7 and result.get('task_status') == 6, '调试终态未确认，禁止重新下发')
+                stopped = self.stop_feedback(u, op)
+                require(stopped['confirmed'], '调试已取消，等待停稳和控制权复核')
                 u.debug = None
                 return dict(result, **stopped)
             if op in ('translate', 'rotate', 'arc'):

@@ -1,0 +1,183 @@
+"""Explicit, evidence-gated recovery according to the task ID rules in §3.2."""
+import json
+import time
+
+from field.robokit_evidence import require, statuses, load_matches, stationary
+from field.robokit_tcp import Rejected
+from field.site_operations import finite
+
+
+def missing_suffix(segments, observed):
+    ids = [s['task_id'] for s in segments]
+    require(set(ids) == set(observed) and len(ids) == len(observed), '1110 未完整返回指定段，保留原占用')
+    codes = [observed[x] for x in ids]
+    if 404 not in codes:
+        return None
+    first = codes.index(404)
+    require(
+        codes[:first] == [4] * first and codes[first:] == [404] * (len(ids) - first), '404 并非连续的未找到后段，保持冻结'
+    )
+    return first
+
+
+class Recovery:
+    def recovery_context(self, j, body):
+        require(
+            body.get('confirm') is True
+            and type(body.get('map_id')) is int
+            and body['map_id'] == self.mid == j['map_id']
+            and body.get('grant') == j.get('grant')
+            and j.get('grant')
+            and j.get('vehicle')
+            and j['vehicle'] == body.get('robot'),
+            '请按原车、图版与授权确认',
+        )
+        require(
+            self.can_run()
+            and not self.busy
+            and self.supports('redispatch', j['vehicle'])
+            and self.roster[j['vehicle']]['enabled'],
+            '未授权恢复、仍在发送或系统冻结',
+        )
+        require(
+            j['kind'] == 'move'
+            and not any(j.get(k) for k in ('cut', 'gate', 'clearance', 'change', 'power'))
+            and j['leg'] == 0
+            and len(j['legs']) == 1
+            and all(not s.get('operation') for s in j['segments']),
+            '仅支持普通空载移动，带作业、交接或截停的任务须单独核实',
+        )
+        with self.dispatch.lock:
+            intent = self.db.execute(
+                'SELECT segments FROM rk_intents WHERE grant_id=? AND leg=? AND job=? AND vehicle=? AND map_id=?',
+                (j['grant'], j['leg'], j['id'], j['vehicle'], self.mid),
+            ).fetchone()
+        require(intent and json.loads(intent[0]) == j['segments'], '原发送意图、授权或段号不一致')
+        u = self.units[j['vehicle']]
+        require(not self.qualified(u.name, j['spec']), '车型或能力已变化')
+        return u
+
+    def recovery_pose(self, u, at):
+        p = u.guard()
+        self.verify_map(u, p)
+        self.verify_active(u)
+        self.verify_roads(u)
+        pose = u.wire.call(1004)
+        require(
+            at in self.roads().transit
+            and self.at(p, at)
+            and self.at(pose, at)
+            and finite(pose.get('confidence'))
+            and 0.8 <= pose['confidence'] <= 1,
+            '尚未核实原车当前所处停车点',
+        )
+        require(load_matches(p.get('fork')) and load_matches(u.wire.call(1028)), '未核实空载')
+        return p
+
+    def retryable(self, u, j, idx):
+        ids = [s['task_id'] for s in j['segments']]
+        p = self.recovery_pose(u, j['segments'][idx]['source_id'])
+        require(p['battery_level'] >= j['reserve_soc'], '恢复前电量不足')
+        require(self.roads().held(j), '原路权不可用')
+        others = self.open_jobs()
+        require(sum(other.get('vehicle') == u.name for other in others) == 1, '原车授权冲突')
+        # Only for exclusion revalidation. The stored status remains unknown until the replay is durably recorded.
+        self.occupancy([dict(row, state='checking') if row['id'] == j['id'] else row for row in others])
+        summary = statuses(u.wire.call(1110))
+        queried = statuses(u.wire.call(1110, {'task_ids': ids}))
+        require(missing_suffix(j['segments'], queried) == idx, '未返回明确的连续 404，禁止重发')
+        for visible in (summary, statuses(p)):
+            require(
+                all(v in (4, 5, 6) for v in visible.values())
+                and not set(ids[idx:]).intersection(visible)
+                and (not idx or visible.get(ids[idx - 1]) == 4),
+                '推送、当前队列及指定段历史不一致',
+            )
+        require(
+            all(code not in (3, 4, 5, 6, 7) for code in j.get('progress', [])[idx:]), '后段曾暂停、结束或超时，禁止原号重发'
+        )
+        return p['create_on']
+
+    def resend(self, j, body):
+        u = self.recovery_context(j, body)
+        require(
+            j['state'] == 'unknown'
+            and j.get('missing')
+            and not j.get('cancel')
+            and not j.get('rejected_api')
+            and not j.get('replayed'),
+            '没有可核对的 404 后段或存在撤单、已拒绝、已重发记录',
+        )
+        idx = j['missing']['index']
+        suffix = j['segments'][idx:]
+        require(suffix and suffix[0]['task_id'] == body.get('task_id'), '首个未找到段已变化')
+        with u.serial:
+            first = self.retryable(u, j, idx)
+            count = u.wire.count
+            require(u.wire.wait_sample(count, time.monotonic() + 0.6), '等待另一帧停车证据')
+            second = self.retryable(u, j, idx)
+            require(first != second, '没有更新的停车证据')
+            attempt = dict(
+                at_ns=time.perf_counter_ns(),
+                ids=[s['task_id'] for s in suffix],
+                index=idx,
+                first=first,
+                second=second,
+                prior_output=j.get('output_ns'),
+            )
+            self.save(j, 'checking', '原意图未找到，已登记同号后段重发', replayed=attempt, missing=None)
+            u.wire.last_motion_ns = None
+            try:
+                # The database commit can block. Check all conditions again before touching the wire.
+                self.retryable(u, j, idx)
+                u.wire.call(3066, {'move_task_list': suffix})
+                result, detail = 'checking', '同号后段已应答，等待逐段回读'
+            except (ValueError, OSError) as exc:
+                result, detail = 'unknown', str(exc)
+                if isinstance(exc, Rejected):
+                    j['rejected_api'] = exc.code
+            attempt.update(output_ns=u.wire.last_motion_ns, detail=detail)
+            if u.wire.last_motion_ns is not None:
+                attempt['sequence'] = u.wire.motion_sequence
+                if not j.get('output_ns'):
+                    j['output_ns'] = u.wire.last_motion_ns
+            self.save(j, result, detail, replayed=attempt)
+            return j
+
+    def redo(self, body, received_ns):
+        key = body.get('id')
+        with self.dispatch.lock:
+            original = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (key,)).fetchone()
+            prior = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (body.get('new_id'),)).fetchone()
+        require(original, '原任务不存在')
+        j = json.loads(original[0])
+        require(
+            j['state'] in ('failed', 'cancelled')
+            and j.get('grant')
+            and body.get('new_id')
+            and body['new_id'] != key,
+            '只可使用新单号重做失败或已取消的原授权',
+        )
+        u = self.recovery_context(j, body)
+        link = dict(
+            id=j['id'], grant=j['grant'], state=j['state'], segments=[s['task_id'] for s in j['segments']]
+        )
+        if prior:
+            require(json.loads(prior[0]).get('redo_of') == link, '新单号已被占用')
+            return {'id': body['new_id'], 'duplicate': True}
+        require(not any(row.get('vehicle') == u.name for row in self.open_jobs()), '原车已有其他授权')
+        with u.serial:
+            point = u.observe().get('current_station')
+            require(point != j['spec']['target'], '已在目标站，无需重做')
+            self.recovery_pose(u, point)
+            observed = statuses(u.wire.call(1110, {'task_ids': link['segments']}))
+            require(
+                set(observed) == set(link['segments'])
+                and [observed[k] for k in link['segments']] == j.get('progress')
+                and all(s in (4, 5, 6) for s in observed.values())
+                and any(s in (5, 6) for s in observed.values()),
+                '原失败或取消终态未核实，禁止重做',
+            )
+        self.occupancy(self.open_jobs())
+        self.submit([dict(j['spec'], id=body['new_id'])], self.mid, received_ns, redo=link)
+        return {'id': body['new_id'], 'redo_of': link}

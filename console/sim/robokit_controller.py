@@ -15,9 +15,11 @@ from collections import deque
 
 if __package__:
     from .robokit_peer import Handler, Vehicle
+    from .robokit_motion import Motion
     from .robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token
 else:
     from robokit_peer import Handler, Vehicle
+    from robokit_motion import Motion
     from robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token
 
 
@@ -41,7 +43,7 @@ def trajectory(edge):
     return [(sample(i / 48, 'x'), sample(i / 48, 'y')) for i in range(1, 49)]
 
 
-class Controller(Vehicle):
+class Controller(Motion, Vehicle):
     def __init__(self, number, version, speed, drop_reply=False):
         super().__init__(speed, drop_reply)
         self.identity = {
@@ -84,6 +86,9 @@ class Controller(Vehicle):
         self.needs_location_confirmation = False
         self.scan_type = 0
         self.omit = set()
+        self.faults = set()
+        self.commands = {}
+        self.init_motion()
 
     def note_unlock(self):
         (host, port), name = self.owner
@@ -109,10 +114,19 @@ class Controller(Vehicle):
         now = time.monotonic()
         if self.height_target is not None and not any(self.emergency.values()):
             diff = self.height_target - self.fork['fork_height']
-            step = max(0, now - self.last) * 0.8
-            self.fork['fork_height'] += math.copysign(min(abs(diff), step), diff)
-            if abs(diff) <= step:
+            done = (
+                self.lift_step(self.height_target, max(0.0, now - self.last), self.load)
+                if self.kinematic
+                else None
+            )
+            if not self.kinematic:
+                step = max(0.0, now - self.last) * 0.8
+                self.fork['fork_height'] += math.copysign(min(abs(diff), step), diff)
+                if abs(diff) <= step:
+                    done = 0.0
+            if done is not None:
                 self.height_target = None
+                self.trace_motion('height-stable')
         if self.debug and not any(self.emergency.values()):
             duration = min(now - self.last, self.debug['left'])
             self.debug['left'] -= duration
@@ -131,59 +145,21 @@ class Controller(Vehicle):
             self.x += self.velocity * dt * math.cos(self.angle)
             self.y += self.velocity * dt * math.sin(self.angle)
             self.station = ''
-        speed = self.speed
-        if self.queue:
-            speed = min(speed, self.queue[0].get('max_speed', speed))
-        distance = speed * (now - self.last)
+        elapsed = max(0.0, now - self.last)
         self.last = now
-        while distance > 0 and self.moving() and not any(self.emergency.values()):
-            segment = self.queue[0]
-            key = segment['source_id'], segment['id']
-            if not self.track:
-                self.track.extend(self.tracks[key])
-            x, y = self.track[0]
-            length = math.hypot(x - self.x, y - self.y)
-            bearing = math.atan2(y - self.y, x - self.x)
-            self.angle = math.remainder(bearing + (math.pi if key in self.reverse else 0), math.tau)
-            self.equipment.distance += min(distance, length)
-            if distance < length:
-                self.x += distance * math.cos(bearing)
-                self.y += distance * math.sin(bearing)
-                self.station = ''
-                break
-            distance -= length
-            self.x, self.y = self.track.popleft()
-            self.station = ''
-            if self.track:
-                continue
-            self.station = segment['id']
-            self.finished = self.queue.pop(0)['task_id']
-            self.history[self.finished] = 4
-            if self.queue:
-                self.history[self.queue[0]['task_id']] = 2
-            if 'fork_mid_height' in segment and segment.get('operation') != 'ForkHeight':
-                self.fork['fork_height'] = segment['fork_mid_height']
-            self.soc = max(0, self.soc - self.drain)
-            op = segment.get('operation')
-            if op in ('ForkLoad', 'ForkUnload'):
-                self.operations.append((segment['task_id'], op))
-                self.load = op == 'ForkLoad'
-                if self.load:
-                    self.stock.discard(self.station)
-                else:
-                    self.stock.add(self.station)
-                self.fork.update(
-                    fork_height=segment['end_height'], fork_pressure_actual=250.0 if self.load else 0.0
-                )
-            self.attached = self.types[segment['id']] == 'ChargePoint'
+        self.advance(elapsed)
+        if self.charging or self.debug or self.height_target is not None or self.jog_until > now:
+            self.trace_motion('sample')
+            self.checkpoint()
 
     def station_rows(self):
         return self.stations
 
     def status(self):
         s = super().status()
-        if self.queue and self.moving():
-            s[1005]['vx'] = min(self.speed, self.queue[0].get('max_speed', self.speed))
+        if self.queue:
+            velocity = self.linear_speed if self.moving() else 0.0
+            s[1005].update(vx=velocity, is_stop=abs(velocity) < 1e-6)
         s[1300]['maps'] = list(self.maps)
         s[1007].update(
             battery_level=self.soc,
@@ -220,6 +196,26 @@ class Controller(Vehicle):
             return data
 
     def enqueue(self, moves):
+        if 'drop-before' in self.faults:
+            self.faults.remove('drop-before')
+            return None
+        if 'reject-once' in self.faults:
+            self.faults.remove('reject-once')
+            return dict(ret_code=40003)
+        if (
+            isinstance(moves, list)
+            and moves
+            and all(
+                isinstance(x, dict) and isinstance(x.get('task_id'), str) and x['task_id'] in self.history
+                for x in moves
+            )
+        ):
+            if all(
+                self.history[m['task_id']] in (1, 2, 3, 4) and self.commands.get(m['task_id']) == m
+                for m in moves
+            ):
+                return {'ret_code': 0}
+            return {'ret_code': 40003}
         if (
             not self.reloc_status
             or self.scanning
@@ -241,7 +237,17 @@ class Controller(Vehicle):
             return {'ret_code': 40001}
         start, seen, loaded = self.station, set(), self.load
         for m in moves:
-            if not isinstance(m, dict):
+            if not isinstance(m, dict) or set(m) - {
+                'id',
+                'source_id',
+                'task_id',
+                'operation',
+                'method',
+                'max_speed',
+                'fork_mid_height',
+                'start_height',
+                'end_height',
+            }:
                 return {'ret_code': 40001}
             target, uid = m.get('id'), m.get('task_id')
             if (
@@ -256,7 +262,7 @@ class Controller(Vehicle):
                 return {'ret_code': 40001}
             direction = 'backward' if (start, target) in self.reverse else 'forward'
             if m.get('method', direction) != direction or (
-                'max_speed' in m and not 0 < m['max_speed'] <= 1.5
+                'max_speed' in m and not (number(m['max_speed']) and 0 < m['max_speed'] <= 1.5)
             ):
                 return {'ret_code': 40001}
             height = m.get('operation') == 'ForkHeight'
@@ -277,11 +283,12 @@ class Controller(Vehicle):
             start = target
             seen.add(uid)
         self.track.clear()
-        if moves[0].get('operation') == 'ForkHeight':
-            self.height_target = moves[0]['fork_mid_height']
+        self.phase = None
         for m in moves:
+            self.commands[m['task_id']] = m.copy()
             self.history[m['task_id']] = 1 if self.queue else 2
             self.queue.append(m)
+        self.trace_motion('accepted')
         if self.audit:
             # Acceptance on the controller clock after validation and enqueue, even for a lost reply.
             record = dict(
@@ -290,6 +297,9 @@ class Controller(Vehicle):
                 ids=[m['task_id'] for m in moves],
             )
             print(json.dumps(record), file=self.audit, flush=True)
+        if 'fail-first' in self.faults:
+            self.faults.remove('fail-first')
+            self.fail_segment('injected-failure')
         if self.drop_reply:
             self.drop_reply = False
             return None
@@ -298,6 +308,22 @@ class Controller(Vehicle):
     def request(self, channel, op, data, address):
         if self.delay:
             time.sleep(self.delay)
+        with self.lock:
+            first = self.queue[0] if self.queue else None
+            result = self.dispatch(channel, op, data, address)
+            if (op in WRITES or channel != 19204 and op not in READS and op != 4011) and (
+                result is None or not isinstance(result, dict) or not result.get('ret_code')
+            ):
+                if op in (3001, 3067, 6004) or not self.queue:
+                    self.linear_speed = 0.0
+                if op == 3067:
+                    self.phase = None
+                    self.track.clear()
+                self.trace_motion('rpc-' + str(op), first if op in (3001, 3002, 3067, 3068) else None)
+                self.checkpoint(True)
+            return result
+
+    def dispatch(self, channel, op, data, address):
         with self.lock:
             self.tick()
             if op in READS or (op == 3059 and data == ['getDisablePath']):
@@ -536,10 +562,12 @@ class LoopbackServer(socketserver.ThreadingTCPServer):
 
 
 class Station:
-    def __init__(self, base, number=1, version=2, speed=1.0, drop_reply=False):
+    def __init__(self, base, number=1, version=2, speed=1.0, drop_reply=False, init_peer=None):
         if not 20000 <= base <= 65438 or not 0 < speed <= 20 or version not in (1, 2):
             raise ValueError('模拟车参数无效')
         self.peer = Controller(number, version, speed, drop_reply)
+        if init_peer:
+            init_peer(self.peer)
         self.servers = []
         self.stop = threading.Event()
         try:
@@ -579,6 +607,13 @@ if __name__ == '__main__':
     parser.add_argument('--speed', type=float, default=1.0)
     parser.add_argument('--charge-rate', type=float, default=0.12, help='模拟每秒电量增幅')
     parser.add_argument('--drop-reply', action='store_true')
+    parser.add_argument(
+        '--fault',
+        action='append',
+        choices=['drop-before', 'reject-once', 'fail-first', 'no-pallet', 'no-pressure', 'lose-suffix'],
+        default=[],
+        help='一次性故障，由虚拟控制器独立触发',
+    )
     parser.add_argument('--accept-log', help='独立记录本进程控制器接单时刻')
     parser.add_argument('--wire-log', help='按连接记录独立模拟器收到和发出的完整帧，仅用于隔离协议复核')
     parser.add_argument('--drain', type=float, default=0.001)
@@ -588,33 +623,48 @@ if __name__ == '__main__':
     parser.add_argument('--push-id', type=int, choices=(19301, 9301), default=19301)
     parser.add_argument('--draft', choices=('goods', 'shelf'), help='显式选取争议页候选，并指定 4356 的清除对象')
     parser.add_argument('--legacy-location', action='store_true', help='旧版定位等待 2003 确认')
+    parser.add_argument('--motion-log', help='控制器运动、作业、充电和终态记录')
+    parser.add_argument('--state-dir', help='控制器独立恢复目录，禁止与调度库共用')
+    parser.add_argument('--forget-history', action='store_true', help='重启时清空任务记录，保留地图、位置和货态')
+    parser.add_argument('--kinematic', action='store_true', help='采用限速、加减速及参考叉高速度')
     args = parser.parse_args()
+    if args.forget_history and not args.state_dir:
+        parser.error('丢历史试验需指定控制器恢复目录')
     if not 0 < args.drain <= 0.004:
         parser.error('模拟每段耗电量无效')
     if not 1 <= args.count <= 100:
         parser.error('车辆数须为 1 至 100')
     if not 0 < args.charge_rate <= 1:
         parser.error('模拟补能速率无效')
-    peers = [
-        Station(args.base + 100 * i, args.first + i, args.version, args.speed, args.drop_reply)
-        for i in range(args.count)
-    ]
     audit = open(args.accept_log, 'x', encoding='utf8') if args.accept_log else None
     trace = open(args.wire_log, 'x', encoding='utf8') if args.wire_log else None
-    for station in peers:
-        station.peer.trace_output = trace
+    motions = open(args.motion_log, 'x', encoding='utf8') if args.motion_log else None
+
+    def configure(peer):
+        peer.motion_log = motions
+        peer.kinematic = args.kinematic
+        peer.faults.update(args.fault)
+        peer.trace_output = trace
         if args.draft:
-            station.peer.unsupported.clear()
-            station.peer.shape_target = args.draft
-        station.peer.unsupported.update(args.without)
-        station.peer.omit.update(args.omit)
-        station.peer.push_id = args.push_id
-        station.peer.needs_location_confirmation = args.legacy_location
-        if args.start_low and int(station.peer.identity['vehicle_id'][1:]) % 4 == 3:
-            station.peer.soc = 0.18
-        station.peer.drain = args.drain
-        station.peer.audit = audit
-        station.peer.charge_rate = args.charge_rate
+            peer.unsupported.clear()
+            peer.shape_target = args.draft
+        peer.unsupported.update(args.without)
+        peer.omit.update(args.omit)
+        peer.push_id = args.push_id
+        peer.needs_location_confirmation = args.legacy_location
+        if args.start_low and int(peer.identity['vehicle_id'][1:]) % 4 == 3:
+            peer.soc = 0.18
+        peer.drain = args.drain
+        peer.audit = audit
+        peer.charge_rate = args.charge_rate
+        if args.state_dir:
+            peer.restore(args.state_dir, args.forget_history)
+            peer.checkpoint(True)
+
+    peers = [
+        Station(args.base + 100 * i, args.first + i, args.version, args.speed, args.drop_reply, configure)
+        for i in range(args.count)
+    ]
     print(f'{len(peers)} controllers ready on loopback', flush=True)
     try:
         threading.Event().wait()

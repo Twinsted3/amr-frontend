@@ -192,6 +192,7 @@ class Connection:
         self.control_endpoint = None
         self.sequence = 0
         self.last_motion_ns = None
+        self.motion_sequence = None
         self.scan_reader = None
         self.scan_active = False
         self.sample_lock = threading.Condition()
@@ -212,6 +213,30 @@ class Connection:
         self.log_count += 1
         self.log_bytes += len(payload)
         self.last_log = bytes(payload)
+
+    def retire_dead_channels(self):
+        """Check old sockets after push loss; a healthy lock must survive a push-only outage."""
+        with self.lock:
+            for port, sock in list(self.sockets.items()):
+                try:
+                    if not select.select([sock], [], [], 0)[0] or sock.recv(1, socket.MSG_PEEK):
+                        continue
+                except OSError:
+                    pass
+                if port == 19207:
+                    self.control_endpoint = None
+                self.sockets.pop(port).close()
+
+    def begin_session(self):
+        """Called only after 1060 confirms no owner. No new write is sent here."""
+        with self.lock:
+            if self.control_endpoint is None and not any(k in self.sockets for k in (19205, 19206, 19210)):
+                return
+            self.control_endpoint = None
+            self.scan_active = False
+            for sock in self.sockets.values():
+                sock.close()
+            self.sockets.clear()
 
     def call(self, kind, data=None, *, binary=None, compression=0):
         if (
@@ -239,6 +264,7 @@ class Connection:
                 self.exchange = (kind, self.sequence, time.perf_counter_ns())
                 if kind == 3066:
                     self.last_motion_ns = self.exchange[2]
+                    self.motion_sequence = self.sequence
                 deadline = time.monotonic() + (10 if large else 0.8)
                 while True:
                     reply = receive(
@@ -367,6 +393,7 @@ class Connection:
                     self.push_request = None
                     self.configured.clear()
                     self.error = str(exc)
+                self.retire_dead_channels()
                 self.stop.wait(0.25)
 
     def wait_sample(self, count, deadline):

@@ -1,0 +1,351 @@
+"""Fixture dynamics and restart state, wholly on the controller side of the socket."""
+from collections import deque
+import json
+import math
+import os
+from pathlib import Path
+import threading
+import time
+
+WRITE_LOCK = threading.Lock()
+
+
+class Motion:
+    def init_motion(self):
+        self.phase = None
+        self.cargo = None
+        self.displacements = 0
+        self.motion_log = None
+        self.state_file = None
+        self.last_trace = 0.0
+        self.kinematic = False
+        self.linear_speed = 0.0
+        self.last_saved = 0.0
+        self.power_at = 0
+        self.clock_offset = 0.0
+        self.fail_pickup = False
+        self.fork.update(forward_val=0.0, forward_in_place=True)
+        self.deleted_history = False
+
+    def checkpoint(self, force=False):
+        if not self.state_file:
+            return
+        now = time.monotonic()
+        if not force and now - self.last_saved < 0.20:
+            return
+        keys = (
+            'station',
+            'x',
+            'y',
+            'angle',
+            'reloc_status',
+            'loadmap_status',
+            'history',
+            'finished',
+            'queue',
+            'commands',
+            'operations',
+            'fork',
+            'load',
+            'soc',
+            'attached',
+            'charging',
+            'phase',
+            'cargo',
+            'emergency',
+            'alarms',
+            'blocked',
+            'height_target',
+            'scan_type',
+            'scanning',
+        )
+        data = {k: getattr(self, k) for k in keys}
+        record = dict(
+            schema=1,
+            identity=self.identity,
+            maps=self.maps,
+            stock=sorted(self.stock),
+            track=list(self.track),
+            state=data,
+            disabled=sorted(self.equipment.disabled),
+            push=self.equipment.persistent_push,
+            containers=self.equipment.containers,
+            recorded_ns=time.time_ns(),
+        )
+        temp = self.state_file.with_suffix('.tmp')
+        with temp.open('w', encoding='utf8') as dst:
+            json.dump(record, dst, allow_nan=False, separators=(',', ':'))
+            dst.flush()
+            os.fsync(dst.fileno())
+        temp.replace(self.state_file)
+        self.last_saved = now
+
+    def restore(self, folder, forget):
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        self.state_file = folder / (self.identity['vehicle_id'] + '.json')
+        if not self.state_file.exists():
+            if forget:
+                raise ValueError('丢历史重启需要原控制器状态')
+            return
+        state = json.loads(self.state_file.read_text(encoding='utf8'))
+        if state['schema'] != 1 or any(
+            state['identity'][k] != self.identity[k] for k in ('id', 'vehicle_id', 'model', 'version')
+        ):
+            raise ValueError('控制器状态与设备身份不符')
+        self.maps = state['maps']
+        name = state['identity']['current_map']
+        if name:
+            self.load_map(name)
+            if self.identity['current_map_md5'] != state['identity']['current_map_md5']:
+                raise ValueError('控制器保存的地图与版本不一致')
+        self.stock = set(state['stock'])
+        self.track = deque(state['track'])
+        self.equipment.disabled = set(state['disabled'])
+        self.push_options = self.equipment.persistent_push = state['push']
+        self.equipment.containers = state['containers']
+        for key in (
+            'station',
+            'x',
+            'y',
+            'angle',
+            'reloc_status',
+            'loadmap_status',
+            'history',
+            'finished',
+            'queue',
+            'commands',
+            'operations',
+            'fork',
+            'load',
+            'soc',
+            'attached',
+            'charging',
+            'phase',
+            'cargo',
+            'emergency',
+            'alarms',
+            'blocked',
+            'height_target',
+            'scan_type',
+            'scanning',
+        ):
+            setattr(self, key, state['state'][key])
+        # A reboot never resumes a motion or control connection by itself.
+        self.owner = None
+        self.height_target = None
+        self.jog_until = 0
+        self.last = time.monotonic()
+        self.scan_start = self.last
+        if forget:
+            self.history.clear()
+            self.commands.clear()
+            self.queue.clear()
+            self.track.clear()
+            self.finished = self.phase = None
+            self.deleted_history = True
+        elif self.queue:
+            self.history[self.queue[0]['task_id']] = 3
+        self.trace_motion('boot-forgot' if forget else 'boot-restored')
+
+    def trace_motion(self, event, seg=None):
+        if not self.motion_log:
+            return
+        ts = time.monotonic()
+        if event == 'sample' and ts - self.last_trace < 0.075:
+            return
+        self.last_trace = ts
+        if not seg and self.queue:
+            seg = self.queue[0]
+        s = seg or {}
+        row = dict(
+            ns=time.perf_counter_ns(),
+            vehicle=self.identity['vehicle_id'],
+            device=self.identity['id'],
+            map=self.identity.get('current_map_md5'),
+            event=event,
+            task_id=s.get('task_id'),
+            source=s.get('source_id'),
+            target=s.get('id'),
+            operation=s.get('operation'),
+            phase=(self.phase or {}).get('name'),
+            status=self.history.get(s.get('task_id')),
+            position=[round(self.x, 5), round(self.y, 5), round(self.angle, 6)],
+            station=self.station,
+            vx=round(self.linear_speed, 5),
+            height=round(self.fork['fork_height'], 5),
+            kg=self.fork.get('fork_pressure_actual'),
+            cargo=self.cargo,
+            soc=round(self.soc, 6),
+            contact=self.attached,
+            charging=self.charging,
+            queue=len(self.queue),
+        )
+        with WRITE_LOCK:
+            print(json.dumps(row, separators=(',', ':')), file=self.motion_log, flush=True)
+
+    def stage(self, name, seconds=0.0):
+        self.phase = dict(name=name, remaining=seconds)
+        self.trace_motion(name)
+
+    def lift_step(self, target, seconds, carrying):
+        delta = target - self.fork['fork_height']
+        # SFL-CDD20-Y nominal lift/lower rates (m/s) at loaded and empty endpoints.
+        rate = (0.115 if carrying else 0.170) if delta > 0 else (0.160 if carrying else 0.125)
+        scale = 1.0 if self.kinematic else max(1.0, self.speed / 1.5)
+        duration = abs(delta) / (rate * scale)
+        if seconds + 1e-10 < duration:
+            self.fork['fork_height'] += math.copysign(seconds * rate * scale, delta)
+            return None
+        self.fork['fork_height'] = target
+        return max(0.0, seconds - duration)
+
+    def fail_segment(self, reason):
+        self.linear_speed = 0.0
+        for idx, row in enumerate(self.queue):
+            self.finished = row['task_id']
+            self.history[self.finished] = 6 if idx else 5
+            self.trace_motion('cancel-tail' if idx else reason, row)
+        self.phase = None
+        self.track.clear()
+        self.queue.clear()
+        self.checkpoint(True)
+
+    def complete_segment(self):
+        segment = self.queue.pop(0)
+        self.finished = segment['task_id']
+        self.history[self.finished] = 4
+        self.soc = max(0.0, self.soc - self.drain)
+        self.attached = self.types[segment['id']] == 'ChargePoint'
+        self.trace_motion('completed', segment)
+        self.phase = None
+        if self.queue and 'lose-suffix' in self.faults:
+            self.faults.remove('lose-suffix')
+            for entry in self.queue:
+                self.history.pop(entry['task_id'])
+                self.commands.pop(entry['task_id'])
+            self.queue.clear()
+            self.trace_motion('forgot-suffix', segment)
+        if self.queue:
+            self.history[self.queue[0]['task_id']] = 2
+        else:
+            self.linear_speed = 0.0
+        self.checkpoint(True)
+
+    def drive(self, segment, dt):
+        key = segment['source_id'], segment['id']
+        reverse = key in self.reverse
+        vmax = min(self.speed, segment.get('max_speed', self.speed))
+        if self.kinematic:
+            vmax = min(vmax, 1.5 if self.load else 1.8)
+        if not self.track:
+            self.track.extend(self.tracks[key])
+            self.trace_motion('reverse' if reverse else 'forward')
+        while self.track and dt > 1e-9:
+            x, y = self.track[0]
+            dx, dy = x - self.x, y - self.y
+            length = math.hypot(dx, dy)
+            if length < 1e-9:
+                self.x, self.y = self.track.popleft()
+                continue
+            bearing = math.atan2(dy, dx)
+            self.angle = math.remainder(bearing + (math.pi if reverse else 0), math.tau)
+            velocity = vmax
+            step = dt
+            if self.kinematic:
+                # The acceleration and braking values are simulation inputs. Never use them as site data.
+                step = min(0.025, dt)
+                remaining = length + sum(math.dist(a, b) for a, b in zip(self.track, list(self.track)[1:]))
+                braking = math.sqrt(2 * 0.75 * remaining) if len(self.queue) == 1 else vmax
+                velocity = min(vmax, abs(self.linear_speed) + 0.55 * step, braking)
+            self.linear_speed = -velocity if reverse else velocity
+            travel = min(length, velocity * step)
+            self.equipment.distance += travel
+            dt = max(0.0, dt - travel / velocity)
+            self.station = ''
+            if self.attached:
+                self.attached = False
+                self.trace_motion('undocked')
+            if travel < length:
+                self.x += travel * dx / length
+                self.y += travel * dy / length
+            else:
+                self.x, self.y = self.track.popleft()
+        if self.track:
+            return None
+        self.station = segment['id']
+        return dt
+
+    def advance(self, dt):
+        if not self.queue:
+            self.phase = None
+            self.linear_speed = 0.0
+            return
+        if (
+            not self.moving()
+            or any(self.emergency.values())
+            or self.alarms['errors']
+            or self.alarms['fatals']
+        ):
+            self.linear_speed = 0.0
+            self.trace_motion('sample')
+            return
+        while dt > 1e-9 and self.queue:
+            segment = self.queue[0]
+            op = segment.get('operation')
+            if self.phase is None:
+                self.stage('prepare')
+            if self.phase['name'] == 'prepare':
+                if 'start_height' in segment or 'fork_mid_height' in segment:
+                    height = segment.get('fork_mid_height', segment.get('start_height'))
+                    self.linear_speed = 0.0
+                    dt = self.lift_step(height, dt, self.load)
+                    if dt is None:
+                        break
+                self.stage('drive')
+            if self.phase['name'] == 'drive':
+                dt = self.drive(segment, dt)
+                if dt is None:
+                    break
+                if len(self.queue) > 1 and not op:
+                    self.complete_segment()
+                    continue
+                self.linear_speed = 0.0
+                # A successful RPC/arrival cannot skip settling or a workcell operation.
+                self.stage('settling', 0.15 if op or self.types[segment['id']] == 'ChargePoint' else 0.025)
+            if self.phase['name'] == 'settling':
+                length = min(dt, self.phase['remaining'])
+                self.phase['remaining'] -= length
+                dt -= length
+                if self.phase['remaining'] > 0:
+                    break
+                if op in ('ForkLoad', 'ForkUnload'):
+                    if op == 'ForkLoad' and 'no-pallet' in self.faults:
+                        self.faults.remove('no-pallet')
+                        self.fail_segment('missing-pallet')
+                        break
+                    self.stage('lifting' if op == 'ForkLoad' else 'lowering')
+                else:
+                    self.complete_segment()
+                    continue
+            if self.phase['name'] in ('lifting', 'lowering'):
+                dt = self.lift_step(segment['end_height'], dt, True)
+                if dt is None:
+                    break
+                self.operations.append((segment['task_id'], op))
+                self.load = op == 'ForkLoad'
+                if self.load:
+                    self.stock.discard(self.station)
+                    self.cargo = 'pallet-' + segment['task_id']
+                else:
+                    self.stock.add(self.station)
+                    self.cargo = None
+                self.fork['fork_pressure_actual'] = 250.0 if self.load else 0.0
+                if self.load and 'no-pressure' in self.faults:
+                    self.faults.remove('no-pressure')
+                    self.fork['fork_pressure_actual'] = 0.0
+                self.trace_motion('loaded' if self.load else 'unloaded', segment)
+                self.complete_segment()
+        if self.queue:
+            self.trace_motion('sample')
+            self.checkpoint()

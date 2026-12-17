@@ -13,6 +13,8 @@ import uuid
 
 from field.operations import TASK_ID
 from field.robokit_roads import Roads, RoadOperations
+from field.robokit_recovery import Recovery, missing_suffix
+from field.robokit_tcp import Rejected
 from field.robokit_evidence import (
     load_matches,
     scan_state,
@@ -57,7 +59,7 @@ def sweep(edges):
     return zone(points)
 
 
-class RoboKitFleet(Commissioning, RoadOperations):
+class RoboKitFleet(Commissioning, RoadOperations, Recovery):
     def __init__(self, dispatch, cfg, enable=False):
         super().__init__(dispatch, cfg, enable)
         self.cache = {}
@@ -203,7 +205,7 @@ class RoboKitFleet(Commissioning, RoadOperations):
             return '任务链叉高超限'
         return ''
 
-    def submit(self, orders, mid, received, *, from_record=False, energy=None):
+    def submit(self, orders, mid, received, *, from_record=False, energy=None, redo=None):
         require(self.motion and not self.error and not self.stop.is_set(), '未开放任务执行')
         require(
             self.mid
@@ -328,6 +330,15 @@ class RoboKitFleet(Commissioning, RoadOperations):
                 )
                 if energy:
                     j['energy'] = energy
+                if redo:
+                    require(
+                        not self.db.execute(
+                            'SELECT 1 FROM rk_redo WHERE original=?', (redo['id'],)
+                        ).fetchone(),
+                        '原终态已有重做任务',
+                    )
+                    self.db.execute('INSERT INTO rk_redo(original,successor) VALUES(?,?)', (redo['id'], key))
+                    j['redo_of'] = redo
                 self.db.execute(
                     "INSERT INTO rk_jobs(id,state,priority,body) VALUES(?,?,?,?)",
                     (key, 'queued', j['priority'], json.dumps(j)),
@@ -470,6 +481,8 @@ class RoboKitFleet(Commissioning, RoadOperations):
         with self.lock:
             require(self.motion and not self.error and not self.stop.is_set(), '调度未开放')
             op = body.get('operation', 'submit')
+            if op == 'redo':
+                return self.redo(body, received_ns)
             if op in ('close_path', 'open_path'):
                 return self.change_path(body)
             if op == 'submit':
@@ -477,6 +490,8 @@ class RoboKitFleet(Commissioning, RoadOperations):
                 return {'received': len(body['orders'])}
             j = next((j for j in self.open_jobs() if j['id'] == body.get('id')), None)
             require(j and j.get('vehicle') not in self.busy, '任务不存在或发送中')
+            if op == 'resend':
+                return self.resend(j, body)
             if op == 'stop_after':
                 require(
                     j['state'] == 'paused'
@@ -738,9 +753,23 @@ class RoboKitFleet(Commissioning, RoadOperations):
             state, reason = 'checking', '已应答，等待逐段回读'
         except Exception as e:
             state, reason = ('unknown' if sent or j['leg'] else 'rejected'), str(e)
+            if sent and isinstance(e, Rejected):
+                j['rejected_api'] = e.code
+                reason = '控制器明确返回错误，禁止自动重发。' + reason
         # Do not occupy a sender thread waiting for a large batch to finish arbitration.
         # The durable 'sending' grant and busy flag remain in force until the owner records this result.
         times = {'output_ns': u.wire.last_motion_ns} if sent and not j.get('output_ns') else {}
+        if sent and u.wire.last_motion_ns:
+            j.setdefault('wire_sends', []).append(
+                {
+                    'grant': j['grant'],
+                    'leg': j['leg'],
+                    'vehicle': u.name,
+                    'task_id': j['segments'][0]['task_id'],
+                    'sequence': u.wire.motion_sequence,
+                    'output_ns': u.wire.last_motion_ns,
+                }
+            )
         self.sent_results.put((j, state, reason, times))
 
     def record_sends(self):
@@ -763,10 +792,13 @@ class RoboKitFleet(Commissioning, RoadOperations):
         ids = [s['task_id'] for s in segments]
         report = u.wire.call(1110)
         raw = statuses(u.wire.call(1110, {'task_ids': ids}))
-        require(
-            set(raw) == set(ids) and all(code in (1, 2, 3, 4, 5, 6) for code in raw.values()),
-            '任务历史缺项、超时或 404，保留占用，禁止重发',
-        )
+        idx = missing_suffix(segments, raw)
+        if idx is not None:
+            j['missing'] = {'index': idx, 'task_id': ids[idx]}
+            require(not j.get('rejected_api'), f"控制器先前返回 {j.get('rejected_api')}，404 不能覆盖明确拒绝")
+            raise ValueError('1110 确认 404，保留授权，待核实能否从段 ' + ids[idx] + ' 重发')
+        j.pop('missing', None)
+        require(all(code in (1, 2, 3, 4, 5, 6) for code in raw.values()), '任务状态未知或超时，保留占用')
         states = [raw[k] for k in ids]
         for old, new in zip(j['progress'], states):
             require((old not in (4, 5, 6) or old == new) and not (old in (2, 3) and new == 1), '任务进度倒退')
@@ -1514,7 +1546,7 @@ class RoboKitFleet(Commissioning, RoadOperations):
                 hold=self.hold,
                 energy_wait=self.energy_wait,
                 error=self.error,
-                cycles=self.cycles
+                cycles=self.cycles,
             )
 
     def health(self):

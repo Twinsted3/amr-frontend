@@ -382,6 +382,89 @@ class SiteTests(unittest.TestCase):
         self.assertEqual([s.peer.station for s in self.peers], ['A2', 'A1'])
         self.assertEqual([s.peer.calls[3066] for s in self.peers], [2, 1])
 
+    def recovery(self, j, op='resend', **changes):
+        args = dict(
+            operation=op,
+            id=j['id'],
+            robot=j['vehicle'],
+            grant=j['grant'],
+            map_id=j['map_id'],
+            confirm=True,
+            task_id=j.get('missing', {}).get('task_id'),
+        )
+        args.update(changes)
+        return self.site.request(args, time.perf_counter_ns())
+
+    def test_notfound_requires_idle_identity_and_preserves_id(self):
+        self.start(speed=8)
+        self.provision()
+        self.peer.faults.add('drop-before')
+        self.submit(dict(id='test', target='B1'))
+        original = wait(lambda: next((j for j in self.site.open_jobs() if j.get('missing')), None))
+        for bad in (
+            {'robot': 'V2'},
+            {'grant': 'wrong'},
+            {'map_id': 0},
+            {'task_id': 'bad'},
+            {'confirm': False},
+        ):
+            with self.assertRaises(ValueError):
+                self.recovery(original, **bad)
+        self.peer.fork['fork_pressure_actual'] = 250
+        with self.assertRaises(ValueError):
+            self.recovery(original)
+        self.peer.fork['fork_pressure_actual'] = 0
+        wait(lambda: self.site.snapshot()['vehicle']['fork']['fork_pressure_actual'] == 0)
+        self.assertFalse(self.peer.history)
+        self.recovery(original)
+        with self.assertRaises(ValueError):
+            self.recovery(original)
+        final = self.task('succeeded')
+        self.assertEqual(original['segments'], final['segments'])
+        self.assertEqual(original['grant'], final['grant'])
+        self.assertEqual(original['output_ns'], final['output_ns'])
+        self.assertEqual(final['replayed']['ids'], [s['task_id'] for s in original['segments']])
+        self.assertEqual(self.peer.calls[3066], 2)
+        self.assertEqual(self.db.db.execute('SELECT count(*) FROM rk_intents').fetchone()[0], 1)
+
+    def test_missing_fork_action_and_explicit_rejection_are_not_replayed(self):
+        self.start()
+        self.provision()
+        self.peer.faults.add('drop-before')
+        self.submit(dict(id='test', target='D', type='transport', pickup='P', exit='B1'))
+        original = wait(lambda: next((j for j in self.site.open_jobs() if j.get('missing')), None))
+        with self.assertRaises(ValueError):
+            self.recovery(original)
+        self.assertFalse(self.peer.operations)
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_explicit_rejection_does_not_imply_task_loss(self):
+        self.start()
+        self.provision()
+        self.peer.faults.add('reject-once')
+        self.submit(dict(id='test', target='B1'))
+        original = wait(lambda: next((j for j in self.site.open_jobs() if j.get('missing')), None))
+        self.assertEqual(original['rejected_api'], 40003)
+        with self.assertRaises(ValueError):
+            self.recovery(original)
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_failed_terminal_is_immutable_and_redo_is_linked(self):
+        self.start(speed=5)
+        self.provision()
+        self.peer.faults.add('fail-first')
+        self.submit(dict(id='test', target='B1'))
+        failed = self.task('failed')
+        with self.assertRaises(ValueError):
+            self.recovery(failed)
+        self.recovery(failed, 'redo', new_id='new')
+        done = self.task('succeeded', 'new')
+        self.assertEqual(done['redo_of']['id'], 'test')
+        self.assertNotEqual(done['segments'], failed['segments'])
+        self.assertEqual(self.task('failed'), failed)
+        self.assertTrue(self.recovery(failed, 'redo', new_id='new')['duplicate'])
+        self.assertEqual(self.peer.calls[3066], 2)
+
     def test_history_loss_holds_grant(self):
         self.start(speed=2)
         self.provision()
@@ -556,8 +639,8 @@ class SiteTests(unittest.TestCase):
             time.sleep(0.15)
             with self.assertRaises(ValueError):
                 self.op('scan')
-            result=self.op('cancel_debug')
-            self.assertEqual(result['task_status'],6)
+            result = self.op('cancel_debug')
+            self.assertEqual(result['task_status'], 6)
             self.assertTrue(result['confirmed'])
             self.assertTrue(self.site.snapshot()['vehicle']['stopped'])
         self.assertEqual(self.peer.calls[3003], 3)
@@ -800,7 +883,17 @@ class SiteTests(unittest.TestCase):
         self.assertFalse(self.peer.calls[3066])
         key = execute(dict(method='forward', operation='ForkHeight', fork_mid_height=0.34, maxSpeed=1.5))
         live = self.task('executing', key)
-        self.assertEqual(self.site.units['V1'].wire.call(1005)['vx'], 1.5)
+
+        # The fixture now lifts before driving. Check every sampled value and
+        # require the configured cruise limit to actually be reached.
+        def cruise():
+            status = self.site.units['V1'].wire.call(1005)
+            self.assertTrue(0 <= status['vx'] <= 1.5)
+            if status['vx'] > 0:
+                self.assertAlmostEqual(self.site.units['V1'].wire.call(1028)['fork_height'], 0.34)
+                return status['vx']
+
+        self.assertEqual(wait(cruise, 2), 1.5)
         self.assertNotIn('maxSpeed', live['segments'][0])
         with self.assertRaisesRegex(ValueError, '定高段'):
             self.site.request(dict(id=key, operation='cancel'), time.perf_counter_ns())
