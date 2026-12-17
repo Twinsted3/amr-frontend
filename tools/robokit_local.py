@@ -108,14 +108,17 @@ def request_stop(path):
 
 
 class Deployment(Trial):
-    def __init__(self, root, settings, resume):
+    def __init__(self, root, settings, resume, *, manual_setup=False):
         self.scenario = settings['scenario']
         self.resume = resume
         old = latest(root)
         index = 1 + int(old.name[4:]) if old else 1
         if index > 9999:
             raise ValueError('本机试验目录已满')
-        self.prepared = self.scenario != 'blank'
+        if resume and manual_setup:
+            raise ValueError('重新接续时不能改变原部署')
+        self.prepared = self.scenario != 'blank' and not manual_setup
+        self.manual_setup = manual_setup
         self.root = root
         self.settings = settings
         self.initial_count = 4 if self.scenario == 'fleet' else 1
@@ -156,6 +159,8 @@ class Deployment(Trial):
         state = self.state()
         if state.get('profile') != 'rk' or not state.get('simulated') or not state.get('writable'):
             raise RuntimeError('只可用于本机回环控制器')
+        if self.manual_setup:
+            create(self.folder / 'empty.json', state)
         if self.prepared and not self.resume:
             # Preparation follows the regular APIs and obtains the controller map and localization receipts.
             count = self.n
@@ -171,6 +176,7 @@ class Deployment(Trial):
             port=self.http,
             scenario=self.scenario,
             resumed=self.resume,
+            manual_setup=self.manual_setup,
             stamp_ns=time.time_ns(),
         )
         create(self.folder / 'ready.json', info)
@@ -196,16 +202,16 @@ class Deployment(Trial):
         super().__exit__(*args)
 
 
-def run(root, settings, resume):
+def run(root, settings, resume, *, manual_setup=False):
     check_settings(settings)
     if not resume:
         root.mkdir(parents=True, exist_ok=False)
     # Lock before creating a session or letting a second fixture restore over active state files.
     with lock_site_database(root / 'demo'):
-        serve(root, settings, resume)
+        serve(root, settings, resume, manual_setup=manual_setup)
 
 
-def serve(root, settings, resume):
+def serve(root, settings, resume, *, manual_setup=False):
     if resume:
         if not (root / 'runtime.db').is_file():
             raise ValueError('原库缺失，拒绝使用空库接管旧任务')
@@ -228,7 +234,7 @@ def serve(root, settings, resume):
 
     signal.signal(signal.SIGINT, end)
     signal.signal(signal.SIGTERM, end)
-    demo = Deployment(root, settings, resume)
+    demo = Deployment(root, settings, resume, manual_setup=manual_setup)
     try:
         with demo:
             demo.start()
@@ -252,6 +258,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--resume', action='store_true', help='沿用本次运行库及虚拟控制器状态，重新核实控制权')
     mode.add_argument('--stop', action='store_true', help='仅通知此目录的本机联验进程退出')
+    mode.add_argument('--manual-setup', action='store_true', help='首次启动不自动取权、建图、下图或定位')
     parser.add_argument('--scenario', choices=SCENARIOS)
     parser.add_argument('--base', type=int)
     parser.add_argument('--http', type=int)
@@ -278,7 +285,7 @@ def main():
             http=args.http if args.http is not None else 18461,
             speed=args.speed if args.speed is not None else 1.5,
         )
-    run(root, settings, args.resume)
+    run(root, settings, args.resume, manual_setup=args.manual_setup)
 
 
 if __name__ == '__main__':

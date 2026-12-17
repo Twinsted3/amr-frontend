@@ -35,16 +35,20 @@ class BrowserSession(Orders):
             or not state.get('writable')
         ):
             raise RuntimeError('部署与指定的隔离试验进程不符，未执行')
-        expected = 4 if stage == 'fleet' else 1
+        expected = 4 if stage in ('fleet', 'line', 'line-resume') else 1
         if set(state['vehicles']) != {f'V{i+1}' for i in range(expected)} or not all(
             v.get('online') for v in state['vehicles'].values()
         ):
             raise ValueError('核实本次隔离场景和车辆在线状态')
         self.mid = state.get('active_map_id')
-        if stage != 'resume' and state['tasks']:
+        if stage not in ('resume', 'line-resume') and state['tasks']:
             raise ValueError('请使用独立空白场景，禁止复用既有工单')
-        if stage == 'blank':
-            assert not self.mid and not state['vehicle']['owned']
+        if stage in ('blank', 'line'):
+            assert not self.mid and not any(v['owned'] for v in state['vehicles'].values())
+        elif stage == 'line-resume':
+            assert self.mid and not any(v['owned'] for v in state['vehicles'].values())
+            assert len(state['tasks']) == 13
+            assert sum(j['kind'] == 'chain' and j['state'] == 'unknown' for j in state['tasks']) == 1
         elif stage == 'resume':
             assert self.mid and not state['vehicle']['owned'] and len(state['tasks']) == 5
         else:

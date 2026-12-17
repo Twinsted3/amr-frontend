@@ -45,14 +45,17 @@ def closest(a, b):
     return minimum, first, checks
 
 
-def review(folder, required=4.8):
+def review(folder, required=4.8, *, resumed=()):
     observed = defaultdict(list)
     localized = {}
     first = None
     last = None
     axes = {}
     measurements = 0
-    for file in sorted(folder.glob('motion*.jsonl')):
+    roster = json.loads((folder / 'config.json').read_text(encoding='utf8'))['vehicles']
+    if any(json.loads((d / 'config.json').read_text(encoding='utf8'))['vehicles'] != roster for d in resumed):
+        raise ValueError('changed vehicles after restart')
+    for file in (p for d in (folder, *resumed) for p in sorted(d.glob('motion*.jsonl'))):
         with file.open(encoding='utf8') as fp:
             for raw in fp:
                 r = json.loads(raw)
@@ -70,7 +73,7 @@ def review(folder, required=4.8):
                     raise ValueError('invalid pose sample')
                 observed[name].append((stamp, x, y))
                 measurements += 1
-    count = len(json.loads((folder / 'config.json').read_text())['vehicles'])
+    count = len(roster)
     if not first or not last or first >= last or len(observed) != count or set(localized) != set(observed):
         raise ValueError('need complete controller poses, localization and a completed motion')
     if max(localized.values()) > first:
