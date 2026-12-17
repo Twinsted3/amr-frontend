@@ -13,6 +13,26 @@ from sim.robokit_wire import CHANNELS
 
 
 class OptionsTest(unittest.TestCase):
+    def test_calibration_status_selection_preserves_source_and_is_never_a_permit(self):
+        from field.robokit_devices import calibration_status
+
+        old = dict(status=2, desc='laser1')
+        new = dict(status=3, desc='laser2')
+        both = dict(calib_status=old, calib2_status=new)
+        self.assertEqual(calibration_status(1510, both), dict(field='calib_status', **old))
+        self.assertEqual(calibration_status(1023, both), dict(field='calib2_status', **new))
+        self.assertEqual(calibration_status(1023, dict(calib_status=old))['status'], 2)
+        self.assertEqual(both['calib_status'], old)
+        for bad in (None, {}, {'status': True}, {'status': '0'}, {'status': 0, 'desc': 2}):
+            self.assertRaises(ValueError, calibration_status, 1023, dict(calib_status=old, calib2_status=bad))
+            self.assertRaises(ValueError, calibration_status, 1510, dict(calib_status=bad))
+        for bad in (-1, 4):
+            self.assertRaises(ValueError, calibration_status, 1510, dict(calib_status={'status': bad}))
+        self.assertRaises(ValueError, calibration_status, 1510, dict(calib2_status=new))
+        for op in (1023, 1510):
+            self.assertEqual(encode_device(op, {}, None, None), (None, None))
+            self.assertRaises(ValueError, encode_device, op, {'start': True}, None, None)
+
     def test_separate_protocol_registers(self):
         # Completeness only. The protocol trial also checks actual accepted byte streams.
         entries = {op: (port, response) for port, table in CHANNELS.items() for op, response in table.items()}
@@ -38,6 +58,7 @@ class OptionsTest(unittest.TestCase):
                 dict(features=['multi']),
                 dict(interfaces=['signals']),
                 dict(interfaces=['routes']),
+                dict(interfaces=['robot_calibration']),
                 dict(interfaces=['draft_shape'], shape_target='shelf'),
                 dict(push_id=9301),
                 dict(max_height=9.5),

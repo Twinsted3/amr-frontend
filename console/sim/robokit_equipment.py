@@ -81,6 +81,7 @@ READS = frozenset(
         1506,
         1507,
         1508,
+        1510,
         1513,
         1665,
         1676,
@@ -311,7 +312,9 @@ class Equipment:
         if op == 1019:
             return dict(user_objects=[dict(name=k, objects=v) for k, v in self.obstacles.items()])
         if op == 1023:
-            return dict(calib_status={'status': 0}, calib2_status={'status': 0})
+            return dict(calib_status={'status': 0, 'desc': ''}, calib2_status={'status': 0, 'desc': ''})
+        if op == 1510:
+            return dict(calib_status={'status': 0, 'desc': ''})
         if op == 1024:
             return dict(target_x=p.x, target_y=p.y, tracking_status=0)
         if op == 1026:

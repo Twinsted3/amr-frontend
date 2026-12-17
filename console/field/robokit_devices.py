@@ -316,6 +316,21 @@ def encode_device(op, args, attachment, unit):
     return d or None, raw
 
 
+def calibration_status(op, result):
+    """Select the documented status record without mutating the raw reply or changing permissions."""
+    require(op in (1510, 1023) and isinstance(result, dict), '标定状态响应无效')
+    field = 'calib2_status' if op == 1023 and 'calib2_status' in result else 'calib_status'
+    value = result.get(field)
+    require(
+        isinstance(value, dict)
+        and type(value.get('status')) is int
+        and (op != 1510 or value['status'] in (0, 1, 2, 3))
+        and ('desc' not in value or isinstance(value['desc'], str)),
+        f'{op} 的 {field} 标定状态缺失或无效',
+    )
+    return dict(field=field, status=value['status'], desc=value.get('desc'))
+
+
 def expected_feedback(op, d, unit):
     """Only compare channels that actually provide a matching device observation."""
     call = unit.wire.call
@@ -482,7 +497,10 @@ class DeviceOperations(ObstacleRules):
                     ),
                     '抱闸字段缺失或冲突',
                 )
-            return dict(action=action, api=op, sequence=u.wire.exchange[1], result=as_json(result))
+            response = dict(action=action, api=op, sequence=u.wire.exchange[1], result=as_json(result))
+            if op in (1023, 1510):
+                response['calibration'] = calibration_status(op, result)
+            return response
         ticket = body.get('ticket')
         require(
             self.writable

@@ -41,6 +41,26 @@ class WireRig(unittest.TestCase):
 
 
 class ChannelTests(WireRig):
+    def test_robot_calibration_is_a_distinct_empty_read_on_status_port(self):
+        call = self.connect(write=False, groups={'robot_calibration'})
+        self.assertEqual(call(1510)['calib_status'], {'status': 0, 'desc': ''})
+        self.assertRaises(ValueError, call, 1023)
+        self.assertRaises(ValueError, check_reply, (19, 11023, {}), 19, 1510)
+        # Page 53, sequence 0x1234, empty 1510 payload. No server encoder here.
+        with socket.create_connection(('127.0.0.1', self.base), 1) as sock:
+            sock.sendall(bytes.fromhex('5A0212340000000005E6000000000000'))
+            seq, op, status = receive(sock, threading.Event(), time.monotonic() + 1, 2)
+            self.assertEqual((seq, op), (0x1234, 11510))
+            self.assertEqual(status['calib_status'], {'status': 0, 'desc': ''})
+            sock.sendall(bytes.fromhex('5A0212350000000205E60000000000007B7D'))
+            self.assertEqual(
+                receive(sock, threading.Event(), time.monotonic() + 1, 2),
+                (0x1235, 11510, {'ret_code': 40002}),
+            )
+        self.peer.unsupported.add(1510)
+        self.assertRaises(Rejected, call, 1510)
+        self.assertFalse(self.peer.calls[1023])
+
     def test_unsolicited_duplicate_reply_is_not_a_future_permission(self):
         self.connect()
 

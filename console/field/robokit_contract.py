@@ -116,6 +116,7 @@ _register(
         (92, 1061, 11061, 'ownership_history'),
     ),
 )
+_register(19204, 'robot_calibration', ((53, 1510, 11510, 'robot_calibration_status'),))
 _register(
     19204,
     'sensors',

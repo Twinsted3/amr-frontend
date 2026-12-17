@@ -15,7 +15,7 @@ import wave
 from robokit_trial import Trial, layout, roster, wait, ROOT
 
 OPTIONS = (
-    'diagnostics sensors io bin tools localization routes debug_route saved_chain shelf containers '
+    'diagnostics sensors robot_calibration io bin tools localization routes debug_route saved_chain shelf containers '
     'obstacles push_config alerts sounds resources recognition signals geo trace draft_recognition '
     'draft_shape draft_tag draft_sound'
 ).split()
@@ -49,6 +49,7 @@ QUERIES = [
     (1310, 'station_bins', dict(stations=['P', 'D']), 'stations'),
     (1400, 'parameters', dict(plugin='MoveFactory', param='MaxAcc'), 'MoveFactory'),
     (1500, 'model', {}, 'model'),
+    (1510, 'robot_calibration_status', {}, 'calib_status'),
     (1506, 'scripts', dict(type='module'), 'list'),
     (1507, 'script_details', dict(type='module'), 'list'),
     (1508, 'script_args', dict(type='module', relative_path='fixture/inspect.py'), 'default_args'),
@@ -206,6 +207,10 @@ class Scenario(Trial):
             raise
         self.record(dict(request=data, response=response))
         assert response['api'] == op and response.get('confirmed') is not False, (name, response)
+        if op in (1510, 1023):
+            field = 'calib_status' if op == 1510 else 'calib2_status'
+            assert response['calibration'] == dict(field=field, status=0, desc='')
+            assert response['result'][field] == dict(status=0, desc='')
         return response['result']
 
     def current(self, key, state):
@@ -346,6 +351,10 @@ def wire_frames(folder):
             op, request, ns = requests.pop(key)
             assert ns <= row['time_ns']
             assert int.from_bytes(packet[10:12], 'big') == op
+            if op in (1510, 1023):
+                assert port == 19204 and len(request) == 16 and request[10:] == bytes(6)
+                assert message == {1510: 11510, 1023: 11023}[op]
+                assert json.loads(packet[16:])['calib_status'] == dict(status=0, desc='')
             examples.setdefault(
                 op,
                 dict(
@@ -476,7 +485,7 @@ def run(folder, base, http):
     results['rpc_ids'] = sorted(ids)
     (folder / 'summary.json').write_text(json.dumps(results, indent=2), encoding='utf8')
     print('Observed RPC IDs:', len(ids), 'with explicit negative responses')
-    assert len(ids) == 132 and {2003, 2025, 4009, 4356, 3068, 9300} <= ids
+    assert len(ids) == 133 and {1023, 1510, 2003, 2025, 4009, 4356, 3068, 9300} <= ids
     assert all(
         results[key]['pushes'].get(push)
         for key, push in [('current', 19301), ('legacy', 9301), ('current', 17002)]

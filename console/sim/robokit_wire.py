@@ -66,6 +66,7 @@ CHANNELS = {
         1506: 11506,
         1507: 11507,
         1508: 11508,
+        1510: 11510,
         1513: 11513,
         1665: 11665,
         1675: 11675,
@@ -170,6 +171,8 @@ def object_of(items):
 
 
 def decode(op, data, route):
+    if op in (1023, 1510) and data:
+        raise ValueError('calibration query must be empty')
     if op in (1799, 6034):
         if not 0 < route < len(data):
             raise ValueError('missing route')
