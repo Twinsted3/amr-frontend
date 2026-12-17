@@ -14,16 +14,13 @@ class Motion:
     def init_motion(self):
         self.phase = None
         self.cargo = None
-        self.displacements = 0
+        self.rack = None
         self.motion_log = None
         self.state_file = None
         self.last_trace = 0.0
         self.kinematic = False
         self.linear_speed = 0.0
         self.last_saved = 0.0
-        self.power_at = 0
-        self.clock_offset = 0.0
-        self.fail_pickup = False
         self.fork.update(forward_val=0.0, forward_in_place=True)
         self.deleted_history = False
 
@@ -62,6 +59,7 @@ class Motion:
         data = {k: getattr(self, k) for k in keys}
         record = dict(
             schema=1,
+            inventory=self.rack.snapshot() if self.rack else None,
             identity=self.identity,
             maps=self.maps,
             stock=sorted(self.stock),
@@ -89,6 +87,10 @@ class Motion:
                 raise ValueError('丢历史重启需要原控制器状态')
             return
         state = json.loads(self.state_file.read_text(encoding='utf8'))
+        if bool(state.get('inventory')) != bool(self.rack):
+            raise ValueError('恢复时不得切换虚拟库位模式')
+        if self.rack:
+            self.rack.restore(state['inventory'])
         if state['schema'] != 1 or any(
             state['identity'][k] != self.identity[k] for k in ('id', 'vehicle_id', 'model', 'version')
         ):
@@ -332,12 +334,24 @@ class Motion:
                 dt = self.lift_step(segment['end_height'], dt, True)
                 if dt is None:
                     break
+                if self.rack:
+                    if op == 'ForkLoad':
+                        tag = self.rack.collect(self.station)
+                        if tag is None:
+                            self.fail_segment('rack-empty')
+                            break
+                        self.cargo = tag
+                    else:
+                        if not self.rack.deposit(self.station, self.cargo):
+                            self.fail_segment('rack-occupied')
+                            break
+                        self.cargo = None
                 self.operations.append((segment['task_id'], op))
                 self.load = op == 'ForkLoad'
-                if self.load:
+                if self.load and not self.rack:
                     self.stock.discard(self.station)
                     self.cargo = 'pallet-' + segment['task_id']
-                else:
+                elif not self.rack:
                     self.stock.add(self.station)
                     self.cargo = None
                 self.fork['fork_pressure_actual'] = 250.0 if self.load else 0.0

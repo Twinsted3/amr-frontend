@@ -251,13 +251,21 @@ class Unit:
             require(scan_state(p) == 0, '正在扫图')
         return p
 
-    def live_permits(self, p):
+    def live_permits(self, p, *, leaving=False):
         # Independent reads immediately before a new execution. Stale pushes alone do not grant permission.
         observed = {}
         for kind in (1006, 1007, 1012, 1050):
             live = self.wire.call(kind)
             observed.update((key, live[key]) for key in QUERY_FIELDS[kind] if key in live)
         observed['fork'] = self.wire.call(1028)
+        if leaving:
+            require(
+                observed.get('auto_charge') is True
+                and observed.get('charging') is False
+                and scan_state(p) == 0,
+                '未主动确认断电并允许驶离',
+            )
+            observed['auto_charge'] = False
         check_permits(observed)
         require(p.get('fork', {}).get('fork_auto_flag') is True, '货叉许可变化')
         return observed
@@ -341,6 +349,8 @@ class Commissioning(Registry, DeviceOperations):
                     job TEXT, event TEXT, detail TEXT);
                 CREATE TABLE IF NOT EXISTS rk_device_ops(ticket TEXT PRIMARY KEY,vehicle TEXT,action TEXT,
                     api INTEGER,at REAL,detail TEXT,state TEXT DEFAULT 'pending',sequence INTEGER);
+                CREATE TABLE IF NOT EXISTS rk_cargo(grant_id TEXT NOT NULL,leg INTEGER NOT NULL,
+                    job TEXT NOT NULL,vehicle TEXT NOT NULL,evidence TEXT NOT NULL,PRIMARY KEY(grant_id,leg));
                 CREATE TABLE IF NOT EXISTS rk_redo(original TEXT PRIMARY KEY, successor TEXT NOT NULL UNIQUE);
                 CREATE TABLE IF NOT EXISTS rk_jobs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE,
                     state TEXT, priority INTEGER, body TEXT);

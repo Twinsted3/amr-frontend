@@ -16,10 +16,12 @@ from collections import deque
 if __package__:
     from .robokit_peer import Handler, Vehicle
     from .robokit_motion import Motion
+    from .robokit_floor import PalletRack
     from .robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token
 else:
     from robokit_peer import Handler, Vehicle
     from robokit_motion import Motion
+    from robokit_floor import PalletRack
     from robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token
 
 
@@ -610,7 +612,15 @@ if __name__ == '__main__':
     parser.add_argument(
         '--fault',
         action='append',
-        choices=['drop-before', 'reject-once', 'fail-first', 'no-pallet', 'no-pressure', 'lose-suffix'],
+        choices=[
+            'drop-before',
+            'reject-once',
+            'fail-first',
+            'no-pallet',
+            'no-pressure',
+            'lose-suffix',
+            'bin-offline',
+        ],
         default=[],
         help='一次性故障，由虚拟控制器独立触发',
     )
@@ -623,6 +633,7 @@ if __name__ == '__main__':
     parser.add_argument('--push-id', type=int, choices=(19301, 9301), default=19301)
     parser.add_argument('--draft', choices=('goods', 'shelf'), help='显式选取争议页候选，并指定 4356 的清除对象')
     parser.add_argument('--legacy-location', action='store_true', help='旧版定位等待 2003 确认')
+    parser.add_argument('--inventory', help='独立模拟货架，JSON 为站点到唯一 RFID 正整数的映射')
     parser.add_argument('--motion-log', help='控制器运动、作业、充电和终态记录')
     parser.add_argument('--state-dir', help='控制器独立恢复目录，禁止与调度库共用')
     parser.add_argument('--forget-history', action='store_true', help='重启时清空任务记录，保留地图、位置和货态')
@@ -640,7 +651,10 @@ if __name__ == '__main__':
     trace = open(args.wire_log, 'x', encoding='utf8') if args.wire_log else None
     motions = open(args.motion_log, 'x', encoding='utf8') if args.motion_log else None
 
+    rack = PalletRack(args.inventory) if args.inventory else None
+
     def configure(peer):
+        peer.rack = rack
         peer.motion_log = motions
         peer.kinematic = args.kinematic
         peer.faults.update(args.fault)
@@ -665,6 +679,8 @@ if __name__ == '__main__':
         Station(args.base + 100 * i, args.first + i, args.version, args.speed, args.drop_reply, configure)
         for i in range(args.count)
     ]
+    if rack:
+        rack.verify([station.peer for station in peers])
     print(f'{len(peers)} controllers ready on loopback', flush=True)
     try:
         threading.Event().wait()

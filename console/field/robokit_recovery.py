@@ -21,7 +21,7 @@ def missing_suffix(segments, observed):
 
 
 class Recovery:
-    def recovery_context(self, j, body):
+    def recovery_context(self, j, body, *, unsent=False):
         require(
             body.get('confirm') is True
             and type(body.get('map_id')) is int
@@ -40,11 +40,14 @@ class Recovery:
             '未授权恢复、仍在发送或系统冻结',
         )
         require(
-            j['kind'] == 'move'
-            and not any(j.get(k) for k in ('cut', 'gate', 'clearance', 'change', 'power'))
-            and j['leg'] == 0
-            and len(j['legs']) == 1
-            and all(not s.get('operation') for s in j['segments']),
+            (unsent and j['kind'] == 'transport')
+            or (
+                j['kind'] == 'move'
+                and not any(j.get(k) for k in ('cut', 'gate', 'clearance', 'change', 'power'))
+                and j['leg'] == 0
+                and len(j['legs']) == 1
+                and all(not s.get('operation') for s in j['segments'])
+            ),
             '仅支持普通空载移动，带作业、交接或截停的任务须单独核实',
         )
         with self.dispatch.lock:
@@ -56,6 +59,58 @@ class Recovery:
         u = self.units[j['vehicle']]
         require(not self.qualified(u.name, j['spec']), '车型或能力已变化')
         return u
+
+    def retry_leg(self, j, body):
+        """Only retry a durable preflight failure. This cannot resolve a wire timeout."""
+        blocked = j.get('blocked_send')
+        require(
+            j['state'] == 'unknown'
+            and blocked
+            and j['kind'] == 'transport'
+            and not any(j.get(k) for k in ('missing', 'cancel', 'rejected_api', 'replayed'))
+            and j['grant'] == blocked['grant']
+            and j['leg'] == blocked['leg']
+            and body.get('task_id') == blocked['task_id'] == j['segments'][0]['task_id']
+            and not any(r['task_id'] == blocked['task_id'] for r in j.get('wire_sends', [])),
+            '仅可核对原授权下明确未发出的搬运段',
+        )
+        u = self.recovery_context(j, body, unsent=True)
+        with u.serial:
+            others = self.open_jobs()
+            require(sum(job.get('vehicle') == u.name for job in others) == 1, '原车授权冲突')
+            self.occupancy([dict(row, state='checking') if row['id'] == j['id'] else row for row in others])
+            p = u.guard()
+            self.verify_map(u, p)
+            self.verify_active(u)
+            self.verify_roads(u)
+            start = j['segments'][0]['source_id']
+            require(self.at(p, start) and self.at(u.wire.call(1004), start), '原车已离开发送起点')
+            ids = [s['task_id'] for s in j['segments']]
+            require(
+                missing_suffix(j['segments'], statuses(u.wire.call(1110, {'task_ids': ids}))) == 0,
+                '车端已有本段记录，禁止重复发送',
+            )
+            if j['leg']:
+                prior = j['completed_legs'][-1][-1]['task_id']
+                with self.dispatch.lock:
+                    proof = self.db.execute(
+                        'SELECT evidence FROM rk_cargo WHERE grant_id=? AND leg=? AND job=?',
+                        (j['grant'], j['leg'] - 1, j['id']),
+                    ).fetchone()
+                require(
+                    proof
+                    and json.loads(proof[0])['segment'] == prior
+                    and statuses(u.wire.call(1110, {'task_ids': [prior]})) == {prior: 4},
+                    '前一作业段的记录或终态不符',
+                )
+            else:
+                require(j.get('exchange', {}).get('released_ns'), '未证实交接工位已清场')
+            self.cargo_before(j, u)
+            j.setdefault('preflight_history', []).append(j.pop('blocked_send'))
+            self.save(j, 'checking', '复核通过，准备首次发送原意图')
+            self.busy.add(u.name)
+            self.pool.submit(self.transmit, j, u)
+        return dict(id=j['id'], grant=j['grant'], task_id=ids[0])
 
     def recovery_pose(self, u, at):
         p = u.guard()

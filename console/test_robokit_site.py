@@ -140,6 +140,51 @@ class SiteTests(unittest.TestCase):
         self.assertFalse(self.peer.owner)
         self.assertEqual(self.peer.calls[4005], 0)
 
+    def test_refused_device_write_is_durable_and_not_repeatable(self):
+        self.start(profiles=[dict(interfaces=['io'])])
+        self.provision()
+        self.peer.unsupported.add(6001)
+        data = dict(
+            action='output',
+            parameters=dict(id=1, status=True),
+            ticket='one-output',
+            map_id=self.mid,
+            revision=self.site.revision,
+            confirm=True,
+        )
+        with self.assertRaises(ValueError):
+            self.op('device', **data)
+        with self.db.lock:
+            row = self.db.db.execute(
+                "SELECT state,sequence FROM rk_device_ops WHERE ticket='one-output'"
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], 'rejected')
+        self.assertIsInstance(row[1], int)
+        self.peer.unsupported.remove(6001)
+        with self.assertRaisesRegex(ValueError, '编号已使用'):
+            self.op('device', **data)
+        self.assertTrue(self.op('device', **dict(data, ticket='new-output'))['confirmed'])
+
+    def test_cargo_typed_tags_and_reservation(self):
+        from field.robokit_cargo import tag_matches
+
+        for tags in ([True], [1.0], ['1'], None, [1, 1]):
+            self.assertFalse(tag_matches(tags, [1]))
+        self.assertTrue(tag_matches([1], [1]))
+        self.start()
+        self.provision()
+        spec = dict(id='test', type='transport', pickup='P', target='D', exit='B1')
+        for extra in (
+            {'handover': dict(station='D', exit='B1', robot='V1', rfid=1)},
+            {'additional': []},
+            {'additional': [dict(pickup='B1', target='D')]},
+        ):
+            with self.assertRaises(ValueError):
+                self.submit(dict(spec, **extra))
+        self.assertFalse(self.site.open_jobs())
+        self.assertEqual(self.peer.calls[3066], 0)
+
     def test_legacy_location_and_combined_load_require_opt_in(self):
         self.start(
             profiles=[

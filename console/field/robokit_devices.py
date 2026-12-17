@@ -409,6 +409,21 @@ def as_json(value):
 
 
 class DeviceOperations:
+    def device_result(self, ticket, phase, sequence=None, *, released=False):
+        with self.dispatch.lock, self.db:
+            row = self.db.execute(
+                'UPDATE rk_device_ops SET state=?,sequence=COALESCE(?,sequence) WHERE ticket=?',
+                (phase, sequence, ticket),
+            )
+            require(row.rowcount == 1, '未找到原设备操作记录')
+            if released:
+                state = self.dispatch.state()
+                require(state.get('rk_device', {}).get('ticket') == ticket, '设备操作授权已变化')
+                state['rk_device'] = {}
+                self.dispatch.store_state(state)
+        if released:
+            self.device_intent = {}
+
     def verify_device(self, unit, ticket):
         """Reconcile a previous movement without reissuing it, also after restart."""
         item = self.device_intent
@@ -435,8 +450,7 @@ class DeviceOperations:
                 live['taskListName'] == item['name'] and live['taskListStatus'] == 4 and item.get('accepted'),
                 '未核实本次预存任务链的受理和完成',
             )
-        self.persist(rk_device={})
-        self.device_intent = {}
+        self.device_result(ticket, 'verified', released=True)
         self.event(unit.name, 'device-confirmed', ticket)
         return dict(confirmed=True, ticket=ticket, feedback=live)
 
@@ -578,10 +592,17 @@ class DeviceOperations:
                 sequence = u.wire.exchange[1]
         except Rejected as exc:
             self.event(u.name, 'device-rejected', f'{ticket} {exc.code}')
-            if movement and exc.code in (40000, 40001, 40002, 40003, 40101, 40202):
-                self.persist(rk_device={})
-                self.device_intent = {}
+            self.device_result(
+                ticket,
+                'rejected',
+                u.wire.exchange[1] if u.wire.exchange else None,
+                released=movement and exc.code in (40000, 40001, 40002, 40003, 40101, 40202),
+            )
             raise
+        except (ValueError, OSError):
+            self.device_result(ticket, 'unknown')
+            raise
+        self.device_result(ticket, 'awaiting_feedback', sequence)
         confirmed, feedback = None, None
         if movement:
             if op == 3106:
@@ -633,10 +654,7 @@ class DeviceOperations:
                     break
                 time.sleep(0.035)
         status = 'verified' if confirmed else 'mismatch' if confirmed is False else 'acknowledged'
-        with self.dispatch.lock, self.db:
-            self.db.execute(
-                'UPDATE rk_device_ops SET state=?,sequence=? WHERE ticket=?', (status, sequence, ticket)
-            )
+        self.device_result(ticket, status, sequence)
         self.event(u.name, 'device-' + status, ticket)
         return dict(
             ticket=ticket,

@@ -165,6 +165,7 @@ class Equipment:
         self.peripheral = [0] * 16
         self.transmitted = {}
         self.last_detection = 0
+        self.loaded_probe = False
         self.projection = {}
         self.containers = {'tray1': '', 'tray2': ''}
         self.shelf = ''
@@ -300,7 +301,7 @@ class Equipment:
                 yaw=p.angle, roll=0, pitch=0, qx=0, qy=0, qz=math.sin(p.angle / 2), qw=math.cos(p.angle / 2)
             )
         if op == 1015:
-            return dict(rfids=[471] if p.load else [])
+            return dict(rfids=[p.cargo if p.rack else 471] if p.load else [])
         if op == 1016:
             return dict(ultrasonic_nodes=[dict(id=0, dist=1.5)])
         if op == 1017:
@@ -421,9 +422,25 @@ class Equipment:
             return self.resources.get(resource_key(d), {'ret_code': 40055})
         if op == 1803:
             now = time.time_ns()
+            offline = (
+                'bin-offline' in p.faults
+                and p.load
+                and self.loaded_probe
+                and p.identity['vehicle_id'] == 'V1'
+            )
+            self.loaded_probe = p.load
+            if offline:
+                p.faults.discard('bin-offline')
             return dict(
                 header=dict(seq=self.last_detection, pub_nsec=now, data_nsec=now, frame_id='bins'),
-                bins=[dict(binId='BIN-' + s, filled=s in p.stock, status=0) for s in sorted(p.points)],
+                bins=[
+                    dict(
+                        binId='BIN-' + s,
+                        filled=p.rack.contains(s) if p.rack else s in p.stock,
+                        status=1 if offline else 0,
+                    )
+                    for s in sorted(p.points)
+                ],
             )
         if op == 1850:
             return self.playback.copy()

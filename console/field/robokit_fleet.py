@@ -14,6 +14,7 @@ import uuid
 from field.operations import TASK_ID
 from field.robokit_roads import Roads, RoadOperations
 from field.robokit_recovery import Recovery, missing_suffix
+from field.robokit_cargo import CargoOperations, cargo_leg, needs_load, selected_vehicle
 from field.robokit_tcp import Rejected
 from field.robokit_evidence import (
     load_matches,
@@ -59,7 +60,7 @@ def sweep(edges):
     return zone(points)
 
 
-class RoboKitFleet(Commissioning, RoadOperations, Recovery):
+class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations):
     def __init__(self, dispatch, cfg, enable=False):
         super().__init__(dispatch, cfg, enable)
         self.cache = {}
@@ -149,8 +150,14 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
             ]
 
     def save(self, j, state, detail='', **changes):
-        j.update(changes, state=state, detail=detail)
+        proof = j.pop('_cargo_record', None)
+        j.update(changes, state=state, detail=detail, revision=j.get('revision', 0) + 1)
         with self.dispatch.lock, self.db:
+            if proof and state != 'unknown':
+                self.db.execute(
+                    'INSERT INTO rk_cargo(grant_id,leg,job,vehicle,evidence) VALUES(?,?,?,?,?)',
+                    (proof['grant'], proof['leg'], proof['job'], proof['vehicle'], json.dumps(proof)),
+                )
             if state == 'sending':
                 # One irreversible intent per grant and leg. Keep it across cycle rollover and reassignment.
                 self.db.execute(
@@ -220,6 +227,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
         require(isinstance(orders, list) and 1 <= len(orders) <= 100, '每批 1 至 100 单')
         kinds = {p['instanceName']: p['className'] for p in self.doc['advancedPointList']}
         with self.dispatch.lock, self.db:
+            open_transports = None
             for spec in orders:
                 require(
                     isinstance(spec, dict)
@@ -236,6 +244,8 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
                         'work',
                         'model',
                         'weight_kg',
+                        'additional',
+                        'handover',
                     },
                     '订单字段无效',
                 )
@@ -278,6 +288,11 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
                     and spec['weight_kg'] > 0,
                     '预计载荷仅用于搬运且须为正数 kg',
                 )
+                require(
+                    kind == 'transport' or not set(spec).intersection({'additional', 'handover', 'pickup'}),
+                    '工位与交接仅供搬运任务',
+                )
+                require('handover' not in spec or isinstance(spec['handover'], dict), '交接参数无效')
                 goals = [dest]
                 if kind == 'chain':
                     goals = spec['chain'][1:]
@@ -328,6 +343,11 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
                     received_ns=received,
                     kind=kind,
                 )
+                if kind == 'transport':
+                    if open_transports is None:
+                        open_transports = [job for job in self.open_jobs() if job['kind'] == 'transport']
+                    j.update(self.prepare_cargo(spec, kinds, goals, open_transports))
+                    open_transports.append(j)
                 if energy:
                     j['energy'] = energy
                 if redo:
@@ -492,6 +512,8 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
             require(j and j.get('vehicle') not in self.busy, '任务不存在或发送中')
             if op == 'resend':
                 return self.resend(j, body)
+            if op == 'retry_leg':
+                return self.retry_leg(j, body)
             if op == 'stop_after':
                 require(
                     j['state'] == 'paused'
@@ -590,6 +612,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
                 return j
             if j['state'] == 'queued':
                 if op == 'cancel':
+                    require(not j.get('exchange', {}).get('released_ns'), '交接货物未接续，禁止取消')
                     self.save(j, 'cancelled')
                 else:
                     require(op == 'priority' and valid_business_priority(body.get('priority')), '排队中只可调级或撤销')
@@ -671,18 +694,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
             require(self.supports('chain_options', u.name) and len(segments) == 1, '附加属性只允许已授权直连段')
             segments[0].update(j['spec']['work']['options'][k])
         if j['kind'] == 'transport':
-            work = j['spec'].get('work', {})
-            drop = len(j['legs']) - 2
-            lift = work.get('lift', 0.22)
-            down = work.get('down', 0.085)
-            travel = work.get('travel', lift)
-            if k == 0:
-                segments[-1].update(operation='ForkLoad', start_height=down, end_height=lift)
-            elif k <= drop:
-                for segment in segments:
-                    segment.update(fork_mid_height=travel)
-                if k == drop:
-                    segments[-1].update(operation='ForkUnload', start_height=travel, end_height=down)
+            cargo_leg(j, segments)
         remaining = sum(self.roads().edges[a, b]['length'] for leg in j['legs'][k:] for a, b in leg)
         if j.get('gate') and not k:
             remaining += self.path(j['gate'], j['spec']['target'])[2]
@@ -706,10 +718,16 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
                 if leaving:
                     require(p.get('charging') is False and p.get('auto_charge') is True, '离桩状态未核实')
                     check_permits(dict(p, auto_charge=False))
+                    u.live_permits(p, leaving=True)
                 self.verify_map(u, p)
-                loaded = j['kind'] == 'transport' and 0 < j['leg'] <= len(j['legs']) - 2
+                loaded = needs_load(j)
                 require(
-                    load_matches(p.get('fork'), loaded) and load_matches(u.wire.call(1028), loaded),
+                    all(
+                        load_matches(f, loaded)
+                        and f['fork_pressure_actual'] <= u.caps.capacity
+                        and f.get('fork_auto_flag') is True
+                        for f in (p.get('fork'), u.wire.call(1028))
+                    ),
                     '出发前未核实带货' if loaded else '出发前未核实空载',
                 )
                 start = j['segments'][0]['source_id']
@@ -723,6 +741,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
                 )
                 self.verify_active(u)
                 self.verify_roads(u)
+                self.cargo_before(j, u)
                 require(not self.stop.is_set() and not self.error, '服务已冻结')
                 if not j.get('output_ns'):
                     j['checked_ns'] = time.perf_counter_ns()
@@ -740,6 +759,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
                     and idle_queue(latest)
                     and scan_state(latest) == 0
                     and load_matches(latest.get('fork'), loaded)
+                    and latest['fork']['fork_pressure_actual'] <= u.caps.capacity
                     and not self.stop.is_set()
                     and not self.error,
                     '发送前状态已变化',
@@ -752,7 +772,17 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
                 u.wire.call(3066, {'move_task_list': j['segments']})
             state, reason = 'checking', '已应答，等待逐段回读'
         except Exception as e:
-            state, reason = ('unknown' if sent or j['leg'] else 'rejected'), str(e)
+            state, reason = (
+                'unknown' if sent or j['leg'] or j.get('exchange', {}).get('released_ns') else 'rejected'
+            ), str(e)
+            if not sent:
+                j['blocked_send'] = dict(
+                    task_id=j['segments'][0]['task_id'],
+                    grant=j['grant'],
+                    leg=j['leg'],
+                    detail=reason,
+                    at=now(),
+                )
             if sent and isinstance(e, Rejected):
                 j['rejected_api'] = e.code
                 reason = '控制器明确返回错误，禁止自动重发。' + reason
@@ -834,6 +864,8 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
         area = self.roads().held(j)
         require((round(p['x'] / 0.5), round(p['y'] / 0.5)) in area, '偏离授权区域')
         k = j['leg']
+        if j.get('blocked_send'):
+            raise ValueError('发送前校验未通过，原段尚未发出。' + j['blocked_send']['detail'])
         if j['state'] == 'holding':
             self.holding_pose(j, u, p)
             return
@@ -975,28 +1007,8 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
                     '等待空载任务链叉高核对',
                 )
         if j['kind'] == 'transport':
-            fork = u.wire.call(1028)
-            work = j['spec'].get('work', {})
-            loaded = k < len(j['legs']) - 2
-            expected = (
-                work.get('lift', 0.22)
-                if k == 0
-                else work.get('travel', 0.22)
-                if loaded
-                else work.get('down', 0.085)
-            )
-            for f in (fork, p.get('fork', {})):
-                require(
-                    finite(f.get('fork_pressure_actual'))
-                    and finite(f.get('fork_height'))
-                    and abs(f['fork_height'] - expected) < 0.005
-                    and (
-                        0 < f['fork_pressure_actual'] <= u.caps.capacity
-                        if loaded
-                        else f['fork_pressure_actual'] == 0
-                    ),
-                    '等待货叉高度和载荷核对',
-                )
+            check_permits(p)
+            self.cargo_after(j, u, p)
         if j['kind'] in ('maintenance', 'inspection') and k == len(j['legs']) - 2 and not j.get('receipt'):
             self.save(j, 'awaiting_receipt', '已停靠，仅模拟人工工序。请记录核实结果，确认后才驶离', progress=states)
             return
@@ -1030,6 +1042,8 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
             )
             return
         if k + 1 == len(j['legs']):
+            if self.advance_exchange(j, u):
+                return
             work = j['spec'].get('work', {})
             if work.get('repeats', 1) > 1:
                 j['rounds_done'] = j.get('rounds_done', 0) + 1
@@ -1177,7 +1191,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
                     break
                 if (
                     j['kind'] == 'charge'
-                    or j['spec'].get('robot') not in (None, name)
+                    or selected_vehicle(j) not in (None, name)
                     or self.qualified(name, j['spec'])
                     or any(old['vehicle'] == name for old in j.get('retired', []))
                 ):
@@ -1255,7 +1269,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
         )
         for j in pending:
             spec = j['spec']
-            selected = spec.get('robot')
+            selected = selected_vehicle(j)
             best = None
             reason = '无空闲合格车辆'
             sources = self.reachable_sources(j['goals'][0])
@@ -1277,6 +1291,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery):
                     continue
                 try:
                     legs, cells, distance = self.route(start, j['goals'])
+                    self.workcell_entry(j, legs)
                 except ValueError as exc:
                     reason = str(exc)
                     continue
