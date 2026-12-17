@@ -335,13 +335,14 @@ class Check:
         self.record([98], '归档只移除副本，原库重启后原图仍可读且导航生效版不变')
 
 
-def run_suite(check_cls, cases, folder, base, http, fixtures=None):
+def run_suite(check_cls, cases, folder, base, http, fixtures=None, counts=None):
     folder.mkdir(parents=True, exist_ok=False)
     summary = {}
     with sync_playwright() as runner:
         browser = runner.chromium.launch(channel='msedge')
         for i, name in enumerate(cases):
-            t = Orders(folder / name, 2 if name in ('overview', 'mismatch') else 1, base + i * 200, http + i)
+            count = (counts or {'overview': 2, 'mismatch': 2}).get(name, 1)
+            t = Orders(folder / name, count, base + i * 200, http + i)
             if fixtures:
                 fixtures(t, name)
             try:

@@ -414,6 +414,10 @@ class Controller(Motion, Vehicle):
                     )
                 self.trace_motion('rpc-' + str(op), first if op in (3001, 3002, 3067, 3068) else None)
                 self.checkpoint(True)
+                if op == 6100 and 'lost-scan' in self.faults:
+                    self.faults.discard('lost-scan')
+                    self.trace_motion('scan-reply-lost')
+                    return None
             return result
 
     def dispatch(self, channel, op, data, address):
@@ -739,6 +743,7 @@ if __name__ == '__main__':
             'fail-first',
             'no-pallet',
             'no-recognition',
+            'lost-scan',
             'no-pressure',
             'lose-suffix',
             'bin-offline',
