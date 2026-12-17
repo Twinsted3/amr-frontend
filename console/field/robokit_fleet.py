@@ -55,13 +55,19 @@ def zone(points):
 
 
 def sweep(edges):
-    points = []
+    # occupied_cells uses the identical half-metre quantisation for circular envelopes.
+    # Each repeated centre has exactly the same set of offsets.
+    centres = set()
     for e in edges:
         for a, b in zip(e['points'], e['points'][1:]):
             n = max(1, math.ceil(math.dist(a, b) / 0.25))
-            points.extend([(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n) for i in range(n)])
-        points.append(e['points'][-1])
-    return zone(points)
+            centres.update(
+                (round((a[0] + (b[0] - a[0]) * i / n) * 2), round((a[1] + (b[1] - a[1]) * i / n) * 2))
+                for i in range(n)
+            )
+        x, y = e['points'][-1]
+        centres.add((round(x * 2), round(y * 2)))
+    return zone((x * 0.5, y * 0.5) for x, y in centres)
 
 
 class RoboKitFleet(
@@ -83,6 +89,8 @@ class RoboKitFleet(
         # Fence every outstanding grant before HTTP can expose an actionable state.
         try:
             self.load_traffic()
+            if self.mid and not self.pending:
+                self.roads().prime()
             for job in self.open_jobs():
                 if job.get('vehicle'):
                     self.save(job, 'unknown', '服务重启，等待原授权、控制权、队列和车辆状态对账')
@@ -94,6 +102,12 @@ class RoboKitFleet(
             raise
         self.worker = threading.Thread(target=self.run, daemon=True, name='robokit-coordinator')
         self.worker.start()
+
+    def apply(self, mid, *, reference=False):
+        with self.lock:
+            result = super().apply(mid, reference=reference)
+            self.roads().prime()
+            return result
 
     def validate_graph(self, doc, geo, *, reference=False):
         require(geo['edges'] and not doc.get('advancedLineList'), '需先布站并连接有向曲线')
@@ -159,36 +173,55 @@ class RoboKitFleet(
             ]
 
     def save(self, j, state, detail='', **changes):
+        with self.dispatch.lock, self.db:
+            self.write_job(j, state, detail, **changes)
+        if changes.get('road_hold'):
+            self.road_holds[j['vehicle']] = changes['road_hold']
+
+    def write_job(self, j, state, detail='', **changes):
         proof = j.pop('_cargo_record', None)
         hold = changes.get('road_hold')
         j.update(changes, state=state, detail=detail, revision=j.get('revision', 0) + 1)
-        with self.dispatch.lock, self.db:
-            if hold:
-                self.db.execute(
-                    'INSERT INTO rk_road_holds(job,vehicle,active,body) VALUES(?,?,1,?)',
-                    (j['id'], j['vehicle'], json.dumps(hold)),
-                )
-            if proof and state != 'unknown':
-                self.db.execute(
-                    'INSERT INTO rk_cargo(grant_id,leg,job,vehicle,evidence) VALUES(?,?,?,?,?)',
-                    (proof['grant'], proof['leg'], proof['job'], proof['vehicle'], json.dumps(proof)),
-                )
-            if state == 'sending':
-                # One irreversible intent per grant and leg. Keep it across cycle rollover and reassignment.
-                self.db.execute(
-                    'INSERT INTO rk_intents(grant_id, leg, job, vehicle, map_id, segments) VALUES(?,?,?,?,?,?)',
-                    (j['grant'], j['leg'], j['id'], j['vehicle'], j['map_id'], json.dumps(j['segments'])),
-                )
-            self.db.execute(
-                'UPDATE rk_jobs SET state=?,priority=?,body=? WHERE id=?',
-                (state, j['priority'], json.dumps(j), j['id']),
-            )
-            self.db.execute(
-                'INSERT INTO rk_events(at,vehicle,job,event,detail) VALUES(?,?,?,?,?)',
-                (now(), j.get('vehicle', ''), j['id'], state, detail[:512]),
-            )
         if hold:
-            self.road_holds[j['vehicle']] = hold
+            self.db.execute(
+                'INSERT INTO rk_road_holds(job,vehicle,active,body) VALUES(?,?,1,?)',
+                (j['id'], j['vehicle'], json.dumps(hold)),
+            )
+        if proof and state != 'unknown':
+            self.db.execute(
+                'INSERT INTO rk_cargo(grant_id,leg,job,vehicle,evidence) VALUES(?,?,?,?,?)',
+                (proof['grant'], proof['leg'], proof['job'], proof['vehicle'], json.dumps(proof)),
+            )
+        if state == 'sending':
+            # One irreversible intent per grant and leg. Keep it across cycle rollover and reassignment.
+            self.db.execute(
+                'INSERT INTO rk_intents(grant_id, leg, job, vehicle, map_id, segments) VALUES(?,?,?,?,?,?)',
+                (j['grant'], j['leg'], j['id'], j['vehicle'], j['map_id'], json.dumps(j['segments'])),
+            )
+        self.db.execute(
+            'UPDATE rk_jobs SET state=?,priority=?,body=? WHERE id=?',
+            (state, j['priority'], json.dumps(j), j['id']),
+        )
+        self.db.execute(
+            'INSERT INTO rk_events(at,vehicle,job,event,detail) VALUES(?,?,?,?,?)',
+            (now(), j.get('vehicle', ''), j['id'], state, detail[:512]),
+        )
+
+    def flush_grants(self, batch):
+        # All paths in this group were already excluded from arbitration in memory.
+        # No sender may see a job before SQLite has durably committed every intent.
+        if not batch:
+            return
+        with self.dispatch.lock, self.db:
+            for j, _, changes in batch:
+                self.write_job(j, 'sending', **changes)
+        stamp = time.perf_counter_ns()
+        for j, u, _ in batch:
+            if not j['leg'] and not j.get('commit_ns'):
+                j.update(commit_ns=stamp, command=j['segments'][0]['task_id'])
+            self.busy.add(u.name)
+            self.pool.submit(self.transmit, j, u)
+        batch.clear()
 
     def can_acquire(self, u, data):
         live = [j for j in self.open_jobs() if j.get('vehicle') == u.name]
@@ -723,16 +756,16 @@ class RoboKitFleet(
     def path(self, a, b):
         key = (self.mid, a, b)
         if key not in self.cache:
-            edges = shortest_edges(self.routing_graph(), a, b)
+            roads = self.roads()
+            edges = shortest_edges(self.routing_graph(), a, b, outgoing=roads.forward, transit=roads.transit)
             require(edges and len(edges) <= 64, '空路径或超长路径')
             # Do not run through an intervening workcell as though it were a road.
-            types = {p['instanceName']: p['className'] for p in self.doc['advancedPointList']}
-            require(all(types[e['to']] == 'LocationMark' for e in edges[:-1]), '路径穿过其他作业点')
+            require(all(e['to'] in roads.transit for e in edges[:-1]), '路径穿过其他作业点')
             if len(self.cache) >= 1024:
                 self.cache.clear()
             area = set()
             for e in edges:
-                area.update(self.roads().cells(e['from'], e['to']))
+                area.update(roads.cells(e['from'], e['to']))
             self.cache[key] = (edges, area, sum(e['length'] for e in edges))
         return self.cache[key]
 
@@ -746,7 +779,7 @@ class RoboKitFleet(
             start = end
         return legs, cells, cost
 
-    def dispatch_leg(self, j, u):
+    def dispatch_leg(self, j, u, batch=None):
         k = j['leg']
         segments = [dict(source_id=a, id=b, task_id=uid()) for a, b in j['legs'][k]]
         if j['kind'] == 'chain' and j['spec'].get('work'):
@@ -761,12 +794,12 @@ class RoboKitFleet(
         j['reserve_soc'] = (0.02 if j['kind'] == 'charge' else 0.2) + self.projected(
             u.name, j, j['legs'][k:], remaining, k
         )[2]
-        self.save(j, 'sending', segments=segments, progress=[], intent_ns=time.perf_counter_ns())
-        if not k and not j.get('commit_ns'):
-            j['commit_ns'] = time.perf_counter_ns()
-            j['command'] = segments[0]['task_id']
-        self.busy.add(u.name)
-        self.pool.submit(self.transmit, j, u)
+        initial = batch is not None
+        if not initial:
+            batch = []
+        batch.append((j, u, dict(segments=segments, progress=[], intent_ns=time.perf_counter_ns())))
+        if not initial or len(batch) >= 6:
+            self.flush_grants(batch)
 
     def transmit(self, j, u):
         sent = False
@@ -1460,6 +1493,7 @@ class RoboKitFleet(
         ):
             pending = [j for j in self.open_jobs() if j['state'] == 'queued']
         self.prepare_selection(pending, jobs, idle)
+        batch = []
         for j in pending:
             spec = j['spec']
             selected = self.energy_booking.get(j['id']) or selected_vehicle(j)
@@ -1604,7 +1638,8 @@ class RoboKitFleet(
             areas[name] = cells
             moving.add(name)
             j.update(vehicle=name, start=start, legs=legs, leg=0, grant=uid())
-            self.dispatch_leg(j, self.units[name])
+            self.dispatch_leg(j, self.units[name], batch)
+        self.flush_grants(batch)
         self.cycle_report(jobs, idle, areas, waits)
 
     def check_jobs(self, jobs):

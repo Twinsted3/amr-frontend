@@ -578,6 +578,24 @@ class SiteTests(unittest.TestCase):
         self.task('queued', 'later')
         self.assertEqual(self.peer.calls[3066], 1)
 
+    def test_admission_group_aborts_before_any_wire_send(self):
+        self.start(2)
+        self.provision(2)
+        with self.assertLogs(level='ERROR') as records:
+            with self.site.lock, self.db.lock:
+                self.db.db.executescript(
+                    "CREATE TRIGGER reject_second BEFORE INSERT ON rk_intents "
+                    "WHEN NEW.job='second' BEGIN SELECT RAISE(ABORT,'storage interruption'); END;"
+                )
+                self.submit(
+                    dict(id='first', robot='V1', target='B1'), dict(id='second', robot='V2', target='B2')
+                )
+            wait(lambda: self.site.error)
+        self.assertIn('storage interruption', str(records.output))
+        self.assertEqual(self.db.db.execute('SELECT COUNT(*) FROM rk_intents').fetchone()[0], 0)
+        self.assertEqual([j['state'] for j in self.site.open_jobs()], ['queued', 'queued'])
+        self.assertEqual([s.peer.calls[3066] for s in self.peers], [0, 0])
+
     def test_storage_fence_before_motion(self):
         self.start()
         self.provision()

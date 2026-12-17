@@ -11,14 +11,24 @@ class Roads:
         self.edges = {(e['from'], e['to']): e for e in geo['edges']}
         require(len(self.edges) == len(geo['edges']), '路线重名')
         self.outgoing = {s: [] for s in geo['stations']}
+        self.forward = {s: [] for s in self.stations}
         for a, b in self.edges:
             self.outgoing[a].append(b)
+            self.forward[a].append(self.edges[a, b])
         self.transit = {
             p['instanceName'] for p in doc['advancedPointList'] if p['className'] == 'LocationMark'
         }
         plugs = {p['instanceName'] for p in doc['advancedPointList'] if p['className'] == 'ChargePoint'}
         self.chargers = [(a, b) for a, b in self.edges if a in plugs and b in self.transit]
         self.zones = {}
+
+    def prime(self):
+        # Bound the cache work for a freshly validated map. Larger maps fill on demand.
+        remaining = 250000
+        for a, b in self.edges:
+            if remaining <= 0:
+                break
+            remaining -= len(self.cells(a, b))
 
     def cells(self, a, b):
         if (a, b) not in self.zones:

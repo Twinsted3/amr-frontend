@@ -1,5 +1,7 @@
 """Regression checks for the independent geometric witness and policy boundary."""
 from pathlib import Path
+import math
+import random
 import sys
 import unittest
 
@@ -9,6 +11,49 @@ from field.robokit_policy import checked_policy, business_rank
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_cached_sweep_identical_on_negative_turning_and_half_cells(self):
+        from field.robokit_fleet import sweep, zone
+
+        rng = random.Random(81492)
+        paths = [
+            [(0.25, 0.75), (-0.25, -0.75), (-0.25, -0.75)],
+            [(0.0, 0.0)],
+            [(10.0, 5.0), (13.0, 5.0), (13.0, -6.0)],
+        ]
+        paths.extend(
+            [[(rng.uniform(-9.0, 9.0), rng.uniform(-9.0, 9.0)) for _ in range(5)] for _ in range(50)]
+        )
+        for path in paths:
+            points = []
+            for a, b in zip(path, path[1:]):
+                n = max(1, math.ceil(math.dist(a, b) / 0.25))
+                points.extend(
+                    [(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n) for i in range(n)]
+                )
+            points.append(path[-1])
+            self.assertEqual(sweep([dict(points=path)]), zone(points))
+
+    def test_shortest_valid_path_avoids_shorter_intervening_ap(self):
+        from common.maps import shortest_edges
+        from field.robokit_roads import Roads
+
+        edges = [
+            dict(zip(('from', 'to', 'length'), x))
+            for x in [('A', 'P', 1.0), ('P', 'B', 1.0), ('A', 'L', 3.0), ('L', 'B', 4.0)]
+        ]
+        geo = dict(stations=dict.fromkeys('ABLP'), edges=edges)
+        doc = dict(
+            advancedPointList=[
+                dict(instanceName=n, className='LocationMark' if n != 'P' else 'ActionPoint')
+                for n in geo['stations']
+            ]
+        )
+        roads = Roads(geo, doc, lambda edges: set())
+        self.assertEqual(shortest_edges(geo, 'A', 'B'), edges[:2])
+        self.assertEqual(
+            shortest_edges(geo, 'A', 'B', outgoing=roads.forward, transit=roads.transit), edges[2:]
+        )
+
     def test_continuous_crossing_between_samples(self):
         first = [(1, -10, 0), (101, 10, 0)]
         across = [(1, 0, -10), (101, 0, 10)]
