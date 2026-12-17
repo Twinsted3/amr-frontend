@@ -257,13 +257,19 @@ class Unit:
             require(scan_state(p) == 0, '正在扫图')
         return p
 
-    def live_permits(self, p, *, leaving=False):
+    def live_permits(self, p, *, leaving=False, reset=False):
         # Independent reads immediately before a new execution. Stale pushes alone do not grant permission.
         observed = {}
         for kind in (1006, 1007, 1012, 1050):
             live = self.wire.call(kind)
             observed.update((key, live[key]) for key in QUERY_FIELDS[kind] if key in live)
         observed['fork'] = self.wire.call(1028)
+        if reset:
+            require(
+                observed.get('soft_emc') is True and p.get('soft_emc') is True and scan_state(p) == 0,
+                '未核实当前软急停',
+            )
+            observed['soft_emc'] = False
         if leaving:
             require(
                 observed.get('auto_charge') is True
@@ -358,6 +364,9 @@ class Commissioning(Registry, DeviceOperations):
                 CREATE TABLE IF NOT EXISTS rk_cargo(grant_id TEXT NOT NULL,leg INTEGER NOT NULL,
                     job TEXT NOT NULL,vehicle TEXT NOT NULL,evidence TEXT NOT NULL,PRIMARY KEY(grant_id,leg));
                 CREATE TABLE IF NOT EXISTS rk_redo(original TEXT PRIMARY KEY, successor TEXT NOT NULL UNIQUE);
+                CREATE TABLE IF NOT EXISTS rk_road_holds(job TEXT PRIMARY KEY, vehicle TEXT NOT NULL,
+                    active INTEGER NOT NULL, body TEXT NOT NULL);
+                CREATE UNIQUE INDEX IF NOT EXISTS rk_one_stop ON rk_road_holds(vehicle) WHERE active=1;
                 CREATE TABLE IF NOT EXISTS rk_jobs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE,
                     state TEXT, priority INTEGER, body TEXT);
                 CREATE TABLE IF NOT EXISTS rk_intents(
@@ -372,6 +381,10 @@ class Commissioning(Registry, DeviceOperations):
             """
             )
             state = dispatch.state()
+            self.road_holds = {
+                v: json.loads(data)
+                for v, data in self.db.execute('SELECT vehicle,body FROM rk_road_holds WHERE active=1')
+            }
             profile = [cfg['warehouse'], cfg['vehicles']]
             require(state.setdefault('rk_profile', profile) == profile, '运行库绑定的站场或车队配置不一致')
             self.load_registry(state)
@@ -384,6 +397,7 @@ class Commissioning(Registry, DeviceOperations):
             self.device_intent = state.get('rk_device', {})
             self.closures = state.get('rk_closures', [])
             self.closure_pending = state.get('rk_path_pending', {})
+            self.deferred_path = state.get('rk_deferred_path', {})
             self.reference = state.get('rk_reference', False)
             self.fork_sample = None
             self.tokens = state.get('rk_tokens', {})
@@ -418,6 +432,8 @@ class Commissioning(Registry, DeviceOperations):
     def fence(self):
         require(not self.stop.is_set() and not self.error, self.error or '服务已停止')
         require(not self.closure_pending, '请先核实全车队禁行表')
+        require(not self.deferred_path, '请先完成清场后的路线切换')
+        require(not self.road_holds, '存在未确认清场的路中停车，禁止调试、重定位或切图')
         require(not self.device_intent, '原单车调试未决，按原编号重新核对')
         require(self.writable, '只读部署')
         require(not self.busy and not self.open_jobs(), '请先核对未结束任务')
@@ -597,6 +613,7 @@ class Commissioning(Registry, DeviceOperations):
         with self.lock:
             self.fence()
             require(not self.closures, '请先核对和解除当前图版的封路')
+            require(not self.controls['zones'] and not self.controls['chargers'], '请先核对当前图版的限流区和隔离桩位，再切图')
             require(len(self.units) == len(self.roster), '请先连接全部已登记车辆')
             require(not self.scan and type(mid) is int, '扫图尚未结束或地图编号错误')
             with self.dispatch.lock:
@@ -617,6 +634,7 @@ class Commissioning(Registry, DeviceOperations):
                 except Exception as exc:
                     errors.append(f'{k} {exc}')
             require(not errors, '切图未完成，冻结派单。可重新应用已核对版本。' + ' / '.join(errors[:3]))
+            controls = dict(map_id=mid, revision=self.controls['revision'] + 1, zones={}, chargers={})
             self.persist(
                 map_id=mid,
                 preview_map_id=mid,
@@ -624,7 +642,9 @@ class Commissioning(Registry, DeviceOperations):
                 rk_pending=None,
                 map_cutover=None,
                 rk_reference=reference,
+                rk_controls=controls,
             )
+            self.controls = controls
             self.mid, self.geometry, self.doc, self.tokens, self.pending = mid, geo, doc, results, None
             self.reference = reference
             self.graph_id = self.road_map = None
@@ -972,6 +992,19 @@ class Commissioning(Registry, DeviceOperations):
                 angle = body.get('angle', 0)
                 require(finite(angle) and abs(angle) <= math.pi, '朝向必须为弧度')
                 args = dict(x=x, y=y, angle=angle)
+            if self.controls['zones']:
+                require(not args.get('isAuto'), '限流区生效时请指定定位站或坐标')
+                other_areas = {}
+                for peer in self.units.values():
+                    if peer.name != name:
+                        now_at = peer.observe()
+                        self.verify_map(peer, now_at)
+                        require(stationary(now_at) and idle_queue(now_at), '其他车辆定位或停车状态未核实')
+                        other_areas[peer.name] = self.roads().raster(
+                            [dict(points=[(now_at['x'], now_at['y'])])]
+                        )
+                test = self.roads().raster([dict(points=[(args['x'], args['y'])])])
+                require(not self.blocking(name, test, other_areas), '定位点已有车辆或限流区容量不足')
             self.event(name, op, args)
             call(2002, args)
             reply = call(1021)

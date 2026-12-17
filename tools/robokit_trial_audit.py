@@ -252,9 +252,16 @@ def audit(folder):
         rows.sort()
         for first, second in zip(rows, rows[1:]):
             require(first[1] <= second[0], f'overlap {first[2]} and {second[2]}')
+    geometry = None
+    if options.get('motion_audit'):
+        from robokit_geometry import review
+
+        geometry = review(folder)
+        require(not geometry['violations'], 'overlap found by independent trajectory check')
     return dict(
         elapsed=elapsed_report(folder, window, options, jobs, batches) if options.get('seconds') else None,
         verified_crossings=sum(len(r) for r in crossings.values()),
+        geometry=geometry,
         gate_wait_ms=distribution(gate_wait),
         gate_to_accept_ms=distribution(gate_accept),
         automatic=len(automatic),

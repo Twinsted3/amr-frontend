@@ -211,6 +211,9 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/field/fleet/history' and getattr(self.server,'rk',False):
                 self.reply(field.history(parse_qs(url.query,keep_blank_values=True,max_num_fields=4)))
                 return
+            if path=='/api/field/fleet/traffic' and getattr(self.server,'rk',False):
+                self.reply(field.traffic_history())
+                return
             if path == '/api/health':
                 self.reply({'ready': True, 'pid': os.getpid(), 'mode': self.server.mode,
                             'map_capabilities': MAP_CAPABILITIES, **(field.health() if getattr(self.server,'rk',False) else {})})

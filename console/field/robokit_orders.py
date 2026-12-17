@@ -45,6 +45,9 @@ class OrderOperations:
             if 'id' in params and jobs:
                 job = jobs[0]
                 bind = (job['id'],)
+                cleared = self.db.execute('SELECT body FROM rk_road_holds WHERE job=?', bind).fetchone()
+                if cleared:
+                    result['clearance'] = json.loads(cleared[0])
                 result.update(
                     intents=[
                         dict(grant=g, leg=k, vehicle=v, map_id=m, segments=json.loads(s))

@@ -639,12 +639,15 @@ if __name__ == '__main__':
     parser.add_argument('--inventory', help='独立模拟货架，JSON 为站点到唯一 RFID 正整数的映射')
     parser.add_argument('--motion-log', help='控制器运动、作业、充电和终态记录')
     parser.add_argument('--state-dir', help='控制器独立恢复目录，禁止与调度库共用')
+    parser.add_argument('--manual-parking', help='单车停机检修演练，恢复时从已取消的路中位置人工移回普通站')
     parser.add_argument('--ready-file', help='监听全部建立后，在新文件内写入进程号')
     parser.add_argument('--forget-history', action='store_true', help='重启时清空任务记录，保留地图、位置和货态')
     parser.add_argument('--kinematic', action='store_true', help='采用限速、加减速及参考叉高速度')
     args = parser.parse_args()
     if args.forget_history and not args.state_dir:
         parser.error('丢历史试验需指定控制器恢复目录')
+    if args.manual_parking and (not args.state_dir or args.count != 1 or args.forget_history):
+        parser.error('人工移车需要单车原控制器状态和段历史')
     levels = {}
     for item in args.initial_soc:
         name, sep, value = item.partition('=')
@@ -691,6 +694,24 @@ if __name__ == '__main__':
         peer.charge_rate = args.charge_rate
         if args.state_dir:
             peer.restore(args.state_dir, args.forget_history)
+            if args.manual_parking:
+                target = args.manual_parking
+                if (
+                    peer.station
+                    or peer.queue
+                    or peer.load
+                    or peer.attached
+                    or peer.charging
+                    or peer.history.get(peer.finished) not in (5, 6)
+                    or peer.types.get(target) != 'LocationMark'
+                    or peer.fork.get('fork_pressure_actual') != 0
+                    or any(peer.emergency.values())
+                ):
+                    raise ValueError('仅支持无未决动作且已空载停在路中的独立控制器')
+                peer.station = target
+                peer.x, peer.y = peer.points[target]
+                peer.angle = peer.angles[target]
+                peer.trace_motion('maintenance-parked')
             peer.checkpoint(True)
 
     peers = [

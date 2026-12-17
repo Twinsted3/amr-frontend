@@ -231,6 +231,7 @@ class Trial:
         self.drain = 0.001
         self.children = []
         self.controller_args = []
+        self.motion_audit = False
         self.log = (self.folder / 'process.log').open('wb')
 
     def spawn(self, *args):
@@ -320,6 +321,7 @@ class Trial:
                     *(['--start-low'] if self.start_low else []),
                     '--accept-log',
                     self.folder / f'accepted-{i}.jsonl',
+                    *(['--motion-log', self.folder / f'motion-{i}.jsonl'] if self.motion_audit else []),
                     *(['--drop-reply'] if self.drop else []),
                     *self.controller_args,
                 )
@@ -529,6 +531,7 @@ if __name__ == '__main__':
     p.add_argument('--mixed', action='store_true')
     p.add_argument('--rounds', type=int, default=1)
     p.add_argument('--drop', action='store_true')
+    p.add_argument('--motion-audit', action='store_true', help='另存每个控制器进程的独立位置、作业与充电轨迹')
     p.add_argument('--auto', action='store_true')
     p.add_argument('--speed', type=float, default=8.0)
     p.add_argument('--traffic', choices=('throat', 'cross', 'junction', 'network', 'linked'))
@@ -566,6 +569,7 @@ if __name__ == '__main__':
     trial = Trial(args.folder, args.count, args.base, args.http, args.drop, args.speed)
     trial.bypass = args.bypass
     trial.stream = args.stream
+    trial.motion_audit = args.motion_audit
     settings = roster(args.count, args.base)
     settings['dispatch_policy'] = dict(mode=args.strategy)
     trial.start_low = args.start_low

@@ -50,6 +50,20 @@
 
 设置项可单独更新。权重须为 0 到 10 的有限数，不可全为零。策略为 adaptive、balanced、distance 或 classic，计算见[算法说明](../调度算法说明.md)。已派任务的 selection 对应当次决策，后续转派保留 earlier_selections。请求重放不得绕过图版、锁、原授权和状态复核。
 
+### 区域、道路与恢复
+
+操作统一发往 `/api/field/fleet/tasks`。写入须确认当前 map_id 和 confirm=true。地图、权限、车辆状态或操作对象不符时返回 HTTP 409，保留原授权及请求时间。
+
+| 操作 | 参数与结果 |
+|---|---|
+| set_traffic_zone | 另传 traffic.revision 作为 revision、zone、stations 和整数 capacity。以指定站点及其被路径覆盖的范围计入占用。在途不允许改容量。stations 为空数组可解除同名限流 |
+| set_charger | 另传 traffic.revision、charger、布尔值 available 和核实原因 reason。已隔离的 CP 不参与新补能，在该桩有未结授权时不能改检修状态 |
+| close_path / open_path | 若传 defer=true，可在普通任务在途时登记切换。停止新授权，原任务确认清场后逐车核对 3059。已授予等待线或正在执行联合让行时禁止直接修改。cancel_path_request 仅可撤回同一路线尚未发至控制器的请求 |
+| reset_paused | 仅模拟授权支持 reset 和 redispatch 的设备。需要已确认暂停的 grant、robot、revision、id、reason。核对 1012、停稳、未决段和货物后，6004 复位，保留暂停。继续需独立执行 resume |
+| confirm_clear | 若任务在路中取消或失败，rk_road_holds 的记录继续阻断新授权。必须已在原段的普通停车站，另传 id、robot、grant、station 和人工复核 reason。只读两次重复核实控制器，不靠重定位或人工点击更改物理位置。原终态保留 |
+
+`GET /api/field/fleet/traffic` 读取最近 100 起等待环和 100 条冲突。protected 代表没有可证明的安全让行，rotating 为逐辆执行中，resolved 表示全部原业务及让行完成，interrupted 表示单据发生变化或旧计划未成功。人工解除需独立核实处置事件，不能按 interrupted 数量直接推算。
+
 ### 多工位与交接
 
 单车搬运可追加 `"additional":[{"pickup":"Q","target":"D"}]`，按顺序完成 1 至 15 对附加取卸后才驶离。取卸点为 AP，工位路径须倒入正出，进入与退出经过同一 LM。配置 prepoint 时必须与该 LM 相符。前置站、工艺高度、叉载、终态或停车证据不一致均保留占用。

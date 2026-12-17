@@ -236,3 +236,155 @@ class Recovery:
         self.occupancy(self.open_jobs())
         self.submit([dict(j['spec'], id=body['new_id'])], self.mid, received_ns, redo=link)
         return {'id': body['new_id'], 'redo_of': link}
+
+    def reset_paused(self, j, body):
+        from field.robokit_evidence import check_permits
+        from field.robokit_cargo import needs_load
+
+        self.require_current(j, body)
+        u = self.units.get(j.get('vehicle'))
+        reason = body.get('reason')
+        require(
+            j['state'] == 'paused'
+            and u
+            and self.supports('reset', u.name)
+            and self.supports('redispatch', u.name)
+            and not j.get('cancel')
+            and isinstance(reason, str)
+            and 0 < len(reason.strip()) <= 160,
+            '仅可核对本授权已暂停的软急停，须记录人工检查结果',
+        )
+        with u.serial:
+
+            def inspect():
+                p = u.guard(idle=False, permit=False)
+                self.verify_map(u, p)
+                self.verify_active(u)
+                self.verify_roads(u)
+                live = u.live_permits(p, reset=True)
+                check_permits(dict(p, soft_emc=False))
+                require(
+                    stationary(p) and stationary(u.wire.call(1005)) and 3 in self.read_segments(u, j, p),
+                    '尚未核实暂停、停车和任务段',
+                )
+                for sample in (p['fork'], live['fork']):
+                    require(
+                        load_matches(sample, needs_load(j))
+                        and sample['fork_pressure_actual'] <= u.caps.capacity
+                        and finite(sample.get('fork_height')),
+                        '复位前载荷或叉高无法核实',
+                    )
+                require(abs(live['fork']['fork_height'] - p['fork']['fork_height']) < 0.005, '复位前货叉仍在动作')
+                self.cargo_before(j, u)
+                self.occupancy(self.open_jobs())
+                return p
+
+            first = inspect()
+            require(u.wire.wait_sample(u.wire.count, time.monotonic() + 0.6), '等待下一帧停稳反馈')
+            fresh = inspect()
+            require(
+                first['create_on'] != fresh['create_on']
+                and abs(first['fork']['fork_height'] - fresh['fork']['fork_height']) < 0.005,
+                '未取得两次独立的停稳反馈',
+            )
+            entry = dict(
+                reason=reason.strip(), at_ns=time.perf_counter_ns(), grant=j['grant'], vehicle=u.name
+            )
+            j.setdefault('reset_history', []).append(entry)
+            self.save(j, 'checking', '已登记暂停状态下的软急停复位请求')
+            inspect()
+            u.wire.call(6004, {'status': False})
+            feedback = self.stop_feedback(u, 'soft_reset')
+            require(feedback.get('confirmed'), '软急停复位未核实，保留原授权')
+            p = u.guard(idle=False)
+            self.verify_map(u, p)
+            require(stationary(p) and 3 in self.read_segments(u, j, p), '复位后暂停状态未确认')
+            entry.update(confirmed_ns=time.perf_counter_ns())
+            self.save(j, 'paused', '软急停已复位，原任务仍处于暂停，须另行确认继续')
+            return j
+
+    def confirm_clear(self, body):
+        """An acknowledgement cannot move, re-localize or retire a vehicle by itself."""
+        from field.robokit_orders import timestamp
+
+        name = body.get('robot')
+        held = self.road_holds.get(name)
+        note = body.get('reason')
+        station = body.get('station')
+        require(
+            self.can_run()
+            and held
+            and self.supports('redispatch', name)
+            and name in self.units
+            and name not in self.busy
+            and body.get('confirm') is True
+            and type(body.get('map_id')) is int
+            and body['map_id'] == self.mid == held['map_id']
+            and held['grant'] == body.get('grant')
+            and held['job'] == body.get('id')
+            and isinstance(note, str)
+            and 0 < len(note.strip()) <= 160
+            and station in held['anchors']
+            and station in self.roads().transit,
+            '清场须确认原单、授权、车号、版本、原段普通站和检查结果',
+        )
+        u = self.units[name]
+        with self.dispatch.lock:
+            row = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (held['job'],)).fetchone()
+            require(row, '原始授权记录缺失')
+            j = json.loads(row[0])
+        require(
+            j['state'] in ('cancelled', 'failed')
+            and j['grant'] == held['grant']
+            and j['vehicle'] == name
+            and j.get('road_hold') == held,
+            '终态或占用记录不一致',
+        )
+        with u.serial:
+            ids = [s['task_id'] for s in j['segments']]
+
+            def verify():
+                p = self.recovery_pose(u, station)
+                states = statuses(u.wire.call(1110, {'task_ids': ids}))
+                require(
+                    set(states) == set(ids)
+                    and [states[k] for k in ids] == j['progress']
+                    and all(v in (4, 5, 6) for v in states.values())
+                    and any(v in (5, 6) for v in states.values()),
+                    '原终态无法核实，禁止清场',
+                )
+                self.occupancy(self.open_jobs(), inspecting_stops=True)
+                return p['create_on']
+
+            first = verify()
+            require(u.wire.wait_sample(u.wire.count, time.monotonic() + 0.6), '等待下一帧清场证据')
+            second = verify()
+            require(first != second, '停车证据未更新')
+            resolved = dict(
+                held,
+                station=station,
+                active=False,
+                cleared_at=timestamp(),
+                reason=note.strip(),
+                first=first,
+                second=second,
+            )
+            with self.dispatch.lock, self.db:
+                row = self.db.execute(
+                    'UPDATE rk_road_holds SET body=?,active=0 WHERE job=? AND active=1',
+                    (json.dumps(resolved), held['job']),
+                )
+                require(row.rowcount == 1, '原保护状态已变化')
+                self.db.execute(
+                    'INSERT INTO rk_events(at,vehicle,job,event,detail) VALUES(?,?,?,?,?)',
+                    (
+                        timestamp(),
+                        name,
+                        j['id'],
+                        'road-cleared',
+                        json.dumps(resolved, ensure_ascii=False)[:512],
+                    ),
+                )
+            del self.road_holds[name]
+            self.arrival.set()
+            return dict(confirmed=True, station=station, detail='原终态保持不变，已复核原车空载停靠并清场')

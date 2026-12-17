@@ -132,8 +132,25 @@
       <div class="rk-row">
         <label>有向路线 <select id="rk-road"></select></label>
         <button id="rk-close-road">关闭路线</button><button id="rk-open-road">恢复通行</button>
+        <button id="rk-withdraw" hidden>撤回待清场请求</button>
       </div>
       <p id="rk-road-hint"></p>
+      <h3>区域限流</h3>
+      <form id="rk-zone-form" class="rk-row">
+        <label>区域名 <input id="rk-zone-name" maxlength="64" required></label>
+        <label>站点 <input id="rk-zone-nodes" placeholder="站名用逗号分隔" required></label>
+        <label>容量（台） <input id="rk-capacity" type="number" min="1" value="1" required></label>
+        <button id="rk-zone-save">保存限流</button>
+      </form><div id="rk-zones"></div>
+      <h3>充电桩检修</h3>
+      <form class="rk-row" id="rk-charger-form">
+        <label>充电桩 <select id="rk-charger"></select></label>
+        <label>核实情况 <input id="rk-service-note" maxlength="160" required></label>
+        <button id="rk-service"></button>
+      </form><p id="rk-charger-hint"></p>
+      <h3>互等处理</h3>
+      <div id="rk-active-cases"></div>
+      <button id="rk-case-log">查看最近互等记录</button><div id="rk-cases" hidden></div>
     </details>
     <details class="panel rk-section" id="rk-history"><summary>任务历史与授权追溯</summary>
       <form class="rk-row" id="rk-search">

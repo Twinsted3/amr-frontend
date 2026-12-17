@@ -153,6 +153,7 @@ class RoadOperations:
 
         require(
             self.mid
+            and type(body.get('map_id')) is int
             and body.get('map_id') == self.mid
             and body.get('confirm') is True
             and not self.pending
@@ -169,17 +170,39 @@ class RoadOperations:
             ),
             '未核准全车队线路切换',
         )
-        require(not self.busy and not any(j.get('vehicle') for j in self.open_jobs()), '请等待既有授权清场，禁止改写在途路线')
+        require(not any(case['phase'] == 'rotating' for case in self.cases.values()), '等待让行计划结束后再切换道路')
+        require(not self.road_holds, '仍有未核实的路中停车')
         self.routing_graph()
         name = body.get('path')
-        require(name in self.edge_names, '线路不属于当前图版')
+        require(isinstance(name, str) and name in self.edge_names, '线路不属于当前图版')
+        if body['operation'] == 'cancel_path_request':
+            require(self.deferred_path.get('path') == name and not self.closure_pending, '仅可撤销尚未向车端写入的原路线请求')
+            self.persist(rk_deferred_path={})
+            self.deferred_path = {}
+            self.event('*', 'path-withdrawn', name)
+            self.arrival.set()
+            return dict(detail='已撤销尚未发出的切换请求')
         disable = body['operation'] == 'close_path'
         change = {'map_id': self.mid, 'path': name, 'disabled': disable}
         require(not self.closure_pending or self.closure_pending == change, '请先核对未完成的线路切换')
+        require(not self.deferred_path or self.deferred_path == change, '仅允许一项待清场路线切换')
         before = set(self.closures)
         after = before | {name} if disable else before - {name}
         require(before != after, '线路已是该状态')
-        self.persist(rk_path_pending=change)
+        active = [j for j in self.open_jobs() if j.get('vehicle')]
+        if active or self.busy:
+            require(
+                body.get('defer') is True
+                and not self.closure_pending
+                and not any(j.get('gate') for j in active),
+                '请等待既有授权清场，禁止改写在途路线',
+            )
+            self.persist(rk_deferred_path=change)
+            self.deferred_path = change
+            self.event('*', 'path-request', change)
+            return dict(detail='保留在途授权，暂停新派单。清场后再同步车端禁行表。', deferred=change)
+        self.persist(rk_path_pending=change, rk_deferred_path={})
+        self.deferred_path = {}
         self.closure_pending = change
         self.event('*', 'path-intent', change)
         for u in self.units.values():

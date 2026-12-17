@@ -1,0 +1,425 @@
+"""Map-bound capacity limits, independent conflict records and verified vacancy rotations."""
+import json
+import time
+import uuid
+
+from warehouse_sim.traffic_policy import capacity_blockers, passage_blockers, wait_cycles
+from warehouse_sim.cycle_recovery import CycleVehicle, ring_order
+from field.robokit_orders import EMPTY, timestamp
+from field.robokit_evidence import require
+
+
+def key():
+    return uuid.uuid4().hex
+
+
+class Traffic:
+    def load_traffic(self):
+        with self.dispatch.lock, self.db:
+            self.db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS rk_wait_cases(
+                    id TEXT PRIMARY KEY,phase TEXT NOT NULL,body TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS rk_conflicts(
+                    id TEXT PRIMARY KEY,job TEXT NOT NULL,first_seen INTEGER NOT NULL,body TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS rk_inc_job ON rk_conflicts(job);
+            """
+            )
+            self.cases = {
+                i: json.loads(body)
+                for i, body in self.db.execute(
+                    "SELECT id,body FROM rk_wait_cases WHERE phase IN ('protected','rotating')"
+                )
+            }
+            self.controls = self.dispatch.state().get(
+                'rk_controls', dict(map_id=self.mid, revision=1, zones={}, chargers={})
+            )
+            require(
+                self.controls['map_id'] == self.mid
+                or not (self.controls['zones'] or self.controls['chargers']),
+                '限流或桩位配置与生效图版不符',
+            )
+            self.conflicts = {}
+            for k, body in self.db.execute(
+                """
+                SELECT j.id,c.body FROM rk_jobs j INNER JOIN rk_conflicts c ON j.id=c.job
+                WHERE j.state='queued' ORDER BY c.rowid"""
+            ):
+                saved = json.loads(body)
+                if 'decided_ns' not in saved and not saved.get('retired'):
+                    self.conflicts[k] = saved
+        self.reservations = {}
+        self.cycle_next = {}
+        self.deferred_conflicts = {}
+        self.recheck = {}
+
+    def traffic_view(self):
+        return dict(
+            **self.controls,
+            cases=list(self.cases.values()),
+            editable=self.motion and all(self.supports('closures', n) for n in self.roster)
+        )
+
+    def set_control(self, body):
+        require(
+            self.can_run()
+            and self.traffic_view()['editable']
+            and body.get('confirm') is True
+            and type(body.get('map_id')) is int
+            and body['map_id'] == self.mid
+            and type(body.get('revision')) is int
+            and body['revision'] == self.controls['revision'],
+            '请核实权限、限流修订号和地图版本',
+        )
+        jobs = self.open_jobs()
+        require(
+            not self.busy and not any(c['phase'] == 'rotating' for c in self.cases.values()),
+            '请等待正在签发的授权或让行计划结束',
+        )
+        new = dict(
+            map_id=self.mid,
+            revision=self.controls['revision'] + 1,
+            zones=self.controls['zones'].copy(),
+            chargers=self.controls['chargers'].copy(),
+        )
+        if body['operation'] == 'set_traffic_zone':
+            name, stations, limit = body.get('zone'), body.get('stations'), body.get('capacity')
+            require(not any(j.get('vehicle') for j in jobs), '已有路权，不能变更区域容量')
+            require(
+                isinstance(name, str)
+                and name.strip() == name
+                and 1 <= len(name) <= 64
+                and all(ord(c) >= 32 for c in name),
+                '区域名称无效',
+            )
+            if stations == []:
+                require(name in new['zones'], '区域未配置')
+                del new['zones'][name]
+            else:
+                require(
+                    isinstance(stations, list)
+                    and 1 <= len(stations) <= 200
+                    and all(isinstance(s, str) and s in self.geometry['stations'] for s in stations)
+                    and len(stations) == len(set(stations))
+                    and type(limit) is int
+                    and 1 <= limit <= len(self.units)
+                    and (name in new['zones'] or len(new['zones']) < 64),
+                    '限流区站点或容量无效',
+                )
+                _, areas = self.occupancy(jobs)
+                anchors = self.anchors(stations)
+                require(sum(not a.isdisjoint(anchors) for a in areas.values()) <= limit, '现有停车占用已超过拟设容量')
+                new['zones'][name] = dict(stations=stations, capacity=limit)
+            subject = name
+        else:
+            station = body.get('charger')
+            reason = body.get('reason')
+            require(
+                isinstance(station, str)
+                and station in {x for x, _ in self.roads().chargers}
+                and type(body.get('available')) is bool
+                and isinstance(reason, str)
+                and 1 <= len(reason.strip()) <= 160,
+                '请指定充电桩、状态与核实原因',
+            )
+            require(not any(j.get('vehicle') and station in j['goals'] for j in jobs), '该桩存在未结授权，请先核实停止供电及清场')
+            if body['available']:
+                require(station in new['chargers'], '该桩尚未隔离')
+                del new['chargers'][station]
+            else:
+                new['chargers'][station] = dict(reason=reason.strip(), at=timestamp())
+            subject = station
+        with self.dispatch.lock, self.db:
+            state = self.dispatch.state()
+            state['rk_controls'] = new
+            self.dispatch.store_state(state)
+            self.db.execute(
+                'INSERT INTO rk_events(at,vehicle,job,event,detail) VALUES(?,?,?,?,?)',
+                (timestamp(), '*', '', body['operation'], json.dumps(body, ensure_ascii=False)[:512]),
+            )
+        self.controls = new
+        self.arrival.set()
+        return dict(traffic=self.traffic_view(), detail=subject + ' 管制设置已更新')
+
+    def anchors(self, stations):
+        return {(round(x / 0.5), round(y / 0.5)) for x, y in (self.geometry['stations'][s] for s in stations)}
+
+    def limits(self, name, areas):
+        for region in self.controls['zones'].values():
+            cells = self.anchors(region['stations'])
+            users = {n for n, area in areas.items() if not area.isdisjoint(cells)}
+            blockers = capacity_blockers(users, region['capacity'], name)
+            if blockers:
+                yield cells, users, region['capacity']
+
+    def blocking(self, name, claim, areas, *, include_cases=True):
+        limits = (
+            [
+                (users, limit)
+                for anchors, users, limit in self.limits(name, areas)
+                if not anchors.isdisjoint(claim)
+            ]
+            if self.controls['zones']
+            else ()
+        )
+        blockers = passage_blockers(name, claim, areas.items(), limits)
+        if include_cases:
+            for case_id, reserved in self.reservations.items():
+                if name not in self.cases[case_id]['members'] and not reserved.isdisjoint(claim):
+                    blockers.update(self.cases[case_id]['members'])
+        return sorted(blockers)
+
+    def routing_exclusions(self, name, areas):
+        if not self.controls['zones'] and not self.reservations:
+            return areas
+        result = dict(areas)
+        # Virtual exclusions are used only in path search, never as controller names.
+        for i, (anchors, _, _) in enumerate(self.limits(name, areas)):
+            result['capacity', i] = anchors
+        for case_id, reserved in self.reservations.items():
+            if name not in self.cases[case_id]['members']:
+                result['case', case_id] = reserved
+        return result
+
+    def record_conflict(self, j, name, blockers, via):
+        if j['id'] not in self.conflicts:
+            item = dict(
+                id=key(),
+                run=self.run_id,
+                detected_ns=time.perf_counter_ns(),
+                map_id=self.mid,
+                job=j['id'],
+                blockers=blockers,
+                candidate=name,
+                via=via,
+            )
+            self.conflicts[j['id']] = item
+            self.deferred_conflicts[item['id']] = item
+
+    def flush_conflicts(self):
+        if not self.deferred_conflicts:
+            return
+        with self.dispatch.lock, self.db:
+            self.db.executemany(
+                'INSERT INTO rk_conflicts(id,job,first_seen,body) VALUES(?,?,?,?) '
+                'ON CONFLICT(id) DO UPDATE SET body=excluded.body',
+                [
+                    (c['id'], c['job'], c['detected_ns'], json.dumps(c))
+                    for c in self.deferred_conflicts.values()
+                ],
+            )
+        self.deferred_conflicts.clear()
+
+    def save_case(self, c, phase, reason):
+        if c.get('phase') == phase and c.get('reason') == reason:
+            return
+        item = dict(c, phase=phase, reason=reason, last_ns=time.perf_counter_ns())
+        with self.dispatch.lock, self.db:
+            self.write_case(item)
+        c.update(item)
+        if phase in ('rotating', 'protected'):
+            self.cases[c['id']] = c
+        else:
+            self.cases.pop(c['id'], None)
+            self.recheck.pop(c['id'], None)
+
+    def write_case(self, item):
+        self.db.execute(
+            'INSERT INTO rk_wait_cases(id,phase,body) VALUES (?,?,?) '
+            'ON CONFLICT(id) DO UPDATE SET phase=excluded.phase,body=excluded.body',
+            (item['id'], item['phase'], json.dumps(item)),
+        )
+        self.db.execute(
+            'INSERT INTO rk_events(at,vehicle,job,event,detail) VALUES(?,?,?,?,?)',
+            (
+                timestamp(),
+                ','.join(item['members']),
+                '',
+                'cycle-' + item['phase'],
+                (item['id'] + ' ' + item['reason'])[:512],
+            ),
+        )
+
+    def check_cases(self, jobs):
+        self.reservations = {}
+        self.cycle_next = {}
+        if not self.cases:
+            return
+        open_by_id = {j['id']: j for j in jobs}
+        for item in list(self.cases.values()):
+            order = item.get('sequence') or list(item['jobs'].values())
+            active = None
+            issue = None
+            for job_id in order:
+                row = open_by_id.get(job_id)
+                if row:
+                    if active is None:
+                        active = job_id
+                    if row['map_id'] != item['map_id'] or row['spec'] != item['specs'][job_id]:
+                        issue = '参与单据或图版已变更'
+                        break
+                else:
+                    with self.dispatch.lock:
+                        saved = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (job_id,)).fetchone()
+                    require(saved, '等待环原始任务缺失')
+                    terminal = json.loads(saved[0])
+                    if terminal['state'] != 'succeeded':
+                        issue = '有任务被取消或未成功，结束旧计划并重新审核其余授权'
+                        break
+            if issue:
+                extra = open_by_id.get(item.get('yield_job'))
+                if extra and extra['state'] == 'queued':
+                    self.save(extra, 'cancelled', '等待环发生变化，撤销未下发的让行单', end=timestamp())
+                self.save_case(item, 'interrupted', issue)
+                continue
+            if not active:
+                self.save_case(item, 'resolved', '所有原业务与让行任务均已核实完成')
+                continue
+            if item['phase'] == 'rotating':
+                area = set()
+                for step in item['plan']:
+                    for a, b in step['edges']:
+                        area.update(self.roads().cells(a, b))
+                self.reservations[item['id']] = area
+                for n in item['members']:
+                    self.cycle_next[n] = active
+
+    def park_area(self, node):
+        return self.roads().raster([dict(points=[self.geometry['stations'][node]])])
+
+    def rotation(self, item, by_id, idle, areas, waits):
+        members = item['members']
+        if any(n not in idle or not self.supports('yield', n) or n in self.cycle_next for n in members):
+            return None, '车辆未停稳、无让行权限或已有活动让行'
+        bays = [node for node in self.cfg.get('yield_stations', []) if node in self.roads().transit]
+        if not bays:
+            return None, '没有已指定且有效的让行站'
+        vehicles = []
+        for name in members:
+            job = by_id[item['jobs'][name]]
+            if (
+                job['state'] != 'queued'
+                or job['kind'] not in EMPTY
+                or job.get('yield_order')
+                or job['spec'].get('robot') != name
+                or len(job['goals']) != 1
+            ):
+                return None, '只自动处理已停在普通站且无执行段的指定空载任务'
+            node = idle[name]['current_station']
+            if node not in self.roads().transit:
+                return None, '当前位置不允许空载让行'
+            vehicles.append(
+                CycleVehicle(
+                    name,
+                    node,
+                    job['goals'][0],
+                    None,
+                    frozenset(areas[name]),
+                    tuple(self.geometry['stations'][node]),
+                )
+            )
+        order = ring_order(vehicles, waits)
+        if not order:
+            return None, '等待关系含多个依赖，未证明单个让行站可解'
+        deadline = time.monotonic() + 0.05
+        for i, first in enumerate(order):
+            sequence = order[i:] + order[:i]
+            for bay in bays:
+                if time.monotonic() > deadline:
+                    return None, '本轮搜索到时，保持停车，下轮可重查'
+                if any(bay in (v.start, v.goal) for v in order):
+                    continue
+                plan = []
+                positions = {v.name: v.start for v in order}
+                footprints = dict(areas)
+                costs = {v.name: 0.0 for v in order}
+                moves = [(first, bay)] + [(v, v.goal) for v in sequence[1:]] + [(first, first.goal)]
+                for vehicle, target in moves:
+                    n = vehicle.name
+                    try:
+                        legs, cells, meters = self.route(positions[n], [target])
+                    except ValueError:
+                        break
+                    costs[n] += meters * max(0.0005, self.performance[n].get('empty_soc_per_m', 0.0005))
+                    if self.blocking(n, cells, footprints) or idle[n]['battery_level'] < 0.2 + costs[n]:
+                        break
+                    plan.append(
+                        dict(
+                            vehicle=n, start=positions[n], target=target, edges=legs[0], total_debit=costs[n]
+                        )
+                    )
+                    positions[n] = target
+                    footprints[n] = self.park_area(target)
+                else:
+                    return plan, '已逐段核对让行、接续、回位及占用'
+        return None, '候选让行站均无完整可执行的回位过程'
+
+    def cycle_report(self, jobs, idle, areas, waits):
+        self.flush_conflicts()
+        active = {j['id']: j for j in jobs if j['state'] in ('queued', 'holding')}
+        waits = {k: v for k, v in waits.items() if v.get('job') in active and k not in self.cycle_next}
+        self.cycles = wait_cycles(waits)
+        for group in self.cycles:
+            mapping = {n: waits[n]['job'] for n in group}
+            if len(set(mapping.values())) != len(group):
+                continue
+            found = next((item for item in self.cases.values() if item['jobs'] == mapping), None)
+            if found is None:
+                stamp = time.perf_counter_ns()
+                found = dict(
+                    id=key(),
+                    map_id=self.mid,
+                    members=group,
+                    jobs=mapping,
+                    specs={k: active[k]['spec'] for k in mapping.values()},
+                    run=self.run_id,
+                    detected_ns=stamp,
+                    first_ns=min(
+                        self.conflicts.get(k, {}).get('detected_ns', stamp) for k in mapping.values()
+                    ),
+                    blockers={n: waits[n]['blockers'] for n in group},
+                )
+            if self.recheck.get(found['id'], 0) > time.monotonic():
+                continue
+            plan, reason = self.rotation(found, active, idle, areas, waits)
+            if not plan:
+                self.save_case(found, 'protected', reason)
+                self.recheck[found['id']] = time.monotonic() + 0.8
+                for identity in mapping.values():
+                    self.waiting[identity] = '互等保护 · ' + reason
+                continue
+            # The complete candidate has been checked. Only the first parking
+            # move is created. Every next original job needs a new admission.
+            head = plan[0]
+            target = key()
+            job_id = 'yield-' + target
+            request = dict(id=job_id, robot=head['vehicle'], target=head['target'], priority=100)
+            found['specs'][job_id] = request
+            found.update(
+                phase='rotating',
+                plan=plan,
+                reason=reason,
+                yield_job=job_id,
+                sequence=[job_id] + [mapping[s['vehicle']] for s in plan[1:]],
+                last_ns=time.perf_counter_ns(),
+            )
+            self.submit([request], self.mid, found['detected_ns'], yield_plan=found)
+            self.cases[found['id']] = found
+            self.reservations[found['id']] = set().union(
+                *(self.roads().cells(a, b) for step in plan for a, b in step['edges'])
+            )
+            for name in group:
+                self.cycle_next[name] = job_id
+
+    def traffic_history(self):
+        with self.dispatch.lock:
+            return dict(
+                cases=[
+                    json.loads(row[0])
+                    for row in self.db.execute('SELECT body FROM rk_wait_cases ORDER BY rowid DESC LIMIT 100')
+                ],
+                conflicts=[
+                    json.loads(row[0])
+                    for row in self.db.execute('SELECT body FROM rk_conflicts ORDER BY rowid DESC LIMIT 100')
+                ],
+            )

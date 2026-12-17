@@ -4,7 +4,8 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     inspection:'安全检查',maintenance:'维护保养',chain:'自定义任务'};
   const titles={finish_cycle:'本轮后结束',normal:'普通',urgent:'加急',expedite:'插队',cancel:'取消',
     pause:'暂停',resume:'继续',replace:'替换目标',reassign:'转派',finish_standby:'结束待命',stop_after:'按段截停',
-    receipt:'人工确认',resend:'同号重发',retry_leg:'核实未发段',redo:'新单重做',stop_charge:'中止补能'};
+    receipt:'人工确认',resend:'同号重发',retry_leg:'核实未发段',redo:'新单重做',stop_charge:'中止补能',
+    reset_paused:'暂停中复位',confirm_clear:'复核道路清场'};
   const empty=['move','return','standby'];
   const tr=(items,action='')=>'<tr>'+items.map(v=>'<td>'+escape(v)+'</td>').join('')+action+'</tr>';
   const byType=(s,kind)=>s.stations.filter(n=>s.point_types[n]===kind);
@@ -28,6 +29,9 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       op.push(j.state==='paused'?'resume':'pause');
       if((moving||j.kind==='chain')&&!j.cut&&j.segments?.at(-1)?.operation!=='ForkHeight')op.push('cancel');
     }
+    if(j.state==='paused'&&cars[0]?.soft&&allows('reset')&&allows('redispatch'))op.push('reset_paused');
+    const held=getState().road_holds?.[j.vehicle]?.job===j.id;
+    if(held&&allows('redispatch'))op.push('confirm_clear');
     if(stoppable)op.push('stop_after');
     if(allows('transfer')&&(stoppable||j.state==='holding'||(j.state==='queued'&&canChange))){
       if(moving)op.push('replace');
@@ -40,12 +44,14 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       if(j.missing&&j.kind==='move'&&!j.replayed&&!j.rejected_api&&canChange&&!j.cancel)op.push('resend');
       if(j.blocked_send&&j.kind==='transport')op.push('retry_leg');
     }
-    if(['failed','cancelled'].includes(j.state)&&j.grant&&j.kind==='move'&&canChange&&allows('redispatch'))op.push('redo');
+    if(!held&&['failed','cancelled'].includes(j.state)&&j.grant&&j.kind==='move'&&canChange&&allows('redispatch'))op.push('redo');
     if(j.spec.work?.repeats>1&&!j.finish_cycle&&['paused','executing','checking'].includes(j.state))op.push('finish_cycle');
     return op;
   };
   function detail(j){
-    const list=[j.detail];
+    const list=[j.road_hold&&getState()?.road_holds?.[j.vehicle]?.job!==j.id?'原车已核实清场':j.detail];
+    if(getState()?.vehicles?.[j.vehicle]?.soft&&['executing','paused'].includes(j.state))
+      list.push(j.state==='paused'?'软急停生效，请核实后复位':'软急停生效，须先暂停队列');
     if(j.custody) list.push('货物归属 '+(j.custody.holder||'待核对')+
       (j.custody.observed?.length?' · RFID '+j.custody.observed.join(','):''));
     if(j.exchange)list.push('交接 '+j.exchange.source+' → '+j.exchange.station+' → '+j.exchange.receiver);
@@ -176,21 +182,26 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       retry_leg:'仅用于确认未发出的搬运段，服务器将重新核对载荷、工位和车辆。',
       redo:'以新单号重新选车，原单和失败记录保留。',
       stop_charge:'确认中止本次补能，核实停止供电后才驶离。',
+      reset_paused:'须先核实停车、周边和货物。仅解除该车软急停，确认仍处于暂停后才能另行继续。',
+      confirm_clear:'仅在原车已经移回原授权普通站、空载且停稳后复核。此操作不移动或重定位车辆。',
       finish_standby:'结束待命后车辆可承接其他任务。'
     };
     $('rk-change-caption').textContent=(j.vehicle||j.spec.robot||'自动选车')+' · 图版 #'+j.map_id+' · '+
       (cut?'选择要停靠的中间站。后段取消经确认后，须在任务列表点继续，核实停车后才能变更。':
        descriptions[op]||'变更会保留原始请求、原授权和历史时间记录。');
-    $('rk-change-cut').hidden=!cut;
+    $('rk-change-cut').hidden=!cut&&op!=='confirm_clear';
+    $('rk-change-cut').firstChild.textContent=op==='confirm_clear'?'实停站 ':'截停点 ';
     $('rk-change-target').hidden=op!=='replace';
     $('rk-change-robot').hidden=op!=='reassign';
     $('rk-change-id').hidden=op!=='redo';
-    $('rk-change-note').hidden=op!=='receipt';
+    $('rk-change-note').hidden=!['receipt','reset_paused','confirm_clear'].includes(op);
     $('rk-change-status').textContent='';
     if(cut){
       const choices=j.segments.slice(0,-1).filter((s,i)=>[1,3].includes(j.progress[i]));
       $('rk-cut').replaceChildren(...choices.map(s=>new Option(s.id,s.task_id)));
     }
+    if(op==='confirm_clear')$('rk-cut').replaceChildren(...j.road_hold.anchors
+      .filter(n=>state.point_types[n]==='LocationMark').map(n=>new Option(n,n)));
     options('rk-new-target',byType(state,'LocationMark').filter(n=>n!==j.spec.target));
     options('rk-new-robot',Object.keys(state.vehicles).filter(n=>state.roster.entries[n].enabled&&n!==(j.vehicle||j.spec.robot)));
     $('rk-new-id').value=newId();
@@ -206,7 +217,9 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       $('rk-change-status').textContent='单据或图版已变更，请返回后重新核实。';return;
     }
     const data=context(j,op);
-    if(!$('rk-change-cut').hidden)data.task_id=$('rk-cut').value;
+    if(op==='confirm_clear')data.station=$('rk-cut').value;
+    else if(!$('rk-change-cut').hidden)data.task_id=$('rk-cut').value;
+    if(['reset_paused','confirm_clear'].includes(op))data.reason=$('rk-note').value.trim();
     if(op==='replace')data.target=$('rk-new-target').value;
     if(op==='reassign')data.new_robot=$('rk-new-robot').value;
     if(op==='receipt')data.note=$('rk-note').value.trim();
@@ -296,21 +309,87 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     const path=$('rk-road').value, restricted=s.closed_paths.includes(path);
     const unresolved=s.path_pending?.path;
     const ready=Object.values(s.vehicles).every(v=>v.interfaces?.includes('routes')&&v.features?.includes('closures'));
-    const locked=blocked||!path||!ready||s.tasks.some(j=>j.vehicle&&!['succeeded','cancelled','failed','rejected'].includes(j.state));
+    const active=s.tasks.filter(j=>j.vehicle&&!['succeeded','cancelled','failed','rejected'].includes(j.state));
+    const queued=s.deferred_path?.path;
+    const locked=blocked||!path||!ready||!!queued||!!Object.keys(s.road_holds||{}).length||
+      active.some(j=>j.gate)||s.traffic?.cases.some(c=>c.phase==='rotating');
+    $('rk-close-road').textContent=active.length?'清场后关闭路线':'关闭路线';
+    $('rk-open-road').textContent=active.length?'清场后恢复通行':'恢复通行';
+    $('rk-withdraw').hidden=!queued;
+    $('rk-withdraw').disabled=blocked||!!unresolved;
     $('rk-close-road').disabled=locked||restricted||!!unresolved&&(!s.path_pending.disabled||unresolved!==path);
     $('rk-open-road').disabled=locked||!restricted||!!unresolved&&(s.path_pending.disabled||unresolved!==path);
     $('rk-road-hint').textContent=unresolved?'存在未决路线 '+unresolved+'，仅限核对原操作':
+      queued?'等待清场后切换 '+queued+'，尚未向车端写入':
       !ready?'需全车队启用 routes 接口和线路切换权限':locked?'请先确认地图、写权限及在途车辆清场':
       s.closed_paths.length?'已关闭 '+s.closed_paths.join('、'):'无禁行路线';
+    controls(s,blocked,active);
   }
   for(const [button,operation] of [['rk-close-road','close_path'],['rk-open-road','open_path']]){
     $(button).onclick=()=>{
       const path=$('rk-road').value,map_id=getState()?.active_map_id;
       if(map_id&&path&&confirm('确认对图版 #'+map_id+' 的 '+path+' 执行「'+$(button).textContent+'」？'))
-        send('fleet/tasks',{operation,path,map_id,confirm:true});
+        send('fleet/tasks',{operation,path,map_id,confirm:true,defer:true});
     };
   }
   $('rk-road').onchange=()=>{if(getState())roads(getState(),!getState().motion);};
+  $('rk-withdraw').onclick=()=>{
+    const s=getState();
+    if(s?.deferred_path?.path)send('fleet/tasks',{operation:'cancel_path_request',path:s.deferred_path.path,map_id:s.active_map_id,confirm:true});
+  };
+  function caseTable(cases){
+    const phases={rotating:'让行中',protected:'保护停车',interrupted:'中断',resolved:'已解除'};
+    return table(['车辆','阶段','让行站','说明'],cases.map(c=>tr([c.members.join('、'),phases[c.phase],
+      c.plan?.[0].target,c.reason])),'暂无互等');
+  }
+  function controls(s,blocked,active){
+    const policy=s.traffic;
+    if(!policy)return;
+    const frozen=blocked||!policy.editable||!!active.length||!!s.deferred_path?.path;
+    $('rk-capacity').max=Object.keys(s.vehicles).length;
+    $('rk-zone-save').disabled=frozen;
+    const zones=Object.entries(policy.zones);
+    $('rk-zones').hidden=!zones.length;
+    setMarkup($('rk-zones'),table(['区域','覆盖站点','容量','操作'],zones.map(([n,z])=>
+      tr([n,z.stations.join('、'),z.capacity],'<td><button data-release-zone="'+escape(n)+'">解除</button></td>'))));
+    $('rk-zones').querySelectorAll('button').forEach(b=>b.disabled=frozen);
+    options('rk-charger',byType(s,'ChargePoint'));
+    const cp=$('rk-charger').value;
+    $('rk-service').disabled=!cp||blocked||!policy.editable||active.some(j=>j.goals.includes(cp));
+    $('rk-service').textContent=policy.chargers[cp]?'恢复可用':'隔离检修';
+    $('rk-charger-hint').textContent=Object.entries(policy.chargers).map(([n,v])=>n+' · '+v.reason).join('，')||
+      (cp?'未隔离充电桩':'当前无充电点');
+    setMarkup($('rk-active-cases'),caseTable(policy.cases));
+  }
+  function control(operation,data){
+    const s=getState();
+    if(!s||!s.traffic?.editable)return;
+    return send('fleet/tasks',{operation,...data,map_id:s.active_map_id,revision:s.traffic.revision,confirm:true});
+  }
+  $('rk-zone-form').onsubmit=e=>{
+    e.preventDefault();
+    const zone=$('rk-zone-name').value.trim();
+    const stations=$('rk-zone-nodes').value.split(/[,，]/).map(x=>x.trim());
+    if(confirm('确认更新区域 '+zone+' 的通行容量？'))control('set_traffic_zone',{zone,stations,capacity:$('rk-capacity').valueAsNumber});
+  };
+  $('rk-zones').onclick=e=>{
+    const zone=e.target.closest('[data-release-zone]')?.dataset.releaseZone;
+    if(zone&&confirm('确认解除 '+zone+' 的限流？'))control('set_traffic_zone',{zone,stations:[]});
+  };
+  $('rk-charger').onchange=()=>{if(getState())roads(getState(),!getState().motion);};
+  $('rk-charger-form').onsubmit=e=>{
+    e.preventDefault();
+    const charger=$('rk-charger').value,available=!!getState()?.traffic?.chargers[charger];
+    if(confirm('确认变更 '+charger+' 的检修状态？'))
+      control('set_charger',{charger,available,reason:$('rk-service-note').value.trim()});
+  };
+  $('rk-case-log').onclick=async()=>{
+    try{
+      const data=await request('/api/field/fleet/traffic');
+      setMarkup($('rk-cases'),caseTable(data.cases));
+      $('rk-cases').hidden=false;
+    }catch(e){result(e.message);}
+  };
   let policyVersion=null;
   const coefficients=['travel','congestion','energy'];
   function loadPolicy(){
