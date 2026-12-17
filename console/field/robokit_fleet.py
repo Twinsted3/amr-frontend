@@ -698,6 +698,17 @@ class RoboKitFleet(Commissioning):
                 '充电状态存在异常',
             )
             require(stationary(p) and self.at(p, j['goals'][0]) and p.get('auto_charge') is True, '未确认充电位占用')
+            if j['state'] == 'unknown' or j['power'] == 'stopping' or p.get('battery_level', 0) >= 0.9:
+                # Neither a retained relay flag nor battery rise proves the original docking task.
+                # After reconnect and before a phase change, recheck its terminal history.
+                require(all(v == 4 for v in self.read_segments(u, j, p)) and idle_queue(p), '充电停靠授权无完整终态')
+                live = u.wire.call(1007)
+                require(
+                    live.get('charging') is p.get('charging')
+                    and live.get('auto_charge') is True
+                    and live.get('manual_charge') is False,
+                    '桩位反馈未同步',
+                )
             if j['power'] == 'starting':
                 require(p.get('charging') is True and p['battery_level'] > j['initial_soc'], '等待实际补能')
                 if p['battery_level'] < 0.9:
@@ -705,7 +716,8 @@ class RoboKitFleet(Commissioning):
                         self.save(j, 'charging')
                     return
                 u.guard(permit=False)
-                self.save(j, 'checking', power='stopping')
+                require(live.get('battery_level', 0) >= 0.9, '主动查询未达到断电目标')
+                self.save(j, 'checking', power='stopping', charged_soc=p['battery_level'])
                 u.wire.call(6005, {'status': False})
                 return
             require(p.get('charging') is False and u.wire.call(1007).get('charging') is False, '等待停供确认')
@@ -751,6 +763,7 @@ class RoboKitFleet(Commissioning):
                 self.lab
                 and 5 in states
                 and not j.get('gate')
+                and not j.get('clearance')
                 and j['kind'] == 'move'
                 and not j['spec'].get('robot')
                 and not j.get('cancel')
@@ -830,9 +843,26 @@ class RoboKitFleet(Commissioning):
             u.wire.call(6005, {'status': True})
             return
         check_permits(p)
+        if j.get('clearance') and k == 0:
+            require(
+                self.lab
+                and j['kind'] == 'move'
+                and j['clearance'] == end
+                and idle_queue(p)
+                and p['fork'].get('fork_pressure_actual') == 0
+                and u.wire.call(1028).get('fork_pressure_actual') == 0,
+                '段间清场未确认',
+            )
+            j['cleared_ns'] = time.perf_counter_ns()
         if j.get('gate') and k == 0:
             self.holding_pose(j, u, p)
-            self.save(j, 'holding', '已核实等待线停车，等待共享区域清场', progress=states, stopped_ns=time.perf_counter_ns())
+            self.save(
+                j,
+                'holding',
+                '已核实等待线停车，等待共享区域清场',
+                progress=states,
+                stopped_ns=j.get('stopped_ns', time.perf_counter_ns()),
+            )
             return
         if k + 1 == len(j['legs']):
             work = j['spec'].get('work', {})
@@ -936,7 +966,7 @@ class RoboKitFleet(Commissioning):
         )
         return p
 
-    def admit_gates(self, jobs, areas):
+    def admit_gates(self, jobs, areas, waits):
         # FIFO on the original order sequence. A queued suffix is not a grant.
         for j in jobs:
             if j['state'] != 'holding':
@@ -944,7 +974,10 @@ class RoboKitFleet(Commissioning):
             name = j['vehicle']
             target = j['spec']['target']
             legs, claim, cost = self.route(j['gate'], [target])
-            if any(k != name and not claim.isdisjoint(a) for k, a in areas.items()):
+            blockers = [k for k, a in areas.items() if k != name and not claim.isdisjoint(a)]
+            if blockers:
+                waits[name] = dict(blockers=blockers)
+                self.waiting[j['id']] = '等待线 ' + j['gate'] + ' 已停稳，等待清场 ' + ','.join(blockers)
                 continue
             try:
                 p = self.confirm_gate(j)
@@ -975,7 +1008,11 @@ class RoboKitFleet(Commissioning):
             for j in pending:
                 if need or soc >= 0.9:
                     break
-                if j['kind'] == 'charge' or j['spec'].get('robot') not in (None, name):
+                if (
+                    j['kind'] == 'charge'
+                    or j['spec'].get('robot') not in (None, name)
+                    or any(old['vehicle'] == name for old in j.get('retired', []))
+                ):
                     continue
                 if start not in self.reachable_sources(j['goals'][0]) or start == j['goals'][0]:
                     continue
@@ -1023,14 +1060,14 @@ class RoboKitFleet(Commissioning):
         idle, areas = self.occupancy(jobs)
         self.hold = ''
         self.waiting = {}
-        self.admit_gates(jobs, areas)
+        waits = {}
+        self.admit_gates(jobs, areas, waits)
         moving = {
             j['vehicle']
             for j in jobs
             if j.get('vehicle') and j['state'] not in ('holding', 'paused', 'awaiting_receipt')
         }
         stops = self.cfg.get('holding_stations', []) if self.lab else []
-        waits = {}
         pending = [j for j in jobs if j['state'] == 'queued']
         pending_ids = {j['id'] for j in pending}
         self.conflicts = {key: c for key, c in self.conflicts.items() if key in pending_ids}
@@ -1107,6 +1144,16 @@ class RoboKitFleet(Commissioning):
             if gate:
                 require(j['kind'] == 'move' and gate in stops, '非指定等待点')
                 j.update(gate=gate, goals=[gate])
+            elif stops and j['kind'] == 'move' and not detoured:
+                # On the original graph, stop beyond the merge before retiring its approach.
+                # The whole remaining route stays reserved until this intermediate stop is confirmed.
+                cuts = self.cfg.get('clearance_stations', [])
+                for i in range(len(legs[0]) - 1, 0, -1):
+                    node = legs[0][i - 1][1]
+                    if node in cuts and node in self.roads().transit:
+                        j.update(clearance=node, goals=[node, j['spec']['target']])
+                        legs = [legs[0][:i], legs[0][i:]]
+                        break
             incident = self.conflicts.get(j['id'])
             if incident:
                 j['conflict'] = dict(
@@ -1255,6 +1302,8 @@ class RoboKitFleet(Commissioning):
             for j in jobs:
                 if j['state'] == 'queued':
                     j['detail'] = self.waiting.get(j['id'], '等待派单')
+                elif j['state'] == 'holding' and j['id'] in self.waiting:
+                    j['detail'] = self.waiting[j['id']]
             jobs.extend(
                 json.loads(row[0])
                 for row in self.db.execute(

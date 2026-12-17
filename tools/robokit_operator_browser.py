@@ -1,6 +1,7 @@
 """Exercise registry, commissioning and interrupted charge only on this tool's own loopback trial."""
 import argparse
 import json
+import sys
 from playwright.sync_api import sync_playwright, expect
 from robokit_trial import Trial, roster, wait
 
@@ -65,7 +66,31 @@ def task_controls(page, t, click, local, tab):
     print('Edge jog, stop, navigation debug, cancel location, pause/resume, priority and cancellation OK')
 
 
-def exercise(t, actions=False):
+def holding_controls(page, t):
+    t.provision('throat')
+    page.goto(t.url + '/tasks/fleet')
+    t.orders([dict(id='lead', robot='V1', target='B1'), dict(id='rear', robot='V2', target='B2')])
+    lead = page.locator('tr[data-order=lead]')
+    rear = page.locator('tr[data-order=rear]')
+    lead.locator('[data-act=pause]').click()
+    expect(lead).to_contain_text('已暂停')
+    expect(rear).to_contain_text('等待通行')
+    expect(rear).to_contain_text('H2 → B2')
+    expect(rear).to_contain_text('等待清场 V1')
+    page.screenshot(path=t.folder / 'holding.png', full_page=True)
+    rear.locator('[data-act=cancel]').click()
+    expect(rear).to_contain_text('已取消')
+    lead.locator('[data-act=resume]').click()
+    expect(lead).to_contain_text('已完成', timeout=24000)
+    page.screenshot(path=t.folder / 'released.png', full_page=True)
+    end = t.state()['vehicles']['V2']
+    assert end['station'] == 'H2' and end['stopped']
+    evidence = t.report()
+    assert evidence['legs'] == 2 and not evidence['leg_mismatch'] and not evidence['duplicate_ids']
+    print('Edge verified stationary H2, visible blocker, cancelled suffix, leader completion')
+
+
+def exercise(t, actions=False, holding=False):
     with sync_playwright() as api:
         browser = api.chromium.launch(channel='msedge')
         page = browser.new_page(viewport={'width': 1536, 'height': 960})
@@ -83,6 +108,10 @@ def exercise(t, actions=False):
             page.locator('[data-tab=' + key + ']').click()
 
         try:
+            if holding:
+                holding_controls(page, t)
+                assert not errors, errors
+                return
             if actions:
                 task_controls(page, t, click, local, tab)
                 assert not errors, errors
@@ -189,7 +218,18 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('folder')
     parser.add_argument('--actions', action='store_true', help='逐项复核单车调试和车队任务按钮')
+    parser.add_argument('--holding', action='store_true', help='等待线停车和取消后段')
     args = parser.parse_args()
+    if args.holding:
+        from robokit_trial import holding_stations
+
+        trial = Trial(args.folder, n=2, base=34204, http=18543, speed=4, drop=True)
+        cfg = roster(2, trial.base)
+        cfg['holding_stations'] = holding_stations(2, 'throat')
+        trial.config.write_text(json.dumps(cfg), encoding='utf8')
+        with trial as t:
+            exercise(t, holding=True)
+        sys.exit(0)
     trial = Trial(args.folder, base=26404, http=18536, speed=1 if args.actions else 8)
     config = roster(1, trial.base)
     config['reserve'] = [roster(2, trial.base)['vehicles'][1]]

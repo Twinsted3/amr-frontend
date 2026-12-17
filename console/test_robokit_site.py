@@ -637,6 +637,7 @@ class SiteTests(unittest.TestCase):
         self.task('paused')
         held = self.task('holding', 'next')
         self.assertEqual(held['goals'], ['H2'])
+        self.assertIn('V1', held['detail'])
         self.assertEqual(self.peers[1].peer.calls[3066], 1)
         self.site.close()
         self.site = RoboKitFleet(self.db, self.cfg, True)
@@ -702,3 +703,99 @@ class SiteTests(unittest.TestCase):
         self.assertGreater(task['commit_ns'], energy['complete_ns'])
         self.assertEqual(self.peer.calls[6005], 2)
         self.assertFalse(self.peer.attached)
+
+    def test_original_corridor_handoff_after_clearance(self):
+        self.start(n=2, speed=6, drop=True)
+        self.cfg.update(holding_stations=['M0', 'N0'], clearance_stations=['M0', 'N0'])
+        self.provision(2, 'mixed')
+        self.submit(dict(id='test', target='B1', robot='V1'), dict(id='next', target='B2', robot='V2'))
+        self.task('executing')
+        self.assertNotIn('vehicle', self.task('queued', 'next'))
+        first = self.task('succeeded')
+        second = self.task('succeeded', 'next')
+        self.assertEqual(first['clearance'], 'N0')
+        self.assertEqual(second['gate'], 'M0')
+        self.assertLess(first['cleared_ns'], second['commit_ns'])
+        self.assertLess(second['output_ns'], first['complete_ns'])
+        self.assertLess(first['complete_ns'], second['crossing_ns'])
+        self.assertEqual([s.peer.calls[3066] for s in self.peers], [2, 2])
+
+    def test_lost_power_replies_do_not_enable_unproven_departure(self):
+        self.start(speed=14)
+        self.provision()
+        self.peer.charge_rate = 0.01
+        wire = self.site.units['V1'].wire
+        original = wire.call
+        unavailable = False
+
+        def disturbed(kind, *args, **kwargs):
+            if unavailable and kind == 1110 and args:
+                return dict(task_status_package=dict(task_status_list=[]))
+            answer = original(kind, *args, **kwargs)
+            if kind == 6005:
+                raise OSError('relay reply lost')
+            return answer
+
+        wire.call = disturbed
+        self.submit(dict(id='test', type='charge', robot='V1', target='CP', exit='B1'))
+        self.task('charging')
+        unavailable = True
+        with self.peer.lock:
+            self.peer.soc = 0.91
+        self.task('unknown')
+        time.sleep(0.4)
+        self.assertEqual(self.peer.calls[3066], 1)
+        self.assertEqual(self.peer.calls[6005], 1)
+        self.assertTrue(self.peer.attached)
+        unavailable = False
+        self.task('succeeded')
+        self.assertEqual(self.peer.calls[3066], 2)
+        self.assertEqual(self.peer.calls[6005], 2)
+        self.assertFalse(self.peer.attached or self.peer.charging)
+
+    def test_single_charger_queue_lowest_first(self):
+        self.start(n=2, speed=15, auto=True)
+        doc = layout(2)
+        doc['advancedPointList'].append(
+            dict(instanceName='CP', className='ChargePoint', pos=dict(x=-9, y=4), ignoreDir=True)
+        )
+        for a in ['A1', 'A2']:
+            for u, v in [(a, 'CP'), ('CP', a)]:
+
+                def point(k):
+                    return dict(
+                        instanceName=k,
+                        pos=next(p['pos'] for p in doc['advancedPointList'] if p['instanceName'] == k),
+                    )
+
+                gear = int(u == 'CP')
+                doc['advancedCurveList'].append(
+                    dict(
+                        instanceName=u + '-' + v,
+                        className='DegenerateBezier',
+                        startPos=point(u),
+                        endPos=point(v),
+                        property=[
+                            dict(key='direction', type='int', int32Value=gear, value=('MA==', 'MQ==')[gear])
+                        ],
+                    )
+                )
+        self.mid = self.add(doc)
+        self.site.apply(self.mid)
+        for i, station in enumerate(self.peers, 1):
+            self.op('locate', f'V{i}', station=f'A{i}', map_id=self.mid)
+        wait(lambda: self.site.health()['dispatch_ready'])
+        with self.site.lock:
+            for station, level in zip(self.peers, (0.18, 0.12)):
+                with station.peer.lock:
+                    station.peer.charge_rate = 0.5
+                    station.peer.soc = level
+            wait(lambda: all(u.observe()['battery_level'] < 0.2 for u in self.site.units.values()))
+        wait(lambda: self.site.snapshot()['energy_wait'].get('V1'))
+        self.assertFalse(self.peers[0].peer.calls[3066])
+        wait(lambda: sum(j['state'] == 'succeeded' for j in self.site.snapshot()['tasks']) == 2, 18)
+        rows = sorted(self.site.snapshot()['tasks'], key=lambda j: j['commit_ns'])
+        self.assertEqual([j['vehicle'] for j in rows], ['V2', 'V1'])
+        self.assertLess(rows[0]['complete_ns'], rows[1]['commit_ns'])
+        self.assertTrue(all(j['charged_soc'] >= 0.9 for j in rows))
+        self.assertTrue(all(not s.peer.charging and not s.peer.attached for s in self.peers))

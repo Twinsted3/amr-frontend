@@ -493,10 +493,13 @@ if __name__ == '__main__':
     p.add_argument('--speed', type=float, default=8.0)
     p.add_argument('--traffic', choices=('throat', 'cross', 'junction', 'network'))
     p.add_argument('--whole-route', action='store_true', help='同图全程互斥对照')
+    p.add_argument('--handoff', action='store_true', help='原始无旁路混合图在 M/N 停稳交接')
     p.add_argument('--bypass', action='store_true', help='混合场景为每组增加可选绕行路线')
     p.add_argument('--stream', action='store_true', help='混合场景分区滚动到单，不等待全场清空')
     p.add_argument('--shortest-only', action='store_true', help='同图仅等待主路的对照')
     args = p.parse_args()
+    if args.handoff and (not args.mixed or args.bypass or args.whole_route):
+        p.error('交接仅用于原始 --mixed 无旁路布局')
     if args.traffic and (args.mixed or args.shared or args.bypass):
         p.error('交通样例不能与其他布局混用')
     if args.traffic == 'junction' and args.stream:
@@ -512,6 +515,9 @@ if __name__ == '__main__':
     trial.stream = args.stream
     settings = roster(args.count, args.base)
     settings['reroute'] = not args.shortest_only
+    if args.handoff:
+        lines = [f'{label}{i}' for i in range((args.count + 3) // 4) for label in ('M', 'N')]
+        settings.update(holding_stations=lines, clearance_stations=lines)
     if args.traffic and not args.whole_route:
         settings['holding_stations'] = holding_stations(args.count, args.traffic)
     trial.config.write_text(json.dumps(settings), encoding='utf8')

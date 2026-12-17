@@ -33,6 +33,7 @@ def configuration(path):
             'auto_charge',
             'yield_stations',
             'holding_stations',
+            'clearance_stations',
             'reserve',
             'scan_preview',
             'reroute',
@@ -64,6 +65,14 @@ def configuration(path):
         and len(set(stops)) == len(stops)
         and (not stops or cfg['mode'] == 'loopback'),
         '等待线必须是隔离演练指定的不重复普通站点',
+    )
+    cut = cfg.get('clearance_stations', [])
+    require(
+        isinstance(cut, list)
+        and all(isinstance(n, str) for n in cut)
+        and len(set(cut)) == len(cut)
+        and set(cut) <= set(stops),
+        '段间清场点须为指定等待站的子集',
     )
     robots = cfg.get('vehicles')
     require(isinstance(robots, list) and 1 <= len(robots) <= 100, '配置 1 至 100 台车')

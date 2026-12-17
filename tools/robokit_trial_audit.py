@@ -25,6 +25,69 @@ def distribution(values, limit=None):
     return result
 
 
+def elapsed_report(folder, window, options, jobs, batches):
+    samples = [
+        json.loads(line) for line in (folder / 'samples.jsonl').read_text(encoding='utf8').splitlines()
+    ]
+    begin = window['begin_ns']
+    end = window['closed_ns']
+    require(
+        samples and all(a['elapsed'] < b['elapsed'] for a, b in zip(samples, samples[1:])), 'sample ordering'
+    )
+    require(all(a['ns'] < b['ns'] for a, b in zip(batches, batches[1:])), 'batch ordering')
+    require(begin <= batches[0]['ns'] <= batches[-1]['ns'] <= end, 'batch window')
+    require(max(j['complete_ns'] for j in jobs.values()) <= window['drained_ns'], 'premature drain')
+    arrivals = [begin] + [b['ns'] for b in batches] + [end]
+    sample_times = [0] + [s['elapsed'] for s in samples] + [(window['drained_ns'] - begin) / 1e9]
+    # Overlap with an energy order is an observation, not a causal exclusion.
+    energy = defaultdict(list)
+    for j in jobs.values():
+        if j.get('energy'):
+            energy[j['vehicle']].append((j['received_ns'], j['complete_ns']))
+    overlap = 0
+    windows = defaultdict(list)
+    for j in jobs.values():
+        if j.get('energy'):
+            continue
+        latency = j['output_ns'] - j['received_ns']
+        if latency > 1e9 and any(
+            a < j['output_ns'] and b > j['received_ns'] for a, b in energy[j['vehicle']]
+        ):
+            overlap += 1
+        windows[(j['received_ns'] - begin) // 600_000_000_000].append(latency)
+    report = dict(
+        admission_s=(end - begin) / 1e9,
+        drain_s=(window['drained_ns'] - end) / 1e9,
+        samples=len(samples),
+        min_online=min(s['online'] for s in samples),
+        samples_with_offline=sum(s['online'] != options['count'] for s in samples),
+        samples_with_cycle=sum(bool(s['cycles']) for s in samples),
+        holds=Counter(s['hold'] for s in samples if s['hold']),
+        max_sample_gap_s=round(max(b - a for a, b in zip(sample_times, sample_times[1:])), 3),
+        max_batch_gap_s=round(max(b - a for a, b in zip(arrivals, arrivals[1:])) / 1e9, 3),
+        peak_open=max(s['open'] for s in samples),
+        longest_open_s=max(s['oldest'] for s in samples),
+        late_business_with_same_vehicle_energy_overlap=overlap,
+        energy_reasons=Counter(j['energy']['reason'] for j in jobs.values() if j.get('energy')),
+        business_output_per_10min_ms={str(k): distribution(v, 1000) for k, v in sorted(windows.items())},
+    )
+    if all('rss_bytes' in s for s in samples):
+        report.update(
+            rss_peak_mib=round(max(s['rss_bytes'] for s in samples) / 2**20, 2),
+            rss_last_mib=round(samples[-1]['rss_bytes'] / 2**20, 2),
+            threads_peak=max(s['threads'] for s in samples),
+            fd_peak=max(s['fd'] for s in samples),
+            server_mean_cpu_cores=round(
+                (samples[-1]['cpu_s'] - samples[0]['cpu_s'])
+                / (samples[-1]['elapsed'] - samples[0]['elapsed']),
+                3,
+            )
+            if len(samples) > 1
+            else None,
+        )
+    return report
+
+
 def audit(folder):
     def read(filename):
         return json.loads((folder / filename).read_text(encoding='utf8'))
@@ -98,6 +161,7 @@ def audit(folder):
     incidents = set()
     crossings = defaultdict(list)
     gate_wait = []
+    gate_accept = []
     energy = defaultdict(list)
     business = defaultdict(list)
     for key, j in jobs.items():
@@ -116,7 +180,7 @@ def audit(folder):
             )
             require(last <= event['accepted_ns'] <= finished, key + ' controller event order')
             last = event['accepted_ns']
-            if options.get('traffic') and any(
+            if (options.get('traffic') or options.get('handoff')) and any(
                 (a.startswith('H') and b.startswith('J'))
                 or (a.startswith('J') and b.startswith('H'))
                 or (a.startswith('M') and b.startswith('N'))
@@ -124,6 +188,14 @@ def audit(folder):
                 for a, b in j['legs'][leg]
             ):
                 crossings[(int(name[1:]) - 1) // 4].append((last, finished, key))
+        if j.get('clearance'):
+            require(
+                j['goals'][0] == j['clearance']
+                and len(j['legs']) == 2
+                and j['legs'][0][-1][1] == j['legs'][1][0][0] == j['clearance']
+                and j['output_ns'] <= j['cleared_ns'] <= last,
+                key + ' invalid clearance order',
+            )
         if j.get('gate'):
             require(
                 len(j['legs']) == 2
@@ -133,7 +205,8 @@ def audit(folder):
                 key + ' unverified stop line',
             )
             gate_wait.append(j['crossing_ns'] - j['stopped_ns'])
-        if options.get('traffic'):
+            gate_accept.append(last - j['stopped_ns'])
+        if options.get('traffic') or options.get('handoff'):
             require(j['goals'][-1] == j['spec'].get('exit', j['spec']['target']), key + ' wrong destination')
         require(intents[key, 0][1][0] == j['command'], key + ' wrong first command')
         peer = received[j['command']]['accepted_ns']
@@ -161,8 +234,10 @@ def audit(folder):
         for first, second in zip(rows, rows[1:]):
             require(first[1] <= second[0], f'overlap {first[2]} and {second[2]}')
     return dict(
+        elapsed=elapsed_report(folder, window, options, jobs, batches) if options.get('seconds') else None,
         verified_crossings=sum(len(r) for r in crossings.values()),
         gate_wait_ms=distribution(gate_wait),
+        gate_to_accept_ms=distribution(gate_accept),
         automatic=len(automatic),
         business_ms={k: distribution(v, 1000 if k == 'output' else None) for k, v in business.items()},
         automatic_ms={k: distribution(v, 1000 if k == 'output' else None) for k, v in energy.items()},
@@ -174,7 +249,7 @@ def audit(folder):
         kinds=dict(Counter(j['kind'] for j in jobs.values())),
         ms={k: distribution(v, 1000 if k in ('output', 'accepted') else None) for k, v in metrics.items()},
         negative_peer_deltas=sum(t < 0 for t in metrics['peer_minus_output']),
-        # Only detour is an actual avoidance order. Reselection/wait are delays, not successful controls.
+        # Approach is a real upstream movement, not permission to enter the shared section.
         conflict_to_output_ms={k: distribution(v, 100) for k, v in conflicts.items()},
     )
 
