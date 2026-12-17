@@ -971,6 +971,71 @@ class SiteTests(unittest.TestCase):
         self.peer.sliding = True
         self.assertFalse(self.op('stop')['confirmed'])
 
+    def test_device_versions_reject_boolean_or_floating_ids(self):
+        self.start(profiles=[dict(interfaces=['io'])])
+        self.provision()
+        request = dict(
+            action='output',
+            parameters=dict(id=1, status=True),
+            ticket='wrong-type',
+            confirm=True,
+            map_id=self.mid,
+            revision=self.site.revision,
+        )
+        for key in ('map_id', 'revision'):
+            for wrong in (True, 1.0):
+                with self.subTest(key=key, wrong=wrong), self.assertRaisesRegex(ValueError, '清单修订'):
+                    self.op('device', **{**request, key: wrong})
+        self.assertEqual(self.peer.calls[6001], 0)
+
+    def test_cas_draft_id_cannot_be_claimed_by_another_order(self):
+        from field.task_records import TaskRecords
+
+        self.start()
+        self.provision()
+        records = TaskRecords(self.db)
+        path = records.create(
+            dict(
+                taskName='inspect',
+                taskType='inspection',
+                map_id=self.mid,
+                endPos=dict(station='B1', operation='none'),
+                endPoint='A1',
+            )
+        )
+        chain = records.create(dict(taskName='chain', steps=[dict(source_id='A1', id='B1')]), kind='chain')
+        with self.site.lock:
+            for row in (path, chain):
+                with self.assertRaisesRegex(ValueError, '草稿'):
+                    self.submit(dict(id=row['id'], target='B1'))
+            self.assertFalse(self.site.open_jobs())
+            self.assertEqual(self.peer.calls[3066], 0)
+
+    def test_cas_boolean_map_cannot_release_a_record(self):
+        from field.task_records import TaskRecords
+
+        self.start()
+        self.provision()
+        records = TaskRecords(self.db)
+        self.assertEqual(self.mid, 1)
+        record = records.create(
+            dict(
+                taskName='inspect',
+                taskType='inspection',
+                map_id=self.mid,
+                endPos=dict(station='B1', operation='none'),
+                endPoint='A1',
+            )
+        )
+        with self.site.lock:
+            with self.assertRaisesRegex(ValueError, '地图'):
+                self.site.execute_record(
+                    records,
+                    dict(kind='path', id=record['id'], revision=1, map_id=True),
+                    time.perf_counter_ns(),
+                )
+            self.assertFalse(self.site.open_jobs())
+
     def test_chain_attributes_validate_and_execute(self):
         from field.task_records import TaskRecords
 

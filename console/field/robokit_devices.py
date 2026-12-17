@@ -480,7 +480,9 @@ class DeviceOperations:
             and body.get('confirm') is True
             and isinstance(ticket, str)
             and NAME.fullmatch(ticket)
+            and type(body.get('map_id')) is type(self.mid)
             and body.get('map_id') == self.mid
+            and type(body.get('revision')) is int
             and body.get('revision') == self.revision,
             '写操作须确认车号、图版、清单修订和单次编号',
         )

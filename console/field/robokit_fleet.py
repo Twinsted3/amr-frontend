@@ -13,6 +13,7 @@ import uuid
 from collections import Counter
 
 from field.operations import TASK_ID
+from field.task_records import TABLES as CAS_TABLES, UUID as CAS_UUID
 from field.robokit_roads import Roads, RoadOperations
 from field.robokit_recovery import Recovery, missing_suffix
 from field.robokit_orders import OrderOperations, EMPTY
@@ -321,6 +322,15 @@ class RoboKitFleet(
                     and valid_business_priority(spec.get('priority', 0)),
                     '订单号、车号或优先级无效',
                 )
+                if not from_record and re.fullmatch(CAS_UUID, key):
+                    for table in CAS_TABLES.values():
+                        if self.db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                        ).fetchone():
+                            require(
+                                not self.db.execute(f'SELECT 1 FROM {table} WHERE id=?', (key,)).fetchone(),
+                                '草稿编号已保留，请从原任务记录执行',
+                            )
                 require(
                     dest in kinds
                     and (
@@ -491,7 +501,10 @@ class RoboKitFleet(
                 and record['revision'] == body['revision'],
                 '草稿已归档或版本变化',
             )
-            require(self.mid and body.get('map_id') == self.mid, '地图版本已变化')
+            require(self.mid and type(body.get('map_id')) is int and body['map_id'] == self.mid, '地图版本已变化')
+            require(body.keys() <= {'id', 'kind', 'map_id', 'revision', 'repeats'}, '执行参数须来自原任务记录')
+            if kind == 'chain':
+                require(type(body.get('repeats', 1)) is int and body.get('repeats', 1) == 1, '任务链不能指定循环')
             spec = {'id': record['id']}
             if kind == 'chain':
                 require(
@@ -1734,12 +1747,27 @@ class RoboKitFleet(
                     j['decision'] = self.reasons.get(j['id'])
                 elif j['state'] == 'holding' and j['id'] in self.waiting:
                     j['detail'] = self.waiting[j['id']]
-            jobs.extend(
-                json.loads(row[0])
-                for row in self.db.execute(
-                    "SELECT body FROM rk_jobs WHERE state IN ('cancelled','succeeded','failed','rejected') ORDER BY seq DESC LIMIT 30"
+            # Recent execution means last terminal transition. An older standby or an
+            # interrupted cycle may finish well after dozens of later requests.
+            recent = dict(
+                self.db.execute(
+                    """
+                SELECT j.id,j.body FROM rk_events e JOIN rk_jobs j ON j.id=e.job
+                WHERE e.event IN ('cancelled','succeeded','failed','rejected') AND e.job<>''
+                      AND e.event=j.state
+                ORDER BY e.seq DESC LIMIT 30
+            """
                 )
             )
+            if len(recent) < 30:
+                # Older databases can contain a job without the companion event.
+                for key, raw in self.db.execute(
+                    "SELECT id,body FROM rk_jobs WHERE state IN ('cancelled','succeeded','failed','rejected') ORDER BY seq DESC LIMIT 30"
+                ):
+                    recent.setdefault(key, raw)
+                    if len(recent) >= 30:
+                        break
+            jobs.extend(json.loads(raw) for raw in recent.values())
             if self.road_holds:
                 shown = {j['id'] for j in jobs}
                 for held in self.road_holds.values():

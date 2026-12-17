@@ -1,6 +1,7 @@
 /* Shared CAS path and custom-task workspace. */
 .cas-workspace {
   display: grid;
+  container-type: inline-size;
   gap: 16px;
   min-width: 0;
 }
@@ -39,7 +40,7 @@
   gap: 16px;
   margin-bottom: 8px;
 }
-.cas-task-stats > div {
+.cas-task-stats > button {
   display: flex;
   align-items: center;
   gap: 16px;
@@ -50,6 +51,9 @@
   background: #fff;
   box-shadow: 0 2px 12px #0000001a;
 }
+.cas-task-stats > button { text-align:left; cursor:pointer; }
+.cas-task-stats > button:hover, .cas-task-stats > button:focus-visible { background:#f3f8ff; border-color:#75b9fb; }
+.cas-task-stats > button[aria-pressed="true"] { border-color:#409eff; box-shadow:inset 0 -3px #409eff; }
 .cas-task-stat-icon {
   display: grid;
   flex: 0 0 48px;
@@ -370,6 +374,47 @@
 .cas-task-detail-data dt { background: #f5f7fa; color: #606266; font-weight: 600; }
 .cas-task-dialog pre { margin: 0; padding: 10px; background: #f5f7fa; white-space: pre-wrap; overflow-wrap: anywhere; }
 .cas-task-dialog-body > a.button { justify-self: start; }
+@container (max-width: 1350px) {
+  .cas-task-table table[data-kind="path"] { min-width: 1010px; }
+  .cas-task-table table[data-kind="path"] :is(td, th) { padding: 8px 6px; }
+  .cas-task-table table[data-kind="path"] :is(td, th):nth-child(8) { min-width: 88px; }
+  .cas-task-table table[data-kind="path"] :is(td, th):nth-child(9) { min-width: 72px; }
+  .cas-task-table table[data-kind="path"] .cas-task-actions > div {
+    display: grid;
+    grid-template-columns: repeat(4, max-content);
+    gap: 4px;
+  }
+}
+@container (max-width: 1090px) {
+  .cas-task-table .cas-task-actions { position: static; }
+  .cas-task-table table[data-kind] { min-width:0; display:block; }
+  .cas-task-table thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  .cas-task-table tbody { display:block; }
+  .cas-task-table tbody tr {
+    display:grid;
+    grid-template-columns:repeat(4,minmax(0,1fr));
+    padding:8px 10px;
+    gap:0 6px;
+  }
+  .cas-task-table tbody tr + tr { border-top:2px solid #dce8f4; }
+  .cas-task-table table[data-kind] tbody tr td:nth-child(n) {
+    padding:5px; min-width:0; max-width:none; border:0; background:transparent;
+  }
+  .cas-task-table td[data-label]::before {
+    display:block; content:attr(data-label); font-size:12px; line-height:18px; color:#677589;
+  }
+  .cas-task-table .cas-task-id { grid-column:span 2; }
+  .cas-task-table .cas-task-actions { grid-column:1 / -1; }
+  .cas-task-table table[data-kind="path"] .cas-task-actions > div,
+  .cas-task-table table[data-kind="chain"] .cas-task-actions > div { display:flex; flex-wrap:wrap; gap:6px; }
+}
+@container (max-width: 660px) {
+  .cas-task-table tbody tr { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .cas-task-stats { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@container (max-width: 430px) {
+  .cas-task-table tbody tr { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
 @media (max-width: 1200px) {
   .cas-task-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .cas-task-date-range { grid-column: span 2; }
@@ -382,7 +427,7 @@
 @media (max-width: 540px) {
   .cas-task-stat-icon { flex-basis: 36px; height: 36px; }
   .cas-task-stat-icon svg { width: 20px; height: 20px; }
-  .cas-task-stats > div { gap: 10px; padding: 10px; }
+  .cas-task-stats > button { gap: 10px; padding: 10px; }
   .cas-task-table .cas-task-actions > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cas-task-pagination { gap: 8px; }
   .cas-task-pagination select { width: 93px; }

@@ -7,12 +7,13 @@
   const api = '/api/task-management/';
   const types = {
     transport: '物料搬运', maintenance: '设备维护', inspection: '安全检查', charging: '充电任务',
-    move: '移动后返程', standby: '到站待命', return: '返程',
+    move: sim?'移动后返程':'空载到站', standby: '到站待命', return: '返程',
   };
   const priorities = {low: '低', medium: '中', high: '高'};
   const groups = {
     holding:['paused','等待通行'],awaiting_receipt:['paused','待人工确认'],queued:['pending','待分配'], sending:['running','发送中'], checking:['running','核对中'],
     paused:['paused','已暂停'], charging:['running','充电中'],
+    standby:['running','待命中'],
     draft: ['pending', '待执行'], QUEUED: ['pending', '待分配'],
     accepting: ['running', '等待接单'], accepted: ['running', '已接单'], executing: ['running', '执行中'],
     EXECUTING: ['running', '执行中'], CHARGING: ['running', '充电中'],
@@ -35,7 +36,7 @@
   let records = {path: [], chain: []}, live = {}, nativeMap = {};
   let recordErrors = {path: '', chain: ''}, liveError = '';
   let page = 1, editing = null, editRequest = 0, mapSelection = null, stations = [];
-  let filtersApplied = {}, busy = false, refreshPending = false, loaded = false;
+  let filtersApplied = {}, busy = false, refreshPending = false, refreshStored = false, loaded = false;
 
   async function get(path, body) {
     const response = await fetch(path, body === undefined ? {} : {
@@ -61,7 +62,10 @@
   }
 
   async function refresh(includeStored = false) {
-    if (refreshPending) return;
+    if (refreshPending) {
+      if(includeStored) refreshStored=true;
+      return;
+    }
     refreshPending = true;
     try {
       let checks = [get(sim ? '/api/fleet/state' : '/api/field/state')];
@@ -70,6 +74,13 @@
       if (results[0].status === 'fulfilled') {
         const next = results[0].value;
         if (!sim) {
+          if(live.profile==='rk'&&next.profile==='rk'&&!includeStored){
+            // If an active job disappeared past the 30 recent results, fetch the durable record.
+            const now=new Set(next.tasks.map(row=>row.id));
+            const missing=new Set(live.tasks.filter(j=>!now.has(j.id)&&
+              !['succeeded','cancelled','rejected','failed'].includes(j.state)).map(j=>j.id));
+            if(missing.size&&Object.values(records).some(group=>group.some(r=>missing.has(r.id))))refreshStored=true;
+          }
           live = next;
           if(live.profile==='rk' && !el('fleet-link')){
             const link=document.createElement('a');
@@ -107,10 +118,19 @@
           recordErrors[kind] = result.status === 'rejected' ? result.reason.message : '';
         });
       }
+      if(live.profile==='rk'){
+        const known=new Map(live.tasks.map(job=>[job.id,job]));
+        for(const group of Object.values(records))for(const row of group){
+          const job=known.get(row.id);
+          if(job)Object.assign(row,{state:job.state,submitted:true,robot:job.vehicle||job.spec.robot,
+            detail:job.detail,receipt:job.receipt,rounds_done:job.rounds_done});
+        }
+      }
     } finally {
       refreshPending = false;
       if (includeStored) loaded = true;
       draw();
+      if(refreshStored){refreshStored=false;void refresh(true);}
     }
   }
 
@@ -121,7 +141,7 @@
   function liveRecords() {
     if(live.profile==='rk') return (live.tasks||[]).filter(j=>j.kind!=='chain').map(j=>({
       ...j,bucket:'native',token:'native:'+j.id,taskName:j.id,robot:j.vehicle||j.spec.robot,
-      waypoint:j.spec.work?.via||[],taskType:j.kind==='charge'?'charging':j.kind==='move'?'standby':j.kind,
+      waypoint:j.spec.work?.via||[],taskType:j.kind==='charge'?'charging':j.kind,
       startPos:slot(j.spec.pickup||j.start),endPos:slot(j.spec.target),endPoint:j.spec.exit,
       pry:j.priority===100?'high':j.priority===-100?'low':'medium',created_at:new Date(j.created*1000).toISOString()
     }));
@@ -151,6 +171,7 @@
       if (origin) {
         storedById.delete(row.id);
         return {...origin, ...row, taskName: origin.taskName, bucket: 'linked', token: 'native:' + row.id,
+          ...(live.profile==='rk'?{startPos:origin.startPos,endPos:origin.endPos,waypoint:origin.waypoint}:{}),
           isCycle: origin.isCycle, desc: origin.desc, runHeight: origin.runHeight, endPoint: origin.endPoint};
       }
       return row;
@@ -210,10 +231,13 @@
         return row.endPoint && row.endPos ? '' : '需填写目标位置和停靠点';
       }
       if(!live.motion)return '只读部署';
+      if(live.error)return '调度状态异常，请先核实';
+      if(row.submitted&&!row.spec)return '执行记录已归档，请查看历史';
       if(operation==='receipt'&&row.state==='awaiting_receipt')return '';
       if(operation==='pause'&&row.state==='executing'||operation==='resume'&&row.state==='paused')return '';
-      if(operation==='cancel'&&(['queued','holding'].includes(row.state)||['executing','paused'].includes(row.state)&&
-           ['move','chain'].includes(row.kind)&&row.segments?.at(-1)?.operation!=='ForkHeight')) return '';
+      if(operation==='cancel'&&!row.exchange?.released_ns&&!row.cut&&(['queued','holding'].includes(row.state)||
+           ['executing','paused'].includes(row.state)&&['move','standby','return','chain'].includes(row.kind)&&
+           row.segments?.at(-1)?.operation!=='ForkHeight')) return '';
       return '当前状态不允许该操作';
     }
     if (row.bucket === 'path' || row.bucket === 'chain') {
@@ -243,7 +267,7 @@
     return statePermissions[operation]?.includes(row.state) ? '' : '当前状态不能使用此操作';
   }
 
-  function tableRow(row) {
+  function tableRow(row, header) {
     const group = status(row);
     const steps = mode === 'chain';
     const values = steps ? [row.id, row.taskName, row.desc, group[1]]
@@ -269,7 +293,7 @@
       } else if (!steps && index === 10 && value) {
         content = '<span class="cas-task-state" data-priority="' + escape(row.pry) + '">' + text + '</span>';
       }
-      return '<td' + classes + '>' + content + '</td>';
+      return '<td' + classes + ' data-label="'+escape(header[index])+'">' + content + '</td>';
     }).join('') +
       '<td class="cas-task-actions"><div>' + buttons + '</div></td></tr>';
   }
@@ -311,6 +335,7 @@
     }
     for (const card of el('stats').querySelectorAll('[data-cas-stat]')) {
       card.textContent = loaded ? String(stats[card.dataset.casStat]) : '—';
+      card.closest('button')?.setAttribute('aria-pressed',String((filtersApplied.state||'total')===card.dataset.casStat));
     }
     const found = listed.filter(matches);
     const size = Number(el('size').value), pages = Math.max(1, Math.ceil(found.length / size));
@@ -318,7 +343,7 @@
     const header = mode === 'chain' ? ['ID', '名称', '备注', '状态']
       : ['任务 ID', '任务名称', '任务类型', '起始位置', '目标位置', '必经点', '停靠点', '运货高度（m）',
         '是否循环', '状态', '优先级'];
-    const rowsMarkup = found.slice((page - 1) * size, page * size).map(tableRow).join('');
+    const rowsMarkup = found.slice((page - 1) * size, page * size).map(row=>tableRow(row,header)).join('');
     const empty = rowsMarkup ? '' : '<p class="cas-task-empty">' +
       (loaded ? '暂无匹配任务' : '正在读取任务') + '</p>';
     const focus = document.activeElement;
@@ -367,7 +392,9 @@
     const chain = row.bucket === 'chain' ? '<h3>任务链 JSON</h3><pre>' +
       escape(JSON.stringify(row.steps, null, 2)) + '</pre>' : '';
     const link = sim && ['native', 'linked'].includes(row.bucket)
-      ? '<a class="button" href="/tasks/detail?job=' + encodeURIComponent(row.id) + '">查看执行记录</a>' : '';
+      ? '<a class="button" href="/tasks/detail?job=' + encodeURIComponent(row.id) + '">查看执行记录</a>'
+      : live.profile==='rk'&&(row.submitted||row.spec)
+      ? '<a class="button" href="/tasks/fleet?job='+encodeURIComponent(row.id)+'">查看授权与执行记录</a>' : '';
     el('detail').innerHTML = markup + chain + link;
     el('detail-dialog').showModal();
   }
@@ -569,7 +596,8 @@
           const note=window.prompt('仅用于模拟。在站点 '+row.spec.target+' 核实完成后填写结果，确认后车辆将驶离');
           if(!note?.trim())throw Error('未提交回执，保留工位');
           await get('/api/field/fleet/tasks',{id:row.id,operation,grant:row.grant,note});
-        }else await get('/api/field/fleet/tasks',{id:row.id,operation});
+        }else await get('/api/field/fleet/tasks',{id:row.id,operation,robot:row.vehicle,grant:row.grant,
+          revision:row.revision,map_id:row.map_id});
         notice('请求已登记，执行结果以控制器反馈为准。');
       }catch(error){notice(error.message,true);}
       finally{busy=false;await refresh(true);}
@@ -611,6 +639,13 @@
   }
 
   root.addEventListener('click', event => {
+    const summary=event.target.closest('[data-cas-filter]');
+    if(summary){
+      const key=summary.dataset.casFilter;
+      filters.elements.namedItem('state').value=key==='total'?'':key;
+      filters.requestSubmit();
+      return;
+    }
     const close = event.target.closest('[data-cas-close]');
     if (close) close.closest('dialog').close();
     const tab = event.target.closest('[data-cas-kind]');

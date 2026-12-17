@@ -1,0 +1,264 @@
+"""CAS task records and their durable relation to the live TCP queue."""
+import argparse
+import json
+from pathlib import Path
+
+from playwright.sync_api import expect
+from robokit_catalog_browser import Check, run_suite
+from robokit_trial import wait
+
+
+class Records(Check):
+    def box(self, key):
+        return self.item('cas-task-' + key)
+
+    def field(self, key):
+        return self.box('form').locator('[name=' + key + ']')
+
+    def row(self, name):
+        return self.box('table').locator('tbody tr').filter(has_text=name)
+
+    def action(self, name, operation):
+        return self.row(name).locator('[data-cas-action=' + operation + ']')
+
+    def ready(self):
+        self.goto('/tasks')
+        expect(self.box('table')).to_have_attribute('aria-busy', 'false')
+        expect(self.box('fleet-link')).to_be_visible()
+
+    def tab(self, key):
+        b = self.page.locator('[data-cas-kind=' + key + ']')
+        b.click()
+        expect(b).to_have_attribute('aria-pressed', 'true')
+        expect(self.box('table').locator('table')).to_have_attribute('data-kind', key)
+
+    def opened(self):
+        expect(self.box('form-dialog')).to_be_visible()
+        expect(self.box('save')).to_be_enabled()
+
+    def draft(self):
+        p, t = self.page, self.t
+        t.provision()
+        self.ready()
+        self.tab('chain')
+        expect(self.box('stats')).to_be_hidden()
+        self.tab('path')
+        expect(self.box('stats')).to_be_visible()
+        self.record([129, 130], '切换路径和自定义任务，列表列名、筛选栏与按钮更新')
+        for label in ('取消', '关闭'):
+            self.box('new').click()
+            self.opened()
+            self.field('pathName').fill('aborted')
+            self.box('form').get_by_role('button', name=label, exact=True).click()
+            expect(self.box('form-dialog')).to_be_hidden()
+        assert not self.calls
+        self.record([137, 144, 145], '取消创建与右上角关闭未写入')
+        self.box('new').click()
+        self.opened()
+        self.field('taskType').select_option('transport')
+        self.field('pathName').fill('fixture-one')
+        self.field('pathDesc').fill('本机审查')
+        for k, v in [
+            ('startStation', 'P'),
+            ('endStation', 'D'),
+            ('startOperation', 'pickup'),
+            ('endOperation', 'dropoff'),
+            ('pry', 'high'),
+            ('endPoint', 'B1'),
+        ]:
+            self.field(k).select_option(v)
+        self.field('runHeight').fill('.27')
+        self.field('startHeight').fill('.33')
+        self.field('endHeight').fill('.10')
+        points = self.box('waypoints').locator('li')
+        for name in ('A1', 'B1'):
+            self.box('add-waypoint').click()
+            points.last.locator('select').select_option(name)
+        points.last.locator('[data-cas-waypoint=up]').click()
+        expect(points.first.locator('select')).to_have_value('B1')
+        points.first.locator('[data-cas-waypoint=down]').click()
+        expect(points.first.locator('select')).to_have_value('A1')
+        points.last.locator('[data-cas-waypoint=remove]').click()
+        expect(points).to_have_count(1)
+        self.box('form').locator('.cas-task-switch').click()
+        expect(self.field('isCycle')).to_be_checked()
+        self.shot('path')
+        self.box('save').click()
+        expect(self.row('fixture-one')).to_contain_text('待执行')
+        record = t.api('task-management/path?state=draft')['items'][0]
+        assert record['isCycle'] and record['waypoint'] == ['A1'] and record['runHeight'] == 0.27
+        assert record['startPos']['forkHeight'] == 0.33 and record['endPos']['forkHeight'] == 0.10
+        assert record['map_id'] == t.mid and record['revision'] == 1
+        self.record([139, 140, 141, 142, 143, 146], '必经点增删、上移下移及循环开关保存后按修订 1 和当前地图读回')
+        self.action('fixture-one', 'view').click()
+        expect(self.box('detail')).to_contain_text('本机审查')
+        expect(self.box('detail')).to_contain_text('0.33')
+        self.box('detail-dialog').get_by_role('button', name='关闭', exact=True).last.click()
+        expect(self.box('detail-dialog')).to_be_hidden()
+        self.action('fixture-one', 'edit').click()
+        self.opened()
+        expect(self.field('isCycle')).to_be_checked()
+        self.field('pathName').fill('fixture-edited')
+        self.box('save').click()
+        expect(self.row('fixture-edited')).to_be_visible()
+        latest = t.api('task-management/path/' + record['id'])
+        assert latest['revision'] == 2 and latest['taskName'] == 'fixture-edited'
+        self.action('fixture-edited', 'edit').click()
+        self.opened()
+        other = t.api(
+            'task-management/path/' + record['id'],
+            dict(taskType='transport', taskName='updated-by-2', revision=2, pry='high', map_id=t.mid),
+        )
+        self.field('pathName').fill('stale')
+        self.box('save').click()
+        expect(self.box('form-status')).to_contain_text('更新')
+        assert t.api('task-management/path/' + record['id']) == other and other['revision'] == 3
+        self.box('form').get_by_role('button', name='取消').click()
+        self.record([148, 149, 153, 154, 'T-stale'], '详情高度与备注匹配，修订 2 已保存，旧表单不能覆盖另一入口的修订 3')
+        for i in range(13):
+            t.api('task-management/path', dict(taskName=f'batch-{i:02}', taskType='inspection', map_id=t.mid))
+        self.box('refresh').click()
+        expect(self.box('count')).to_have_text('共 14 条')
+        self.box('next').click()
+        expect(self.box('current')).to_have_text('2')
+        expect(self.box('table').locator('tbody tr')).to_have_count(4)
+        self.box('previous').click()
+        expect(self.box('current')).to_have_text('1')
+        self.box('jump').fill('99')
+        self.box('jump').blur()
+        expect(self.box('current')).to_have_text('2')
+        self.box('size').select_option('20')
+        expect(self.box('table').locator('tbody tr')).to_have_count(14)
+        self.box('size').select_option('50')
+        expect(self.box('current')).to_have_text('1')
+        self.record([131, 135, 136, 'T-size', 'T-jump'], '14 条真实草稿，10/20/50 条每页、跳页、前后翻页及刷新计数一致')
+        for key, n in [('running', 0), ('completed', 0), ('pending', 14), ('total', 14)]:
+            button = p.locator('[data-cas-filter=' + key + ']')
+            button.click()
+            expect(button).to_have_attribute('aria-pressed', 'true')
+            expect(self.box('count')).to_have_text(f'共 {n} 条')
+        filters = self.box('filters')
+        filters.locator('[name=search]').fill('updated')
+        filters.locator('[name=priority]').select_option('high')
+        filters.locator('[name=state]').select_option('pending')
+        filters.locator('[name=from]').fill('2020-02-02')
+        filters.locator('[name=to]').fill('2020-01-01')
+        filters.locator('[type=submit]').click()
+        expect(self.box('notice')).to_contain_text('结束日期')
+        filters.locator('[name=to]').fill('2099-10-10')
+        filters.locator('[type=submit]').click()
+        expect(self.box('count')).to_have_text('共 1 条')
+        expect(self.action('updated-by-2', 'execute')).to_be_disabled()
+        self.shot('query')
+        for width in (1440,1280,860):
+            p.set_viewport_size(dict(width=width,height=940))
+            data=self.box('table').evaluate("""table=>{
+              const cells=[...table.querySelectorAll('tbody tr:first-child td')];
+              const bounds=cells.map(el=>el.getBoundingClientRect());
+              return [document.documentElement.scrollWidth<=innerWidth,
+                bounds.every((b,i)=>bounds.slice(0,i).every(a=>
+                  a.right<=b.left+.5||a.bottom<=b.top+.5||a.left>=b.right-.5||a.top>=b.bottom-.5)),
+                table.scrollWidth<=table.clientWidth+1];
+            }""")
+            assert all(data),(width,data)
+        self.shot('narrow')
+        p.set_viewport_size(dict(width=1440,height=960))
+        filters.locator('[type=reset]').click()
+        expect(self.box('count')).to_have_text('共 14 条')
+        self.record([132, 133, 134], '统计四卡可筛选；非法时间区间拒绝；名称、高优先级、状态、日期交集命中一条；重置恢复全部')
+        self.action('updated-by-2', 'delete').click()
+        self.box('confirm-dialog').locator('[value=dismiss]').click()
+        expect(self.row('updated-by-2')).to_be_visible()
+        self.action('updated-by-2', 'delete').click()
+        self.box('confirm-dialog').locator('[data-cas-close]').click()
+        self.action('updated-by-2', 'delete').click()
+        self.box('confirm-button').click()
+        expect(self.box('count')).to_have_text('共 13 条')
+        assert t.api('task-management/path?state=archived')['items'][0]['id'] == record['id']
+        assert not t.state()['tasks'] and not (t.folder / 'accepted-0.jsonl').read_text()
+        t.restart()
+        self.ready()
+        expect(self.box('count')).to_have_text('共 13 条')
+        self.record([150, 151, 152], '两次撤销删除，最终确认归档，原库重启后仍留 13 条，车端未接收任何段')
+
+    def chain(self):
+        p, t = self.page, self.t
+        t.provision()
+        self.ready()
+        self.tab('chain')
+        self.box('new').click()
+        self.opened()
+        self.field('chainName').fill('height-step')
+        self.field('chainDesc').fill('空载定高')
+        self.field('chainJson').fill('{')
+        self.box('save').click()
+        expect(self.box('form-status')).to_contain_text('JSON')
+        assert not self.calls
+        step = dict(
+            source_id='A1',
+            id='B1',
+            operation='ForkHeight',
+            fork_mid_height=0.34,
+            method='forward',
+            maxSpeed=1.0,
+        )
+        self.field('chainJson').fill(json.dumps([step]))
+        self.box('save').click()
+        expect(self.row('height-step')).to_contain_text('待执行')
+        d = t.api('task-management/chain')['items'][0]
+        assert d['steps'] == [step]
+        self.action('height-step', 'view').click()
+        expect(self.box('detail')).to_contain_text('ForkHeight')
+        self.box('detail-dialog').get_by_role('button', name='关闭').first.click()
+        self.record([138, 147], '非法 JSON 未提交，修正后读回任务链步骤、速度和高度')
+        self.answer = False
+        self.action('height-step', 'execute').click()
+        assert not t.state()['tasks']
+        self.action('height-step', 'execute').click()
+        self.action('height-step', 'pause').click()
+        expect(self.row('height-step')).to_contain_text('已暂停')
+        held = t.task(d['id'], 'paused')
+        for op in ('execute', 'edit', 'delete', 'cancel'):
+            expect(self.action('height-step', op)).to_be_disabled()
+        t.reject(held, 'cancel')
+        assert t.task(d['id'], 'paused')['grant'] == held['grant']
+        self.shot('paused')
+        self.action('height-step', 'resume').click()
+        expect(self.row('height-step')).to_contain_text('已完成', timeout=24000)
+        report = t.verify()
+        assert report['accepted'] == report['completed'] == 1
+        assert t.state()['vehicle']['fork']['fork_height'] == 0.34
+        self.action('height-step', 'view').click()
+        self.box('detail').get_by_role('link', name='查看授权与执行记录').click()
+        expect(self.item('rk-trace')).to_contain_text(held['grant'])
+        self.shot('related')
+        self.record(
+            [156, 157, 184, 'T-trace', 'T-pause', 'T-resume'], '执行自定义直连段、暂停后拒绝撤销及草稿编辑，继续后回读叉高 0.34 m，详情跳到同一授权'
+        )
+        # Push the finished chain out of the 30 most recent wire jobs.
+        t.orders([dict(id='barrier', robot='V1', target='B1', type='standby')])
+        t.task('barrier', 'standby')
+        t.orders([dict(id=f'archive-{i}', robot='V1', target='A1') for i in range(31)])
+        for i in range(31):
+            t.action(t.task(f'archive-{i}', 'queued'), 'cancel')
+        assert not any(j['id'] == d['id'] for j in t.state()['tasks'])
+        self.goto('/tasks?tab=chain')
+        expect(self.row('height-step')).to_contain_text('已完成')
+        expect(self.action('height-step', 'execute')).to_be_disabled()
+        self.action('height-step', 'view').click()
+        self.box('detail').get_by_role('link', name='查看授权与执行记录').click()
+        expect(self.item('rk-trace')).to_contain_text(held['grant'])
+        self.shot('past')
+        t.action(t.task('barrier', 'standby'), 'finish_standby')
+        t.task('barrier', 'succeeded')
+        assert t.verify()['accepted'] == 1
+        self.record(['T-old'], '31 笔撤单后原链从最近列表退出；原 CAS 仍显示终态，无法重复执行，授权号可查')
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('folder', type=Path)
+    names = ['draft', 'chain']
+    p.add_argument('--cases', nargs='+', choices=names, default=names)
+    args = p.parse_args()
+    run_suite(Records, args.cases, args.folder, 37104, 18771)

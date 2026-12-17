@@ -391,6 +391,8 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                     map_id INTEGER NOT NULL, segments TEXT NOT NULL, PRIMARY KEY(grant_id,leg));
                 CREATE INDEX IF NOT EXISTS rk_open ON rk_jobs(state,priority DESC,seq);
                 CREATE INDEX IF NOT EXISTS rk_job_events ON rk_events(job,seq);
+                CREATE INDEX IF NOT EXISTS rk_final_events ON rk_events(seq DESC,job)
+                    WHERE event IN ('cancelled','succeeded','failed','rejected') AND job<>'';
                 CREATE INDEX IF NOT EXISTS rk_job_cargo ON rk_cargo(job);
                 CREATE INDEX IF NOT EXISTS rk_job_intents ON rk_intents(job);
                 CREATE INDEX IF NOT EXISTS rk_active_seq ON rk_jobs(seq)

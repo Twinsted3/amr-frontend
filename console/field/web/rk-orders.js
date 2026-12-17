@@ -76,6 +76,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     }));
   }
   let lastMap, draft=[], dialogJob, selectedAction, cursor, historyQuery='', searchVersion=0;
+  let linkedJob=new URLSearchParams(location.search).get('job');
   function inputState() {
     const s=getState();
     if(!s)return;
@@ -282,7 +283,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       if(j.dock_reviews?.length)html+='<h3>工位超时复核</h3>'+table(['车辆','段号','复核记录'],
         j.dock_reviews.map(v=>tr([v.vehicle,v.task_id,v.note])));
       if(info.cargo.length)html+='<h3>取卸和驶离凭证</h3>'+table(['车辆','阶段','站点','货叉高度（m）','载荷（kg）','标签'],
-        info.cargo.map(c=>tr([c.vehicle,({pickup:'取货',dropoff:'卸货',travel:'途经',exit:'驶离'})[c.stage],c.station,c.height,c.mass,c.tag])));
+        info.cargo.map(c=>tr([c.vehicle,({pickup:'取货',dropoff:'卸货',travel:'带货行驶',approach:'前置站',exit:'空载驶离'})[c.stage],c.station,c.height,c.mass,c.tag])));
       html+='<h3>最新事件</h3>'+table(['时间','车辆','状态','记录'],
         info.events.map(r=>tr([formatTime(r.at),r.vehicle,labels[r.event]||r.event,r.detail])));
       setMarkup($('rk-trace'),html);
@@ -438,6 +439,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     $('rk-save-policy').disabled=blocked||!p.editable||stale;
   }
   return function render(s,pending) {
+    if(linkedJob){const id=linkedJob;linkedJob=null;void showTrace(id);}
     inputState();
     const cars=Object.values(s.vehicles);
     for(const option of $('rk-kind').options){
