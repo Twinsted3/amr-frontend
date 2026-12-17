@@ -37,7 +37,7 @@
     if(job.state==='queued') ops.push(job.priority===100?'normal':'urgent','cancel');
     if(job.state==='executing'||job.state==='paused'){
       ops.push(job.state==='paused'?'resume':'pause');
-      if(['move','chain'].includes(job.kind)) ops.push('cancel');
+      if(['move','chain'].includes(job.kind)&&job.segments?.at(-1)?.operation!=='ForkHeight') ops.push('cancel');
     }
     if(job.spec.work?.repeats>1&&!job.finish_cycle&&['paused','executing','checking'].includes(job.state))ops.push('finish_cycle');
     return ops.map(k=>'<button data-job="'+escape(job.id)+'" data-act="'+k+'">'+
@@ -186,10 +186,28 @@
       }
     }
     $('rk-pose').textContent=geometry?(car.localization_valid?'当前位姿 '+car.pose.map(v=>v.toFixed(3)).join(' / '):'定位待核对')+
-      ' · 点击地图选择坐标，朝向沿用上方输入，需另行确认才发送。':'请先应用地图';
+      ' · 拖动平移，点击选点，朝向沿用上方输入，需另行确认才发送。':'请先应用地图';
     draw();
   }
+  let drag=null, moved=false;
+  canvas.style.touchAction='none';
+  canvas.onpointerdown=e=>{
+    if(!geometry||pending||e.button!==0||!center||drag)return;
+    moved=false;drag={id:e.pointerId,x:e.clientX,y:e.clientY,origin:center,map:mapId};
+    canvas.setPointerCapture(e.pointerId);
+  };
+  canvas.onpointermove=e=>{
+    if(!drag||drag.id!==e.pointerId||drag.map!==mapId)return;
+    const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+    if(!moved&&Math.hypot(dx,dy)<4)return;
+    moved=true;
+    const bounds=canvas.getBoundingClientRect(),k=scale*zoom;
+    center=[drag.origin[0]-dx*1024/bounds.width/k,drag.origin[1]+dy*300/bounds.height/k];
+    draw();
+  };
+  canvas.onlostpointercapture=e=>{if(drag?.id===e.pointerId)drag=null;};
   canvas.onclick=e=>{
+    if(moved){moved=false;return;}
     if(!geometry||pending)return;
     const b=canvas.getBoundingClientRect(),k=scale*zoom;
     mark=[center[0]+((e.clientX-b.left)*1024/b.width-512)/k,center[1]-((e.clientY-b.top)*300/b.height-150)/k];
@@ -212,6 +230,7 @@
     $('rk-map').textContent=state.active_map_name||'未确认生效地图';
     $('rk-hold').textContent=state.error||(state.fork_request?.vehicle?'等待 '+state.fork_request.vehicle+' 货叉稳定反馈':'')||(!state.writable?'只读部署':state.hold||
       (state.cycles.length?'互等，保留占用 '+JSON.stringify(state.cycles):''));
+    document.querySelector('[data-op=scan_sync]').hidden=state.scan.vehicle!==car.id||!['starting','building'].includes(state.scan.state);
     $('rk-scan').textContent=state.scan.vehicle ?
       state.scan.vehicle+' · '+({starting:'等待确认',scanning:'扫图中',building:'等待获取建图结果'})[state.scan.state]:
       '结束扫图后获取建图结果，再到地图库布站、连线并应用。';
@@ -229,7 +248,7 @@
       const op=b.dataset.op;
       b.disabled=pending||(!b.dataset.act&&!registry().connected)||(!b.dataset.act&&!car.online&&op!=='status')
         ||(op==='download'&&!$('rk-source').value)||(op==='scan'&&!!state.scan.vehicle)
-        ||(op==='finish'&&(!state.scan.vehicle||state.scan.vehicle!==car.id))
+        ||(op==='finish'&&(!state.scan.vehicle||state.scan.vehicle!==car.id||state.scan.state==='building'))
         ||(op==='result'&&(state.scan.vehicle!==car.id||state.scan.state!=='building'))
         ||(['locate','locate_xy','cancel_loc'].includes(op)&&!state.active_map_id)
         ||((b.dataset.dir||['fork','raise','lower','translate','rotate','arc'].includes(op))&&!state.motion)||(!state.writable&&!['maps','status','download','verify'].includes(op))
@@ -261,8 +280,9 @@
       if(body.orders)$('rk-id').value=newId();
       const message={acquire:'已核实本服务持有控制权',release:'已确认控制权释放',scan:'控制器正在扫图',
         finish:'已结束扫图，等待生成地图',result:'地图已存为草稿 #'+data.id,download:'已保存地图 #'+data.id,
-        maps:'控制器共 '+(data.maps||[]).length+' 张地图',soft_stop:'已请求软急停，请核对急停和停稳状态',
-        soft_reset:'已请求复位，等待反馈',jog:'限时点动请求已发送',stop:'已请求停止点动',fork_stop:'等待货叉停稳反馈',
+        scan_sync:data.state==='scanning'?'已恢复扫图状态，未重发指令':'已核实控制器空闲，无建图结果',
+        maps:'控制器共 '+(data.maps||[]).length+' 张地图',soft_stop:data.confirmed?'已确认软急停和停稳':'软急停或停稳未核实，请立即现场核对',
+        soft_reset:data.confirmed?'软急停已复位，车辆停稳':'复位待核对',jog:'限时点动请求已发送',stop:data.confirmed?'已确认停止点动并停稳':'尚未核实点动停止',fork_stop:'等待货叉停稳反馈',
         locate:data.readback?'定位查询一致，等待推送':'定位待核对',cancel_loc:data.confirmed?'已取消重定位':'待控制器核实取消状态'};
       result(path==='roster'?'车辆清单已更新，请核对连接和调度状态。':body.orders?'已登记，请核对执行记录。':message[body.op]||(['fork','raise','lower'].includes(body.op)?(data.confirmed?'叉高已核实 '+data.height+' m':'等待货叉高度稳定'):null)||
         '请求结果（执行状态以回读为准） '+JSON.stringify(data,null,2));

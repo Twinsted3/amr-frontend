@@ -82,11 +82,12 @@ class Connection:
         self.stop = threading.Event()
         self.lock = threading.RLock()
         self.sockets = {}
+        self.control_endpoint = None
         self.sequence = 0
         self.last_motion_ns = None
         self.scan_reader = None
         self.scan_active = False
-        self.sample_lock = threading.Lock()
+        self.sample_lock = threading.Condition()
         self.sample = None
         self.count = 0
         self.error = '等待 19301 推送'
@@ -112,6 +113,8 @@ class Connection:
             port = self.ports[kind]
             if port not in self.sockets:
                 self.sockets[port] = self._open(port)
+                if port == 19207:
+                    self.control_endpoint = self.sockets[port].getsockname()
             sock = self.sockets[port]
             self.sequence = (self.sequence + 1) % 65536
             try:
@@ -143,6 +146,8 @@ class Connection:
                             self.scan_active = False
                         return value
             except (ValueError, OSError, RecursionError) as exc:
+                if port == 19207:
+                    self.control_endpoint = None
                 self.sockets.pop(port).close()
                 raise ValueError(f'{kind} 通道异常，{exc}') from exc
 
@@ -172,13 +177,14 @@ class Connection:
                     return
 
     def owns(self, current):
-        with self.lock:
-            sock = self.sockets.get(19207)
-            return (
-                sock is not None
-                and current.get('locked') is True
-                and (current.get('ip'), current.get('port')) == sock.getsockname()
-            )
+        # Immutable peer endpoint observed without waiting for an unrelated status RPC.
+        endpoint = self.control_endpoint
+        return (
+            not self.stop.is_set()
+            and endpoint is not None
+            and current.get('locked') is True
+            and (current.get('ip'), current.get('port')) == endpoint
+        )
 
     def configure_push(self, interval, *, included=None, excluded=None):
         """Queue a single 9300 on this push socket. Never write global 4091."""
@@ -228,6 +234,7 @@ class Connection:
                         with self.sample_lock:
                             self.sample = time.monotonic(), data
                             self.count += 1
+                            self.sample_lock.notify_all()
             except (ValueError, OSError, RecursionError) as exc:
                 with self.sample_lock:
                     self.sample = None
@@ -235,6 +242,13 @@ class Connection:
                     self.configured.clear()
                     self.error = str(exc)
                 self.stop.wait(0.25)
+
+    def wait_sample(self, count, deadline):
+        # A wake-up is only a scheduling hint. Observe and verify fresh data again before acting.
+        with self.sample_lock:
+            return self.sample_lock.wait_for(
+                lambda: self.count != count or self.stop.is_set(), timeout=max(0, deadline - time.monotonic())
+            )
 
     def latest(self):
         with self.sample_lock:

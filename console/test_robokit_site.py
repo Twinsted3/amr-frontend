@@ -305,11 +305,11 @@ class SiteTests(unittest.TestCase):
         self.provision()
         self.op('fork', height=0.22)
         self.assertAlmostEqual(self.peer.fork['fork_height'], 0.22)
-        self.op('soft_stop')
+        self.assertTrue(self.op('soft_stop')['confirmed'])
         with self.assertRaises(ValueError):
             self.op('jog', direction='forward')
         self.assertEqual(self.peer.calls[2010], 0)
-        self.op('soft_reset', confirm=True)
+        self.assertTrue(self.op('soft_reset', confirm=True)['confirmed'])
         self.op('release')
         with self.assertRaises(ValueError):
             self.op('scan')
@@ -420,6 +420,8 @@ class SiteTests(unittest.TestCase):
         self.site.apply(self.mid)
         self.op('locate', station='A1', map_id=self.mid)
         wait(lambda: self.site.units['V1'].public()['localization_valid'])
+        with self.assertRaisesRegex(ValueError, '纳入'):
+            self.submit(dict(id='excluded', target='B1'))
         self.manage('include')
         wait(lambda: self.site.health()['dispatch_ready'])
         self.submit(dict(id='test', target='B1'))
@@ -484,3 +486,138 @@ class SiteTests(unittest.TestCase):
         self.assertFalse(self.peer.attached or self.peer.charging)
         self.assertEqual(self.peer.station, 'B1')
         self.assertEqual(self.peer.calls[6005], 2)
+
+    def bypass_jobs(self, enabled=True):
+        self.start(n=2, speed=6, drop=True)
+        self.site.cfg['reroute'] = enabled
+        self.mid = self.add(layout(2, 'mixed', True))
+        self.site.apply(self.mid)
+        for i in (1, 2):
+            self.op('locate', f'V{i}', station=f'A{i}', map_id=self.mid, angle=0)
+        wait(lambda: self.site.health()['dispatch_ready'])
+        self.submit(dict(id='test', robot='V1', target='B1'), dict(id='other', robot='V2', target='B2'))
+
+    def test_detour_grant_survives_restart(self):
+        self.bypass_jobs()
+        other = self.task('executing', 'other')
+        first = self.task('executing')
+        self.assertEqual('detour', other['conflict']['action'])
+        self.assertEqual(['X0', 'Y0', 'B2'], [s['id'] for s in other['segments']])
+        roads = self.site.roads()
+        self.assertTrue(roads.held(other).isdisjoint(roads.held(first)))
+        with self.assertRaises(ValueError):
+            roads.held(dict(other, legs=first['legs']))
+        for key in ('other', 'test'):
+            self.site.request(dict(id=key, operation='pause'), time.perf_counter_ns())
+            self.task('paused', key)
+        self.site.close()
+        self.site = RoboKitFleet(self.db, self.cfg, True)
+        wait(lambda: self.site.health()['online'] == 2 and all(p.peer.owner is None for p in self.peers))
+        self.acquire()
+        for key in ('test', 'other'):
+            self.task('paused', key)
+        for key in ('test', 'other'):
+            self.site.request(dict(id=key, operation='resume'), time.perf_counter_ns())
+        for key, original in (('test', first), ('other', other)):
+            done = self.task('succeeded', key)
+            for attr in ('grant', 'segments', 'legs', 'command'):
+                self.assertEqual(original[attr], done[attr])
+        self.assertEqual([1, 1], [p.peer.calls[3066] for p in self.peers])
+        with self.db.lock:
+            self.assertEqual(self.db.db.execute('SELECT count(*) FROM rk_intents').fetchone()[0], 2)
+
+    def test_no_detour_preserves_wait_and_cancellation(self):
+        self.bypass_jobs(False)
+        self.task('executing')
+        queued = self.task('queued', 'other')
+        self.assertIn('等待清场', queued['detail'])
+        self.assertNotIn('grant', queued)
+        self.site.request(dict(id='other', operation='cancel'), time.perf_counter_ns())
+        self.task('cancelled', 'other')
+        self.assertFalse(self.peers[1].peer.calls.get(3066))
+
+    def test_reconcile_scan_without_resending(self):
+        self.start()
+        wire = self.site.units['V1'].wire
+        rpc = wire.call
+
+        def interrupted(kind, *args, **kwargs):
+            reply = rpc(kind, *args, **kwargs)
+            if kind in (6100, 6101):
+                raise OSError('response lost')
+            return reply
+
+        wire.call = interrupted
+        with self.assertRaises(OSError):
+            self.op('scan')
+        wait(lambda: self.site.units['V1'].public()['scan'] in (1, 2))
+        self.assertEqual(self.op('scan_sync')['state'], 'scanning')
+        with self.assertRaises(OSError):
+            self.op('finish')
+        wait(lambda: self.site.units['V1'].public()['scan'] == 0)
+        with self.assertRaises(ValueError):
+            self.op('scan_sync')
+        self.assertTrue(self.op('result')['scan_draft'])
+        self.assertEqual((self.peer.calls[6100], self.peer.calls[6101]), (1, 1))
+
+    def test_unreceived_scan_and_stop_feedback(self):
+        self.start()
+        wire = self.site.units['V1'].wire
+        rpc = wire.call
+
+        def missing(kind, *args, **kwargs):
+            if kind == 6100:
+                raise OSError('no connection')
+            return rpc(kind, *args, **kwargs)
+
+        wire.call = missing
+        with self.assertRaises(OSError):
+            self.op('scan')
+        with self.assertRaises(ValueError):
+            self.op('jog', direction='forward')
+        self.assertEqual(self.op('scan_sync'), {})
+        self.assertFalse(self.peer.calls[6100])
+        self.op('jog', direction='forward')
+        self.assertTrue(self.op('stop')['confirmed'])
+        self.assertEqual(self.peer.calls[2000], 1)
+        self.peer.sliding = True
+        self.assertFalse(self.op('stop')['confirmed'])
+
+    def test_chain_attributes_validate_and_execute(self):
+        from field.task_records import TaskRecords
+
+        self.start(speed=14, drop=True)
+        self.provision()
+        records = TaskRecords(self.db)
+
+        def execute(step):
+            r = records.create(
+                dict(taskName='定高试验', steps=[dict(source_id='A1', id='B1', **step)]), kind='chain'
+            )
+            self.site.persist(**{'chain_' + r['id']: [1, self.mid]})
+            return self.site.execute_record(
+                records, dict(id=r['id'], kind='chain', revision=1, map_id=self.mid), time.perf_counter_ns()
+            )['id']
+
+        for extra in [
+            dict(method='backward'),
+            dict(maxSpeed=100),
+            dict(operation='ForkHeight'),
+            dict(operation='ForkLoad'),
+            dict(fork_mid_height=0.35),
+        ]:
+            with self.assertRaises(ValueError):
+                execute(extra)
+        self.assertFalse(self.peer.calls[3066])
+        key = execute(dict(method='forward', operation='ForkHeight', fork_mid_height=0.34, maxSpeed=1.5))
+        live = self.task('executing', key)
+        self.assertEqual(self.site.units['V1'].wire.call(1005)['vx'], 1.5)
+        self.assertNotIn('maxSpeed', live['segments'][0])
+        with self.assertRaisesRegex(ValueError, '定高段'):
+            self.site.request(dict(id=key, operation='cancel'), time.perf_counter_ns())
+        done = self.task('succeeded', key)
+        self.assertEqual(done['segments'][0]['max_speed'], 1.5)
+        self.assertAlmostEqual(self.peer.fork['fork_height'], 0.34)
+        self.assertFalse(self.peer.load)
+        self.assertEqual(self.peer.calls[3066], 1)
+        self.assertFalse(self.peer.calls[3051])

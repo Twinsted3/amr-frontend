@@ -5,7 +5,67 @@ from playwright.sync_api import sync_playwright, expect
 from robokit_trial import Trial, roster, wait
 
 
-def exercise(t):
+def task_controls(page, t, click, local, tab):
+    t.provision()
+    page.goto(t.url + '/vehicles')
+    expect(local('cars')).to_contain_text('已定位')
+    tab('motion')
+    for direction in ('forward', 'reverse', 'left', 'right'):
+        page.locator(f'button[data-dir={direction}]:visible').click()
+        expect(local('result')).to_contain_text('限时点动请求已发送')
+        click('stop')
+        expect(local('result')).to_contain_text('已确认停止点动')
+    for op in ('translate', 'rotate', 'arc'):
+        click(op)
+        expect(local('nav')).to_have_text('运动中')
+        click('cancel_debug')
+        expect(local('nav')).to_have_text('已取消')
+    click('fork_stop')
+    expect(local('result')).to_contain_text('等待货叉停稳反馈')
+    tab('position')
+    click('cancel_loc')
+    expect(local('result')).to_contain_text('已取消重定位')
+    local('location').select_option('A1')
+    click('locate')
+    expect(local('cars')).to_contain_text('已定位')
+    page.goto(t.url + '/tasks/fleet')
+
+    def create(key, target):
+        local('id').fill(key)
+        local('robot').select_option('V1')
+        local('target').select_option(target)
+        local('submit').click()
+
+    def act(key, op):
+        page.locator(f'button[data-job={key}][data-act={op}]').click()
+
+    create('drive', 'B1')
+    act('drive', 'pause')
+    expect(local('jobs')).to_contain_text('已暂停')
+    create('next', 'A1')
+    act('next', 'urgent')
+    act('next', 'normal')
+    act('next', 'cancel')
+    expect(local('jobs')).to_contain_text('已取消')
+    page.screenshot(path=t.folder / 'paused.png')
+    act('drive', 'resume')
+    act('drive', 'cancel')
+    expect(page.locator('tr[data-order=drive]')).to_contain_text('已取消')
+    local('audit').locator('summary').click()
+    expect(local('events')).to_contain_text('drive')
+    events = t.api('field/events')['events']
+    jobs = t.state()['tasks']
+    assert len(jobs) == 2 and all(j['state'] == 'cancelled' for j in jobs)
+    assert sum(row['event'] == 'sending' for row in events) == 1
+    assert not t.state()['vehicle']['station'] and t.state()['vehicle']['stopped']
+    (t.folder / 'actions.json').write_text(
+        json.dumps(dict(events=events, jobs=jobs), ensure_ascii=False, indent=2), encoding='utf8'
+    )
+    page.screenshot(path=t.folder / 'cancelled.png', full_page=True)
+    print('Edge jog, stop, navigation debug, cancel location, pause/resume, priority and cancellation OK')
+
+
+def exercise(t, actions=False):
     with sync_playwright() as api:
         browser = api.chromium.launch(channel='msedge')
         page = browser.new_page(viewport={'width': 1536, 'height': 960})
@@ -23,6 +83,10 @@ def exercise(t):
             page.locator('[data-tab=' + key + ']').click()
 
         try:
+            if actions:
+                task_controls(page, t, click, local, tab)
+                assert not errors, errors
+                return
             page.goto(t.url + '/vehicles')
             local('edit').click()
             local('alias').fill('叉车一号')
@@ -64,8 +128,18 @@ def exercise(t):
             expect(local('profile')).to_contain_text('调度已启用')
             for key in ('in', 'out', 'fit'):
                 local(key).click()
+            box = local('canvas').bounding_box()
+            page.mouse.move(box['x'] + 120, box['y'] + 95)
+            page.mouse.down()
+            page.mouse.move(box['x'] + 200, box['y'] + 115, steps=6)
+            page.mouse.up()
+            expect(local('x')).to_have_value('0')
+            local('fit').click()
             page.screenshot(path=t.folder / 'position.png', full_page=True)
             tab('motion')
+            for op, feedback in [('stop', '已确认停止点动'), ('soft_stop', '已确认软急停'), ('soft_reset', '软急停已复位')]:
+                click(op)
+                expect(local('result')).to_contain_text(feedback)
             for op in ('raise', 'lower', 'fork'):
                 click(op)
                 expect(local('result')).to_contain_text('叉高已核实')
@@ -114,12 +188,14 @@ def exercise(t):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('folder')
+    parser.add_argument('--actions', action='store_true', help='逐项复核单车调试和车队任务按钮')
     args = parser.parse_args()
-    trial = Trial(args.folder, base=26404, http=18536)
+    trial = Trial(args.folder, base=26404, http=18536, speed=1 if args.actions else 8)
     config = roster(1, trial.base)
     config['reserve'] = [roster(2, trial.base)['vehicles'][1]]
     trial.config.write_text(json.dumps(config), encoding='utf8')
     trial.charge_rate = 0.01
     with trial as t:
-        t.spawn('console/sim/robokit_controller.py', '--first', 2, '--base', t.base + 100)
-        exercise(t)
+        if not args.actions:
+            t.spawn('console/sim/robokit_controller.py', '--first', 2, '--base', t.base + 100)
+        exercise(t, args.actions)

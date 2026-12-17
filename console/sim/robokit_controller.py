@@ -69,6 +69,8 @@ class Controller(Vehicle):
         self.charge_rate = 0.12
         self.debug = None
         self.nav = 0
+        self.stations = []
+        self.audit = None
 
     def tasks(self, ids=None):
         reply = super().tasks(ids)
@@ -102,7 +104,10 @@ class Controller(Vehicle):
             self.x += self.velocity * dt * math.cos(self.angle)
             self.y += self.velocity * dt * math.sin(self.angle)
             self.station = ''
-        distance = self.speed * (now - self.last)
+        speed = self.speed
+        if self.queue:
+            speed = min(speed, self.queue[0].get('max_speed', speed))
+        distance = speed * (now - self.last)
         self.last = now
         while distance > 0 and self.moving() and not any(self.emergency.values()):
             segment = self.queue[0]
@@ -128,11 +133,11 @@ class Controller(Vehicle):
             self.history[self.finished] = 4
             if self.queue:
                 self.history[self.queue[0]['task_id']] = 2
-            if 'fork_mid_height' in segment:
+            if 'fork_mid_height' in segment and segment.get('operation') != 'ForkHeight':
                 self.fork['fork_height'] = segment['fork_mid_height']
             self.soc = max(0, self.soc - 0.001)
             op = segment.get('operation')
-            if op:
+            if op in ('ForkLoad', 'ForkUnload'):
                 self.operations.append((segment['task_id'], op))
                 self.load = op == 'ForkLoad'
                 self.fork.update(
@@ -140,10 +145,14 @@ class Controller(Vehicle):
                 )
             self.attached = self.types[segment['id']] == 'ChargePoint'
 
+    def station_rows(self):
+        return self.stations
+
     def status(self):
         s = super().status()
+        if self.queue and self.moving():
+            s[1005]['vx'] = min(self.speed, self.queue[0].get('max_speed', self.speed))
         s[1300]['maps'] = list(self.maps)
-        s[1301]['stations'] = [dict(id=k, x=x, y=y, r=self.angles[k]) for k, (x, y) in self.points.items()]
         s[1007].update(
             battery_level=self.soc,
             charging=self.charging,
@@ -194,9 +203,19 @@ class Controller(Vehicle):
                 or (start, target) not in self.edges
             ):
                 return {'ret_code': 40001}
-            if 'fork_mid_height' in m and (not loaded or not 0.085 <= m['fork_mid_height'] <= 1.6):
+            direction = 'backward' if (start, target) in self.reverse else 'forward'
+            if m.get('method', direction) != direction or (
+                'max_speed' in m and not 0 < m['max_speed'] <= 1.5
+            ):
                 return {'ret_code': 40001}
-            if 'operation' in m:
+            height = m.get('operation') == 'ForkHeight'
+            if height and (loaded or 'fork_mid_height' not in m or self.types[target] != 'LocationMark'):
+                return {'ret_code': 40001}
+            if 'fork_mid_height' in m and (
+                not (loaded or height) or not 0.085 <= m['fork_mid_height'] <= 1.6
+            ):
+                return {'ret_code': 40001}
+            if m.get('operation', 'Wait') not in ('Wait', 'ForkHeight'):
                 if (
                     self.types[target] != 'ActionPoint'
                     or m is not moves[-1]
@@ -207,9 +226,19 @@ class Controller(Vehicle):
             start = target
             seen.add(uid)
         self.track.clear()
+        if moves[0].get('operation') == 'ForkHeight':
+            self.height_target = moves[0]['fork_mid_height']
         for m in moves:
             self.history[m['task_id']] = 1 if self.queue else 2
             self.queue.append(m)
+        if self.audit:
+            # Acceptance on the controller clock after validation and enqueue, even for a lost reply.
+            record = dict(
+                accepted_ns=time.perf_counter_ns(),
+                vehicle=self.identity['vehicle_id'],
+                ids=[m['task_id'] for m in moves],
+            )
+            print(json.dumps(record), file=self.audit, flush=True)
         if self.drop_reply:
             self.drop_reply = False
             return None
@@ -290,6 +319,7 @@ class Controller(Vehicle):
                     p['instanceName']: (p['pos']['x'], p['pos']['y']) for p in doc['advancedPointList']
                 }
                 self.angles = {p['instanceName']: p.get('dir', 0) for p in doc['advancedPointList']}
+                self.stations = [dict(id=k, x=x, y=y, r=self.angles[k]) for k, (x, y) in self.points.items()]
                 self.types = {p['instanceName']: p['className'] for p in doc['advancedPointList']}
                 self.tracks = {
                     (e['startPos']['instanceName'], e['endPos']['instanceName']): trajectory(e)
@@ -440,6 +470,7 @@ if __name__ == '__main__':
     parser.add_argument('--speed', type=float, default=1.0)
     parser.add_argument('--charge-rate', type=float, default=0.12, help='模拟每秒电量增幅')
     parser.add_argument('--drop-reply', action='store_true')
+    parser.add_argument('--accept-log', help='独立记录本进程控制器接单时刻')
     args = parser.parse_args()
     if not 1 <= args.count <= 100:
         parser.error('车辆数须为 1 至 100')
@@ -449,7 +480,9 @@ if __name__ == '__main__':
         Station(args.base + 100 * i, args.first + i, args.version, args.speed, args.drop_reply)
         for i in range(args.count)
     ]
+    audit = open(args.accept_log, 'x', encoding='utf8') if args.accept_log else None
     for station in peers:
+        station.peer.audit = audit
         station.peer.charge_rate = args.charge_rate
     print(f'{len(peers)} controllers ready on loopback', flush=True)
     try:

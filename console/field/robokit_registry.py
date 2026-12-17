@@ -16,6 +16,7 @@ class Registry:
         self.roster = state.setdefault('rk_roster', initial)
         self.revision = state.setdefault('rk_revision', 1)
         require(self.roster and set(self.roster) <= self.catalog.keys(), '车辆清单与受信配置不一致')
+        require(self.lab or not self.motion or len(self.roster)==1,'现场运动部署只允许单车清单')
         if self.cfg.get('reserve') or 'rk_reserve' in state:
             require(
                 state.setdefault('rk_reserve', self.cfg.get('reserve', [])) == self.cfg.get('reserve', []),

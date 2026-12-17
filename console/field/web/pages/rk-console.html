@@ -40,7 +40,7 @@
     </div>
     <section class="panel rk-section" data-pane="scan">
       <div class="rk-row"><button data-op="scan" class="primary">开始扫图</button><button data-op="finish">结束扫图</button>
-      <button data-op="result">建图结果</button><button data-op="maps">地图列表</button>
+      <button data-op="scan_sync" hidden>核对扫图状态</button><button data-op="result">建图结果</button><button data-op="maps">地图列表</button>
       <select id="rk-source" aria-label="控制器地图"></select><button data-op="download">下载至地图库</button></div>
       <p id="rk-scan"></p>
       <div id="rk-scan-jog" class="rk-row" hidden>扫图点动
@@ -59,9 +59,9 @@
         <label>X（m）<input id="rk-x" type="number" step=".001"></label>
         <label>Y（m）<input id="rk-y" type="number" step=".001"></label>
         <button data-op="locate_xy">手动重定位</button>
-        <button id="rk-in">＋</button><button id="rk-out">−</button><button id="rk-fit">适合窗口</button>
+        <button id="rk-in">＋</button><button id="rk-out">−</button><button id="rk-fit">复位 1:1</button>
       </div>
-      <p id="rk-pose">请先应用地图。点击地图选择坐标，确认后才发送，朝向沿用上方输入。</p>
+      <p id="rk-pose">请先应用地图。拖动地图或点击选择坐标，确认后才发送，朝向沿用上方输入。</p>
       <canvas id="rk-canvas" width="1024" height="300" aria-label="当前地图和车辆位置" hidden></canvas>
     </section>
     <section class="panel rk-section" data-pane="motion" hidden>

@@ -34,13 +34,15 @@ def configuration(path):
             'yield_stations',
             'reserve',
             'scan_preview',
+            'reroute',
         },
         '配置字段无效',
     )
     require(
         cfg.get('mode') in ('loopback', 'field')
         and all(
-            type(cfg.get(k, False)) is bool for k in ('write', 'allow_motion', 'auto_charge', 'scan_preview')
+            type(cfg.get(k, False)) is bool
+            for k in ('write', 'allow_motion', 'auto_charge', 'scan_preview', 'reroute')
         ),
         '必须明确模式，权限使用布尔值',
     )
@@ -242,6 +244,9 @@ class Commissioning(Registry):
                     job TEXT, event TEXT, detail TEXT);
                 CREATE TABLE IF NOT EXISTS rk_jobs(seq INTEGER PRIMARY KEY, id TEXT UNIQUE,
                     state TEXT, priority INTEGER, body TEXT);
+                CREATE TABLE IF NOT EXISTS rk_intents(
+                    grant_id TEXT NOT NULL, leg INTEGER NOT NULL, job TEXT NOT NULL, vehicle TEXT NOT NULL,
+                    map_id INTEGER NOT NULL, segments TEXT NOT NULL, PRIMARY KEY(grant_id,leg));
                 CREATE INDEX IF NOT EXISTS rk_open ON rk_jobs(state,priority DESC,seq);
             """
             )
@@ -453,6 +458,32 @@ class Commissioning(Registry):
             self.fork_sample = None
             self.event(u.name, 'fork-stopped' if item.get('stop') else 'fork-confirmed', height)
 
+    def stop_feedback(self, u, op):
+        # Read after the command. Never retry a write because the feedback timed out.
+        soft = {'soft_stop': True, 'soft_reset': False}.get(op)
+        seen = None
+        for _ in range(10):
+            time.sleep(0.055)
+            p = u.observe()
+            if not (
+                u.owned(p.get('current_lock'))
+                and stationary(p)
+                and (soft is None or p.get('soft_emc') is soft)
+            ):
+                seen = None
+                continue
+            if seen and seen != p['create_on']:
+                if (
+                    stationary(u.wire.call(1005))
+                    and u.owned(u.wire.call(1060))
+                    and (soft is None or u.wire.call(1012).get('soft_emc') is soft)
+                ):
+                    self.event(u.name, op + '-confirmed')
+                    return dict(confirmed=True, stopped=True, soft=soft)
+            seen = p['create_on']
+        self.event(u.name, op + '-unverified')
+        return dict(confirmed=False)
+
     def operate(self, body):
         with self.lock:
             return self._operate(body)
@@ -513,11 +544,13 @@ class Commissioning(Registry):
                 self.persist(rk_fork=self.fork_request)
             if op in ('stop', 'fork_stop', 'soft_stop'):
                 self.event(name, op)
-                return (
+                if op == 'fork_stop':
+                    return call(6041)
+                if op == 'soft_stop':
                     call(6004, {'status': True})
-                    if op == 'soft_stop'
-                    else call(2000 if op == 'stop' else 6041)
-                )
+                else:
+                    call(2000)
+                return self.stop_feedback(u, op)
             self.fence()
             if op == 'release':
                 require(not self.scan, '请先完成扫图')
@@ -526,6 +559,37 @@ class Commissioning(Registry):
                 call(4006)
                 require(call(1060).get('locked') is False, '释放控制权未确认')
                 return {'owned': False}
+            if op == 'scan_sync':
+                require(
+                    self.scan.get('vehicle') == name and self.scan.get('state') in ('starting', 'building'),
+                    '无本车待核扫图请求',
+                )
+                p = u.guard(permit=False)
+                observed = call(1025).get('slam_status')
+                require(
+                    type(observed) is int and observed in (0, 1, 2) and p.get('slam_status') == observed,
+                    '等待扫图查询和推送一致',
+                )
+                if observed:
+                    updated = dict(vehicle=name, state='scanning')
+                else:
+                    # A finish in flight may still generate a map. Never discard it on an idle reading.
+                    require(self.scan['state'] == 'starting', '请继续获取建图结果')
+                    time.sleep(0.25)
+                    again = u.guard(permit=False)
+                    second = call(1025, {'return_resultmap': True})
+                    require(
+                        again['create_on'] != p['create_on']
+                        and again.get('slam_status') == 0
+                        and second.get('slam_status') == 0
+                        and not second.get('resultmap'),
+                        '控制器有待核结果或状态不稳定，保留原请求',
+                    )
+                    updated = {}
+                self.persist(rk_scan=updated)
+                self.scan = updated
+                self.event(name, 'scan-checked', updated.get('state', 'idle'))
+                return updated
             if op in ('scan', 'finish', 'result'):
                 require(not self.scan or self.scan['vehicle'] == name, '其他车辆正在扫图')
                 p = u.guard(permit=False)
@@ -543,7 +607,12 @@ class Commissioning(Registry):
                     require(call(1025).get('slam_status') in (1, 2), '等待控制器确认扫图')
                     self.scan['state'] = 'scanning'
                 elif op == 'finish':
-                    require(self.scan and call(1025).get('slam_status') in (1, 2), '当前无本次扫图')
+                    require(
+                        self.scan
+                        and self.scan['state'] in ('starting', 'scanning')
+                        and call(1025).get('slam_status') in (1, 2),
+                        '请核对当前扫图状态',
+                    )
                     self.scan['state'] = 'building'
                     self.persist(rk_scan=self.scan)
                     self.event(name, op)
@@ -571,6 +640,14 @@ class Commissioning(Registry):
                 p = u.guard(permit=False)
                 check_permits(p)
                 u.live_permits(p)
+                if self.scan:
+                    require(
+                        self.scan == dict(vehicle=name, state='scanning')
+                        and call(1025).get('slam_status') in (1, 2),
+                        '扫图未确认，禁止点动',
+                    )
+                else:
+                    require(call(1025).get('slam_status') == 0, '存在未知扫图')
                 key = body.get('direction')
                 moves = {
                     'forward': (0.1, 0.0),
@@ -587,7 +664,8 @@ class Commissioning(Registry):
                 require(self.lab and body.get('confirm') is True, '现场复位未核准')
                 u.guard(permit=False)
                 self.event(name, op)
-                return call(6004, {'status': False})
+                call(6004, {'status': False})
+                return self.stop_feedback(u, op)
             if op == 'cancel_debug':
                 require(self.lab and u.debug and idle_queue(call(1110)), '仅取消本会话模拟调试')
                 nav = call(1020)
@@ -703,5 +781,9 @@ class Commissioning(Registry):
         self.stop.set()
         self.worker.join()
         self.pool.shutdown(wait=True)
-        with ThreadPoolExecutor(16) as pool:
-            list(pool.map(lambda u: u.wire.close(), self.units.values()))
+        try:
+            with self.lock:
+                self.record_sends()
+        finally:
+            with ThreadPoolExecutor(16) as pool:
+                list(pool.map(lambda u: u.wire.close(), self.units.values()))

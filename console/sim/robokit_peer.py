@@ -71,6 +71,9 @@ class Vehicle:
             ids = ([self.finished] if self.finished else []) + [t['task_id'] for t in self.queue]
         return {'task_status_list': [{'task_id': uid, 'status': self.history.get(uid, 404)} for uid in ids]}
 
+    def station_rows(self):
+        return [dict(id=k, x=x, y=y, r=0) for k, (x, y) in self.points.items()]
+
     def status(self):
         current = dict(locked=False)
         if self.owner:
@@ -86,7 +89,7 @@ class Vehicle:
             1012: self.emergency, 1021: dict(reloc_status=self.reloc_status),
             1022: dict(loadmap_status=self.loadmap_status), 1028: self.fork, 1050: self.alarms,
             1060: current, 1300: {k: self.identity[k] for k in ('current_map', 'current_map_md5')},
-            1301: dict(stations=[dict(id=k, x=x, y=y, r=0) for k, (x, y) in self.points.items()]),
+            1301: dict(stations=self.station_rows()),
         }
 
     def push(self):

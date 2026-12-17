@@ -212,7 +212,7 @@
       if(operation==='receipt'&&row.state==='awaiting_receipt')return '';
       if(operation==='pause'&&row.state==='executing'||operation==='resume'&&row.state==='paused')return '';
       if(operation==='cancel'&&(row.state==='queued'||['executing','paused'].includes(row.state)&&
-           ['move','chain'].includes(row.kind))) return '';
+           ['move','chain'].includes(row.kind)&&row.segments?.at(-1)?.operation!=='ForkHeight')) return '';
       return '当前状态不允许该操作';
     }
     if (row.bucket === 'path' || row.bucket === 'chain') {

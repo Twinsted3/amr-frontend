@@ -1,6 +1,7 @@
 """Server-owned durable orders and conflict-free, whole-route RoboKit grants."""
 import json
 import logging
+import queue
 import math
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ import time
 import uuid
 
 from field.operations import TASK_ID
+from field.robokit_roads import Roads
 from field.robokit_lab import check_route, check_permits, stationary, statuses, require
 from field.robokit_site import Commissioning, idle_queue, finite, now
 from common.maps import shortest_edges
@@ -23,6 +25,10 @@ from warehouse_sim.route_graph import occupied_cells
 from warehouse_sim.traffic_policy import wait_cycles
 
 FINAL = ('cancelled', 'succeeded', 'failed', 'rejected')
+
+
+class AwaitPush(ValueError):
+    """No state transition until push and the two active queries agree."""
 
 
 def uid():
@@ -49,6 +55,11 @@ class RoboKitFleet(Commissioning):
         self.cache = {}
         self.graph_id = None
         self.stops = {}
+        self.road_map = None
+        self.conflicts = {}
+        self.run_id = uid()
+        self.sent_results = queue.SimpleQueue()
+        self.arrival = threading.Event()
         # A persisted pause is not proof that the current connection owns that pause.
         # Fence every outstanding grant before HTTP can expose an actionable state.
         try:
@@ -121,6 +132,12 @@ class RoboKitFleet(Commissioning):
     def save(self, j, state, detail='', **changes):
         j.update(changes, state=state, detail=detail)
         with self.dispatch.lock, self.db:
+            if state == 'sending':
+                # One irreversible intent per grant and leg. Keep it across cycle rollover and reassignment.
+                self.db.execute(
+                    'INSERT INTO rk_intents(grant_id, leg, job, vehicle, map_id, segments) VALUES(?,?,?,?,?,?)',
+                    (j['grant'], j['leg'], j['id'], j['vehicle'], j['map_id'], json.dumps(j['segments'])),
+                )
             self.db.execute(
                 'UPDATE rk_jobs SET state=?,priority=?,body=? WHERE id=?',
                 (state, j['priority'], json.dumps(j), j['id']),
@@ -213,6 +230,12 @@ class RoboKitFleet(Commissioning):
                     prior = json.loads(previous[0])
                     require(prior['spec'] == spec and prior['map_id'] == mid, '订单号已被其他内容使用')
                     continue
+                require(
+                    len(self.units) == len(self.roster)
+                    and any(r['enabled'] for r in self.roster.values())
+                    and (not robot or self.roster[robot]['enabled']),
+                    '请先连接清单内所有车辆并纳入待派车辆',
+                )
                 j = dict(
                     id=key,
                     spec=spec,
@@ -229,6 +252,45 @@ class RoboKitFleet(Commissioning):
                     "INSERT INTO rk_jobs(id,state,priority,body) VALUES(?,?,?,?)",
                     (key, 'queued', j['priority'], json.dumps(j)),
                 )
+
+        self.arrival.set()
+
+    def chain_options(self, step):
+        # 3066 accepts the path attributes of 3051. Never call 3051 to run a dispatch.
+        require(
+            set(step) <= {'source_id', 'id', 'operation', 'method', 'maxSpeed', 'fork_mid_height'}, '未知任务链参数'
+        )
+        if set(step) == {'source_id', 'id'}:
+            return {}
+        require(self.lab, '附加属性仅供隔离验证')
+        opts = {}
+        if 'method' in step:
+            edge = self.roads().edges[step['source_id'], step['id']]
+            curve = next(
+                c
+                for c in self.doc['advancedCurveList']
+                if c['startPos']['instanceName'] == edge['from'] and c['endPos']['instanceName'] == edge['to']
+            )
+            reverse = any(
+                p.get('key') == 'direction' and p.get('int32Value') == 1 for p in curve.get('property', [])
+            )
+            require(step['method'] == ('backward' if reverse else 'forward'), '任务链行驶方向与地图不符')
+            opts['method'] = step['method']
+        if 'maxSpeed' in step:
+            limit = step['maxSpeed']
+            require(finite(limit) and 0 < limit <= 1.5, '隔离任务链限速须大于 0 且不超过 1.5 m/s')
+            opts['max_speed'] = limit
+        if 'operation' in step:
+            require(step['operation'] in ('Wait', 'ForkHeight'), '载货动作请使用搬运工单，其他附加动作未开放')
+            opts['operation'] = step['operation']
+        if opts.get('operation') == 'ForkHeight' or 'fork_mid_height' in step:
+            h = step.get('fork_mid_height')
+            require(
+                opts.get('operation') == 'ForkHeight' and finite(h) and 0.085 <= h <= 1.6,
+                '模拟定高需要 ForkHeight 及有效 fork_mid_height',
+            )
+            opts['fork_mid_height'] = h
+        return opts
 
     def execute_record(self, records, body, received_ns):
         with self.lock, self.dispatch.lock:
@@ -248,13 +310,16 @@ class RoboKitFleet(Commissioning):
                     '任务链未绑定当前地图，请核对并重新保存',
                 )
                 steps = record['steps']
-                require(all(set(s) == {'source_id', 'id'} for s in steps), '仅开放无附加动作的直连任务链')
+                options = []
                 nodes = [steps[0]['source_id']] + [s['id'] for s in steps]
                 types = {p['instanceName']: p['className'] for p in self.doc['advancedPointList']}
                 require(all(types.get(n) == 'LocationMark' for n in nodes), '任务链只能经过普通站点')
                 for a, b, s in zip(nodes, nodes[1:], steps):
                     require(a == s['source_id'] and len(self.path(a, b)[0]) == 1, '任务链断开、跳点或路线有歧义')
+                    options.append(self.chain_options(s))
                 spec.update(type='chain', target=nodes[-1], chain=nodes)
+                if any(options):
+                    spec['work'] = {'options': options}
             else:
                 require(
                     record['map_id'] == self.mid and record['endPoint'] and record['endPos'],
@@ -397,6 +462,7 @@ class RoboKitFleet(Commissioning):
                 and (op == 'cancel' or (op == 'resume') == (j['state'] == 'paused')),
                 '任务状态不允许操作',
             )
+            require(op != 'cancel' or j['segments'][-1].get('operation') != 'ForkHeight', '定高段需核实货叉后再退出')
             require(op != 'cancel' or j['kind'] in ('move', 'chain'), '作业中需要先核实货态、桩位与退出方案')
             u = self.units[j['vehicle']]
             p = u.guard(idle=False, permit=op == 'resume')
@@ -442,7 +508,10 @@ class RoboKitFleet(Commissioning):
             require(all(types[e['to']] == 'LocationMark' for e in edges[:-1]), '路径穿过其他作业点')
             if len(self.cache) >= 1024:
                 self.cache.clear()
-            self.cache[key] = (edges, sweep(edges), sum(e['length'] for e in edges))
+            area = set()
+            for e in edges:
+                area.update(self.roads().cells(e['from'], e['to']))
+            self.cache[key] = (edges, area, sum(e['length'] for e in edges))
         return self.cache[key]
 
     def route(self, start, goals):
@@ -458,6 +527,9 @@ class RoboKitFleet(Commissioning):
     def dispatch_leg(self, j, u):
         k = j['leg']
         segments = [dict(source_id=a, id=b, task_id=uid()) for a, b in j['legs'][k]]
+        if j['kind'] == 'chain' and j['spec'].get('work'):
+            require(self.lab and len(segments) == 1, '附加属性只允许模拟直连段')
+            segments[0].update(j['spec']['work']['options'][k])
         if j['kind'] == 'transport':
             work = j['spec'].get('work', {})
             drop = len(j['legs']) - 2
@@ -480,6 +552,8 @@ class RoboKitFleet(Commissioning):
 
     def transmit(self, j, u):
         sent = False
+        if not j.get('output_ns'):
+            j['sender_ns'] = time.perf_counter_ns()
         try:
             with u.serial:
                 leaving = j['kind'] == 'charge' and j['leg'] == 1
@@ -507,6 +581,8 @@ class RoboKitFleet(Commissioning):
                         '控制器载图或定位已变化',
                     )
                 require(not self.stop.is_set() and not self.error, '服务已冻结')
+                if not j.get('output_ns'):
+                    j['checked_ns'] = time.perf_counter_ns()
                 if len(self.units) > 1:
                     for other in self.units.values():
                         observed = other.observe()
@@ -530,14 +606,19 @@ class RoboKitFleet(Commissioning):
             state, reason = 'checking', '已应答，等待逐段回读'
         except Exception as e:
             state, reason = ('unknown' if sent or j['leg'] else 'rejected'), str(e)
-        with self.lock:
+        # Do not occupy a sender thread waiting for a large batch to finish arbitration.
+        # The durable 'sending' grant and busy flag remain in force until the owner records this result.
+        times = {'output_ns': u.wire.last_motion_ns} if sent and not j.get('output_ns') else {}
+        self.sent_results.put((j, state, reason, times))
+
+    def record_sends(self):
+        while True:
             try:
-                times = {'output_ns': u.wire.last_motion_ns} if sent and not j.get('output_ns') else {}
-                self.save(j, state, reason, **times)
-            except Exception as e:
-                self.error = str(e)
-            finally:
-                self.busy.discard(u.name)
+                job, state, reason, times = self.sent_results.get_nowait()
+            except queue.Empty:
+                break
+            self.save(job, state, reason, **times)
+            self.busy.discard(job['vehicle'])
 
     def at(self, p, node):
         return (
@@ -557,7 +638,8 @@ class RoboKitFleet(Commissioning):
         states = [raw[k] for k in ids]
         for old, new in zip(j['progress'], states):
             require((old not in (4, 5, 6) or old == new) and not (old in (2, 3) and new == 1), '任务进度倒退')
-        require(all(check_route(data, segments, states) for data in (p, report)), '等待推送和逐段队列同步')
+        if not all(check_route(data, segments, states) for data in (p, report)):
+            raise AwaitPush('等待推送和逐段队列同步')
         tail = states[states.count(4) :]
         require(
             states == [4] * states.count(4) + tail
@@ -570,13 +652,17 @@ class RoboKitFleet(Commissioning):
             '段状态顺序异常',
         )
         if not tail or tail[0] in (5, 6):
-            require(all(statuses(d).get(ids[-1]) == states[-1] for d in (p, report)), '等待终态交叉核对')
+            if not all(statuses(d).get(ids[-1]) == states[-1] for d in (p, report)):
+                raise AwaitPush('等待终态交叉核对')
         return states
 
     def reconcile(self, j, u):
         p = u.observe()
         self.verify_map(u, p)
         require(u.owned(p.get('current_lock')), '控制权未确认')
+        require(j['map_id'] == self.mid and j.get('grant') and j['vehicle'] == u.name, '任务授权身份或地图异常')
+        area = self.roads().held(j)
+        require((round(p['x'] / 0.5), round(p['y'] / 0.5)) in area, '偏离授权区域')
         k = j['leg']
         if j['state'] == 'awaiting_receipt':
             require(self.at(p, j['spec']['target']) and stationary(p) and idle_queue(p), '人工工位状态已变化')
@@ -601,6 +687,7 @@ class RoboKitFleet(Commissioning):
                 u.wire.call(6005, {'status': False})
                 return
             require(p.get('charging') is False and u.wire.call(1007).get('charging') is False, '等待停供确认')
+            j.setdefault('completed_legs', []).append(j['segments'])
             j.update(leg=1, power=None)
             self.dispatch_leg(j, u)
             return
@@ -681,6 +768,15 @@ class RoboKitFleet(Commissioning):
         point = next(a for a in self.doc['advancedPointList'] if a['instanceName'] == end)
         if not point.get('ignoreDir') and 'dir' in point:
             require(abs(math.remainder(point['dir'] - p['angle'], math.tau)) < 0.1, '终点朝向不符')
+        if j['kind'] == 'chain' and j['segments'][-1].get('operation') == 'ForkHeight':
+            target = j['segments'][-1]['fork_mid_height']
+            for f in (u.wire.call(1028), p.get('fork', {})):
+                require(
+                    finite(f.get('fork_height'))
+                    and abs(f['fork_height'] - target) < 0.005
+                    and f.get('fork_pressure_actual') == 0,
+                    '等待空载任务链叉高核对',
+                )
         if j['kind'] == 'transport':
             fork = u.wire.call(1028)
             work = j['spec'].get('work', {})
@@ -739,6 +835,12 @@ class RoboKitFleet(Commissioning):
             j['leg'] += 1
             self.dispatch_leg(j, u)
 
+    def roads(self):
+        if self.road_map != self.mid:
+            self.road_index = Roads(self.geometry, self.doc, sweep)
+            self.road_map = self.mid
+        return self.road_index
+
     def occupancy(self, jobs):
         active = {j['vehicle']: j for j in jobs if j.get('vehicle')}
         require(len(self.units) == len(self.roster), '车辆连接不完整，原占用保留')
@@ -751,7 +853,7 @@ class RoboKitFleet(Commissioning):
             if name in active:
                 j = active[name]
                 require(j['state'] != 'unknown' and j['map_id'] == self.mid, '未决任务占用')
-                _, cells, _ = self.route(j['start'], j['goals'])
+                cells = self.roads().held(j)
                 require((round(p['x'] / 0.5), round(p['y'] / 0.5)) in cells, '偏离授权区域')
             else:
                 station = p.get('current_station')
@@ -781,6 +883,8 @@ class RoboKitFleet(Commissioning):
         self.waiting = {}
         waits = {}
         pending = [j for j in jobs if j['state'] == 'queued']
+        pending_ids = {j['id'] for j in pending}
+        self.conflicts = {key: c for key, c in self.conflicts.items() if key in pending_ids}
         if self.cfg.get('auto_charge') and self.lab:
             for name, p in idle.items():
                 if p['battery_level'] > 0.2 or any(
@@ -841,18 +945,44 @@ class RoboKitFleet(Commissioning):
                     reason = '电量不足或需补能'
                     continue
                 blockers = [k for k, v in areas.items() if k != name and not cells.isdisjoint(v)]
+                conflict_key = j['id']
                 if blockers:
-                    reason = '等待清场 ' + ','.join(blockers)
-                    if selected:
-                        waits.setdefault(name, dict(blockers=blockers))
-                    continue
+                    if conflict_key not in self.conflicts:
+                        self.conflicts[conflict_key] = dict(
+                            id=uid(),
+                            run=self.run_id,
+                            detected_ns=time.perf_counter_ns(),
+                            blockers=blockers,
+                            candidate=name,
+                            via=legs[0],
+                        )
+                    replacement = None
+                    if self.lab and self.cfg.get('reroute', True) and j['kind'] == 'move':
+                        replacement = self.roads().alternative(start, j['goals'][0], areas, name)
+                    if not replacement or p['battery_level'] < replacement[2] * 0.0005 + 0.2:
+                        reason = '等待清场 ' + ','.join(blockers)
+                        if selected:
+                            waits.setdefault(name, dict(blockers=blockers))
+                        continue
+                    legs, cells, distance = replacement
                 cost = distance + 10 * (1 - p['battery_level'])
                 if best is None or cost < best[0]:
-                    best = cost, name, start, legs, cells
+                    best = cost, name, start, legs, cells, bool(blockers)
             if not best:
                 self.waiting[j['id']] = reason
                 continue
-            _, name, start, legs, cells = best
+            _, name, start, legs, cells, detoured = best
+            if not j.get('planned_ns'):
+                j['planned_ns'] = time.perf_counter_ns()
+            incident = self.conflicts.get(j['id'])
+            if incident:
+                j['conflict'] = dict(
+                    incident,
+                    action='detour'
+                    if detoured
+                    else ('wait_clear' if incident['candidate'] == name else 'reselect'),
+                    decided_ns=time.perf_counter_ns(),
+                )
             idle.pop(name)
             areas[name] = cells
             j.update(vehicle=name, start=start, legs=legs, leg=0, grant=uid())
@@ -907,29 +1037,74 @@ class RoboKitFleet(Commissioning):
                 )
                 return
 
+    def check_jobs(self, jobs):
+        waiting = {}
+        for j in jobs:
+            name = j.get('vehicle')
+            if not name or name in self.busy:
+                continue
+            try:
+                self.reconcile(j, self.units[name])
+                # A recovered terminal report is still unknown until a second fresh stop sample.
+                if j['state'] != 'unknown' or j['id'] not in self.stops:
+                    continue
+            except (ValueError, OSError, KeyError, TypeError, ArithmeticError) as e:
+                self.stops.pop(j['id'], None)
+                if j['state'] != 'unknown' or j['detail'] != str(e):
+                    self.save(j, 'unknown', str(e))
+                if not isinstance(e, AwaitPush):
+                    continue
+            wire = self.units[name].wire
+            with wire.sample_lock:
+                waiting[j['id']] = (wire, wire.count)
+        return waiting
+
+    def can_run(self):
+        return self.motion and not (
+            self.stop.is_set() or self.error or not self.mid or self.pending or self.scan or self.fork_request
+        )
+
+    def follow_push(self, waiting):
+        # At most two shared intervals: queue convergence, then stop confirmation.
+        # Release the owner lock while waiting. No retries of control requests.
+        for _ in range(2):
+            if not waiting:
+                break
+            deadline = time.monotonic() + 0.11
+            for wire, count in waiting.values():
+                if self.stop.is_set():
+                    return
+                wire.wait_sample(count, deadline)
+            with self.lock:
+                if not self.can_run():
+                    return
+                subset = [j for j in self.open_jobs() if j['id'] in waiting and j['state'] == 'unknown']
+                waiting = self.check_jobs(subset)
+
     def run(self):
-        while not self.stop.wait(0.07):
+        while not self.stop.is_set():
+            self.arrival.wait(0.07)
+            self.arrival.clear()
+            if self.stop.is_set():
+                return
             try:
                 with self.lock:
+                    self.record_sends()
                     if self.fork_request and self.motion and not self.error:
                         try:
                             self.verify_fork()
                         except (OSError, ValueError):
                             self.fork_sample = None
                         continue
-                    if not self.motion or self.error or not self.mid or self.pending or self.scan:
+                    if not self.can_run():
                         continue
                     jobs = self.open_jobs()
-                    for j in jobs:
-                        name = j.get('vehicle')
-                        if not name or name in self.busy:
-                            continue
-                        try:
-                            self.reconcile(j, self.units[name])
-                        except (ValueError, OSError, KeyError, TypeError, ArithmeticError) as e:
-                            self.stops.pop(j['id'], None)
-                            if j['state'] != 'unknown' or j['detail'] != str(e):
-                                self.save(j, 'unknown', str(e))
+                    waiting = self.check_jobs(jobs)
+                if waiting and any(j['state'] == 'queued' for j in jobs):
+                    self.follow_push(waiting)
+                with self.lock:
+                    if not self.can_run():
+                        continue
                     try:
                         self.arbitrate(self.open_jobs())
                     except (ValueError, OSError) as exc:

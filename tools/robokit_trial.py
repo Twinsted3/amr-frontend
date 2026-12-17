@@ -33,7 +33,7 @@ def roster(n, base=24004):
     )
 
 
-def layout(n, shared=False):
+def layout(n, shared=False, bypass=False):
     points, edges = {}, []
 
     def add(k, x, y, kind='LocationMark'):
@@ -68,6 +68,12 @@ def layout(n, shared=False):
             if row <= 1:
                 link(f'A{i}', f'M{g}')
                 link(f'N{g}', f'B{i}')
+                if bypass and row == 1:
+                    add(f'X{g}', 6, y + 7)
+                    add(f'Y{g}', 18, y + 7)
+                    link(f'A{i}', f'X{g}')
+                    link(f'X{g}', f'Y{g}')
+                    link(f'Y{g}', f'B{i}')
             else:
                 link(f'A{i}', f'B{i}')
                 if row == 2:
@@ -127,6 +133,8 @@ class Trial:
     def __init__(self, folder, n=1, base=24004, http=18461, drop=False, speed=8):
         self.folder = Path(folder).resolve()
         self.folder.mkdir(parents=True, exist_ok=False)
+        self.bypass = False
+        self.stream = False
         self.n, self.base, self.http, self.drop, self.speed = n, base, http, drop, speed
         self.url = f'http://127.0.0.1:{http}'
         self.config = self.folder / 'config.json'
@@ -206,6 +214,8 @@ class Trial:
                     self.charge_rate,
                     '--speed',
                     self.speed,
+                    '--accept-log',
+                    self.folder / f'accepted-{i}.jsonl',
                     *(['--drop-reply'] if self.drop else []),
                 )
                 for i in range(0, self.n, 20)
@@ -231,7 +241,7 @@ class Trial:
         self.command('finish')
         raw = self.command('result')
         data = self.api('maps/%s/edit' % raw['id'])['map']
-        data.update(layout(self.n, shared))
+        data.update(layout(self.n, shared, self.bypass))
         self.mid = self.api('maps/%s/edit' % raw['id'], dict(map=data, use=True))['id']
         self.api('field/map-application', dict(id=self.mid))
         for i in range(1, self.n + 1):
@@ -245,6 +255,12 @@ class Trial:
     def report(self):
         with sqlite3.connect(self.db.as_uri() + '?mode=ro', uri=True) as db:
             jobs = [json.loads(r[0]) for r in db.execute('SELECT body FROM rk_jobs ORDER BY seq')]
+            expected = {}
+            for name, body in db.execute('SELECT vehicle,segments FROM rk_intents'):
+                ids = [s['task_id'] for s in json.loads(body)]
+                if ids[0] in expected:
+                    raise ValueError('duplicate intent ID')
+                expected[ids[0]] = (name, ids)
         elapsed = sorted((j['output_ns'] - j['received_ns']) / 1e6 for j in jobs if j.get('output_ns'))
         out = dict(
             n=self.n,
@@ -255,11 +271,44 @@ class Trial:
             p95_ms=round(elapsed[(95 * len(elapsed) - 1) // 100], 2) if elapsed else None,
             max_ms=round(max(elapsed), 2) if elapsed else None,
         )
+        # All child processes share the same host monotonic clock. No wire extension.
+        accepted = {}
+        duplicates = []
+        for path in self.folder.glob('accepted-*.jsonl'):
+            for line in path.read_text(encoding='utf8').splitlines():
+                event = json.loads(line)
+                for key in event['ids']:
+                    if key in accepted:
+                        duplicates.append(key)
+                    accepted[key] = event
+        for job in jobs:
+            event = accepted.get(job.get('command'))
+            if event:
+                job['accepted_ns'] = event['accepted_ns']
+                job['accepted_by'] = event['vehicle']
+        # Compare every accepted leg and its vehicle, not just the first command per job.
+        actual = {
+            k: (event['vehicle'], event['ids']) for k, event in accepted.items() if event['ids'][0] == k
+        }
+        out.update(
+            legs=len(actual),
+            segment_ids=len(accepted),
+            leg_mismatch=sum(expected.get(k) != actual.get(k) for k in expected.keys() | actual.keys()),
+        )
+        arrivals = sorted((j['accepted_ns'] - j['received_ns']) / 1e6 for j in jobs if 'accepted_ns' in j)
+        out.update(
+            accepted=len(arrivals),
+            duplicate_ids=len(duplicates),
+            peer_within=sum(t <= 1000 for t in arrivals),
+            peer_p95_ms=round(arrivals[(95 * len(arrivals) - 1) // 100], 2) if arrivals else None,
+        )
         timings = {
             j['id']: dict(
                 received_ns=j['received_ns'],
+                planned_ns=j.get('planned_ns'),
                 commit_ns=j.get('commit_ns'),
                 output_ns=j.get('output_ns'),
+                accepted_ns=j.get('accepted_ns'),
                 command=j.get('command'),
                 complete_ns=j.get('complete_ns'),
                 op='segment' if j.get('output_ns') else None,
@@ -295,31 +344,66 @@ def run(t, shared, rounds, auto=False):
             t.provision(shared)
             samples = []
 
-            def idle():
+            def order_at(r, i):
+                order = dict(id=f'o{r}-{i}', target=('A' if r % 2 else 'B') + str(i), robot=f'V{i}')
+                if shared == 'mixed' and not r % 2:
+                    if i % 4 == 3:
+                        order.update(type='transport', pickup=f'P{i}', target=f'D{i}', exit=f'B{i}')
+                    elif i % 4 == 0:
+                        order.update(type='charge', target=f'CP{i}', exit=f'B{i}')
+                if auto:
+                    order.pop('robot')
+                return order
+
+            # Vehicles 1/2 in each group share an aisle. The transport and charging
+            # lanes have independent cycles. Never select a vehicle in the driver for --auto.
+            groups = [tuple(range(1, t.n + 1))]
+            if t.stream:
+                groups = [g for i in range(1, t.n + 1, 4) for g in [(i, i + 1), (i + 2,), (i + 3,)]]
+            sent = {g: 0 for g in groups}
+            active = {g: set() for g in groups}
+            batches = []
+
+            def feed():
                 sample = process_sample(t.child)
                 if sample:
                     samples.append(sample)
-                state = t.state()
-                return not any(
-                    j['state'] not in ('succeeded', 'cancelled', 'failed', 'rejected') for j in state['tasks']
-                )
+                pending = {
+                    j['id']
+                    for j in t.state()['tasks']
+                    if j['state'] not in ('succeeded', 'cancelled', 'failed', 'rejected')
+                }
+                batch = []
+                for group, r in sent.items():
+                    if r >= rounds or active[group] & pending:
+                        continue
+                    items = [order_at(r, i) for i in group]
+                    batch.extend(items)
+                    active[group] = {j['id'] for j in items}
+                    sent[group] += 1
+                if batch:
+                    batches.append(
+                        dict(
+                            ns=time.perf_counter_ns(),
+                            prior_open=len(pending),
+                            orders=[x['id'] for x in batch],
+                        )
+                    )
+                    t.orders(batch)
+                return not pending and not batch
 
-            for r in range(rounds):
-                orders = []
-                for i in range(1, t.n + 1):
-                    order = dict(id=f'o{r}-{i}', target=('A' if r % 2 else 'B') + str(i), robot=f'V{i}')
-                    if shared == 'mixed' and not r % 2:
-                        if i % 4 == 3:
-                            order.update(type='transport', pickup=f'P{i}', target=f'D{i}', exit=f'B{i}')
-                        elif i % 4 == 0:
-                            order.update(type='charge', target=f'CP{i}', exit=f'B{i}')
-                    if auto:
-                        order.pop('robot')
-                    orders.append(order)
-                t.orders(orders)
-                wait(idle, max(60, 30 * t.n if shared is True else 90))
+            try:
+                wait(feed, rounds * max(60, 30 * t.n if shared is True else 90))
+            finally:
+                (t.folder / 'arrivals.json').write_text(json.dumps(batches), encoding='utf8')
                 (t.folder / 'resources.json').write_text(json.dumps(samples), encoding='utf8')
-            assert t.report()['completed'] == rounds * t.n
+            report = t.report()
+            assert (
+                report['completed'] == report['accepted'] == rounds * t.n
+                and not report['leg_mismatch']
+                and not report['duplicate_ids']
+                and not report['no_output']
+            ), report
         except BaseException:
             t.report()
             (t.folder / 'failure.json').write_text(json.dumps(t.state(), indent=2), encoding='utf8')
@@ -338,9 +422,25 @@ if __name__ == '__main__':
     p.add_argument('--drop', action='store_true')
     p.add_argument('--auto', action='store_true')
     p.add_argument('--speed', type=float, default=8.0)
+    p.add_argument('--bypass', action='store_true', help='混合场景为每组增加可选绕行路线')
+    p.add_argument('--stream', action='store_true', help='混合场景分区滚动到单，不等待全场清空')
+    p.add_argument('--shortest-only', action='store_true', help='同图仅等待主路的对照')
     args = p.parse_args()
+    if args.stream and (not args.mixed or args.count % 4):
+        p.error('--stream 需要 --mixed 且车辆数是 4 的倍数')
+    if args.rounds < 1:
+        p.error('轮数须为正')
+    if args.bypass and not args.mixed:
+        p.error('绕行对照使用 --mixed')
+    trial = Trial(args.folder, args.count, args.base, args.http, args.drop, args.speed)
+    trial.bypass = args.bypass
+    trial.stream = args.stream
+    settings = roster(args.count, args.base)
+    settings['reroute'] = not args.shortest_only
+    trial.config.write_text(json.dumps(settings), encoding='utf8')
+    (trial.folder / 'options.json').write_text(json.dumps(vars(args)), encoding='utf8')
     run(
-        Trial(args.folder, args.count, args.base, args.http, args.drop, args.speed),
+        trial,
         'mixed' if args.mixed else args.shared,
         args.rounds,
         args.auto,

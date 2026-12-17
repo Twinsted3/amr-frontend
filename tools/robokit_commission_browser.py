@@ -69,10 +69,16 @@ def exercise(url, folder):
             page.locator('[data-cas-kind=chain]').click()
             page.locator('#cas-task-new').click()
             page.locator('[name=chainName]').fill('return-to-start')
-            page.locator('[name=chainJson]').fill('[{"source_id":"LM2","id":"LM1"}]')
+            page.locator('[name=chainJson]').fill(
+                '[{"source_id":"LM2","id":"LM1","operation":"ForkHeight","fork_mid_height":0.24,"maxSpeed":1.3}]'
+            )
             page.locator('#cas-task-save').click()
             page.locator('[data-cas-action=execute]').first.click()
             expect(page.locator('tbody')).to_contain_text('已完成', timeout=20000)
+            result = page.request.get(url + '/api/field/state').json()
+            chain = next(j for j in result['tasks'] if j['kind'] == 'chain')
+            assert chain['state'] == 'succeeded' and chain['segments'][0]['max_speed'] == 1.3
+            assert abs(result['vehicle']['fork']['fork_height'] - 0.24) < 0.005
             page.screenshot(path=folder / 'chain.png')
             visit('/')
             expect(page.locator('#map-canvas')).to_be_visible()
@@ -158,4 +164,6 @@ if __name__ == '__main__':
             business(trial)
         else:
             exercise(trial.url, trial.folder)
-        assert trial.report()['completed'] == (4 if args.business else 2)
+        report = trial.report()
+        assert report['completed'] == report['accepted'] == (4 if args.business else 2)
+        assert not report['leg_mismatch'] and not report['duplicate_ids'], report
