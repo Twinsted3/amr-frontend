@@ -15,7 +15,7 @@
     $('rk-link').href = '/vehicles';
     $('rk-link').textContent = '车辆管理';
   }
-  const labels = {holding:'等待通行',awaiting_receipt:'待人工确认',queued:'排队中',sending:'发送中',checking:'核对中',executing:'执行中',charging:'补能中',
+  const labels = {standby:'待命中',holding:'等待通行',awaiting_receipt:'待人工确认',queued:'排队中',sending:'发送中',checking:'核对中',executing:'执行中',charging:'补能中',
     unknown:'待核对',paused:'已暂停',cancelling:'取消中',cancelled:'已取消',failed:'失败',succeeded:'已完成',rejected:'拒绝'};
   const newId = () => 'RK-' + crypto.randomUUID().slice(0,12);
   $('rk-id').value = newId();
@@ -26,24 +26,7 @@
     setMarkup($(id),html);
   };
   const result = text => $('rk-result').textContent=text;
-  function kind(){
-    $('rk-pick-label').hidden=$('rk-kind').value!=='transport';
-    $('rk-exit-label').hidden=$('rk-kind').value==='move';
-  }
-  kind();
-  $('rk-kind').onchange=kind;
-  function buttons(job){
-    const ops=[];
-    if(job.state==='holding')ops.push('cancel');
-    if(job.state==='queued') ops.push(job.priority===100?'normal':'urgent','cancel');
-    if(job.state==='executing'||job.state==='paused'){
-      ops.push(job.state==='paused'?'resume':'pause');
-      if(['move','chain'].includes(job.kind)&&job.segments?.at(-1)?.operation!=='ForkHeight') ops.push('cancel');
-    }
-    if(job.spec.work?.repeats>1&&!job.finish_cycle&&['paused','executing','checking'].includes(job.state))ops.push('finish_cycle');
-    return ops.map(k=>'<button data-job="'+escape(job.id)+'" data-act="'+k+'">'+
-      ({finish_cycle:'本轮后结束',normal:'普通',urgent:'加急',cancel:'取消',pause:'暂停',resume:'继续'})[k]+'</button>').join('');
-  }
+  const orderPanel=createOrderPanel(()=>state,send,options,labels,result,newId);
   const selected=()=>$('rk-vehicle').value;
   const registry=()=>state.roster.entries[selected()];
   const rosterOps=['include','exclude','connect','disconnect','add','edit','remove'];
@@ -222,7 +205,6 @@
     options('rk-vehicle',Object.keys(state.vehicles));
     options('rk-robot',Object.keys(state.vehicles),'自动选车');
     options('rk-location',state.stations,'自动定位');
-    for(const id of ['rk-pick','rk-target','rk-exit']) options(id,state.stations);
     const car=state.vehicles[$('rk-vehicle').value];
     if(!tasks){rosterView(car);powerView(car);preview();locationView(car);}
     $('rk-debug-motion').hidden=!car.features?.includes('manual_motion');
@@ -240,13 +222,8 @@
       c.map||'无',c.reloc===1?'已定位':'待定位',c.soc==null?'—':Math.round(100*c.soc)+'%'+(c.charging?' 充电':''),
       c.fork?.fork_height,c.fault||(c.emergency||c.soft?'急停':c.blocked?'阻挡':c.errors?.length?'报警':'—')]
       .map(v=>'<td>'+escape(v)+'</td>').join('')+'</tr>')));
-    setMarkup($('rk-jobs'),table(['订单','车辆','途经站点','状态','详情','操作'],state.tasks.map(j=>
-      '<tr data-order="'+escape(j.id)+'">'+[j.id,j.vehicle||j.spec.robot||'自动',(j.gate&&j.leg===0?[j.gate,j.spec.target]:j.goals).join(' → '),
-       labels[j.state]+(j.spec.work?.repeats>1?' · '+(j.rounds_done||0)+'/'+j.spec.work.repeats:''),j.detail||'—'].map(v=>'<td>'+escape(v)+'</td>').join('')+'<td>'+buttons(j)+'</td></tr>')));
-    for(const option of $('rk-kind').options)option.disabled=option.value!=='move'&&
-      !cars.some(c=>c.features?.includes(option.value)&&(!$('rk-robot').value||c.id===$('rk-robot').value));
-    $('rk-submit').disabled=pending||!state.motion||!state.active_map_id||!!state.error;
-    for(const b of document.querySelectorAll('.rk button[data-op],.rk button[data-dir],.rk button[data-act]')){
+    orderPanel(state,pending);
+    for(const b of document.querySelectorAll('.rk button[data-op],.rk button[data-dir]')){
       const op=b.dataset.op;
       b.disabled=pending||(!b.dataset.act&&!registry().connected)||(!b.dataset.act&&!car.online&&op!=='status')
         ||(op==='download'&&!$('rk-source').value)||(op==='scan'&&!!state.scan.vehicle)
@@ -269,7 +246,7 @@
       if(ticket===revision){
         state=null;preview();canvas.hidden=true;mapId=null;
         $('rk-hold').textContent='状态不可用 · '+e.message;
-        document.querySelectorAll('.rk button').forEach(b=>b.disabled=true);
+        document.querySelectorAll('.rk button[data-op],.rk button[data-job],#rk-order button,#rk-submit-batch,#rk-close-road,#rk-open-road').forEach(b=>b.disabled=true);
       }
     }
   }
@@ -287,9 +264,11 @@
         maps:'控制器共 '+(data.maps||[]).length+' 张地图',soft_stop:data.confirmed?'已确认软急停和停稳':'软急停或停稳未核实，请立即现场核对',
         soft_reset:data.confirmed?'软急停已复位，车辆停稳':'复位待核对',jog:'限时点动请求已发送',stop:data.confirmed?'已确认停止点动并停稳':'尚未核实点动停止',fork_stop:'等待货叉停稳反馈',
         locate:data.readback?'定位查询一致，等待推送':'定位待核对',cancel_loc:data.confirmed?'已取消重定位':'待控制器核实取消状态'};
-      result(path==='roster'?'车辆清单已更新，请核对连接和调度状态。':body.orders?'已登记，请核对执行记录。':message[body.op]||(['fork','raise','lower'].includes(body.op)?(data.confirmed?'叉高已核实 '+data.height+' m':'等待货叉高度稳定'):null)||
+      const changed=path==='fleet/tasks'&&body.operation;
+      result(changed?(data.detail||'请求已处理，请核对任务状态和原授权记录。'):path==='roster'?'车辆清单已更新，请核对连接和调度状态。':body.orders?'已登记，请核对执行记录。':message[body.op]||(['fork','raise','lower'].includes(body.op)?(data.confirmed?'叉高已核实 '+data.height+' m':'等待货叉高度稳定'):null)||
         '请求结果（执行状态以回读为准） '+JSON.stringify(data,null,2));
-    }catch(e){result(e.message);}
+    return data;
+    }catch(e){result(e.message);return null;}
     finally{pending=false;await refresh();}
   }
   $('rk-controls').onclick=e=>{
@@ -308,23 +287,6 @@
       amount:Number($(op==='translate'?'rk-distance':'rk-degrees').value),radius:Number($('rk-radius').value),
       station:xy?'':$('rk-location').value,angle:Number($('rk-angle').value),height:Number($('rk-height').value),
       confirm:op==='soft_reset',map_id:state.active_map_id});
-  };
-  $('rk-order').onsubmit=e=>{
-    e.preventDefault();
-    if(!state)return;
-    const type=$('rk-kind').value;
-    const order={type,id:$('rk-id').value,robot:$('rk-robot').value||null,target:$('rk-target').value,
-      priority:Number($('rk-priority').value)};
-    if(type==='transport')order.pickup=$('rk-pick').value;
-    if(type!=='move')order.exit=$('rk-exit').value;
-    send('fleet/tasks',{map_id:state.active_map_id,orders:[order]});
-  };
-  $('rk-jobs').onclick=e=>{
-    const b=e.target.closest('button[data-job]');
-    if(!b)return;
-    const {job:id,act}=b.dataset;
-    if(act==='cancel'&&!confirm('确认撤销 '+id+'？'))return;
-    send('fleet/tasks',['urgent','normal'].includes(act)?{id,operation:'priority',priority:act==='urgent'?100:0}:{id,operation:act});
   };
   $('rk-audit').ontoggle=async()=>{
     if(!$('rk-audit').open)return;
