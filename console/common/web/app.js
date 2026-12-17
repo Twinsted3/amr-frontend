@@ -525,6 +525,7 @@ function renderMaps() {
       applied ? `<span class="map-tag map-tag-active">${isSimulation ? '运行中' : '调度生效'}</span>` : '',
       selectedForPreview ? '<span class="map-tag map-tag-preview">浏览器预览</span>' : '',
       map.scan_draft ? '<span class="map-tag map-tag-draft">待布站或连线</span>' : '',
+      map.spatial ? '<span class="map-tag">3D 地图</span>' : '',
     ].filter(Boolean).join('');
     const action = isSimulation ? (snapshot.map_application ? '应用' : '使用') : '设为预览';
     const apply = isSimulation || map.scan_draft ? '' :
@@ -591,8 +592,18 @@ if (mapImportDialog) {
       formButtons.forEach(button => { button.disabled = true; });
       feedback.hidden = true;
       try {
-        if (!file || !file.name.toLowerCase().endsWith('.smap') || file.size > 11_000_000) {
-          throw new Error('请选择小于 11 MB 的 .smap 文件');
+        const signature=file ? new Uint8Array(await file.slice(0,4).arrayBuffer()) : [];
+        const spatial=signature.join(',')==='80,75,3,4';
+        if (!file || !file.name.toLowerCase().endsWith('.smap') || file.size > (spatial?16_000_000:11_000_000)) {
+          throw new Error('请选择 .smap 文件。JSON 最大 11 MB，3D 压缩地图最大 16 MB');
+        }
+        if(spatial){
+          if(!snapshot?.rk)throw new Error('3D 地图需要已配置的 RoboKit 车队');
+          const response=await fetch('/api/field/maps/spatial',{method:'POST',body:file,headers:{'Content-Type':'application/octet-stream'}});
+          const reply=await response.json();
+          if(!response.ok)throw new Error(reply.error||'3D 地图导入失败');
+          mapImportDialog.close();
+          return;
         }
         let document;
         try {

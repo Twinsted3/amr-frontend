@@ -30,6 +30,7 @@
   button(tools,'verify','复核车况');
   const diagnosis=button(tools,'diagnose','运行诊断');
   const clearErrors=button(tools,'clear_errors','复核后清错');
+  const verifyDevice=button(tools,'verify_device','核对未决调试');
   tools.append(debugHalt);
   debugHalt.dataset.rk='stop';
   debugHalt.textContent='停止点动';
@@ -47,6 +48,11 @@
   for(const el of all('[name=angular_rad_s]')){el.max='0.05';el.value='0.05';}
   const mapping=$('mapping-readiness');
   const sync=button(mapping.previousElementSibling,'scan_sync','核对扫图状态');
+  const scanMode=select(mapping.parentElement,'rk-scan-type','扫描方式');
+  for(const [id,label] of [['','按设备配置'],['1','2D 离线'],['2','2D 实时'],['3','3D 离线'],['4','3D 实时']])
+    scanMode.add(new Option(label,id));
+  const rawMaps=button(mapping.parentElement,'rawmaps','读取 3D 扫描文件');
+  const downloads=extra(mapping.parentElement,'div',{className:'rk-actions'});
   const mapTools=extra(mapping.parentElement,'div',{className:'rk-actions',hidden:true});
   const source=select(mapTools,'rk-source','车端地图');
   button(mapTools,'download','下载至地图库');
@@ -55,6 +61,41 @@
   const frame=extra(preview,'img',{id:'rk-image',alt:'当前控制器扫图',hidden:true});
   const imageTime=one('#debug-ros-map p');
   imageTime.id='rk-image-time';
+  const cloud=extra(preview,'canvas',{id:'rk-cloud',width:820,height:642,hidden:true});
+  cloud.setAttribute('aria-label','激光测距三维点云，俯视投影，颜色代表高度');
+  function projectScan(showScan,session){
+    cloud.hidden=!showScan;
+    if(!showScan){
+      if(imageTime.dataset.cloud){delete imageTime.dataset.cloud;imageTime.textContent='当前车辆未提供实时地图反馈';}
+      return;
+    }
+    imageTime.dataset.cloud='yes';
+    const xyz=session?.latest?.xyz||[];
+    if(!xyz.length){cloud.hidden=true;imageTime.textContent='等待控制器发送三维坐标';return;}
+    const ctx=cloud.getContext('2d'),w=cloud.width,h=cloud.height;
+    ctx.fillStyle='#102844';ctx.fillRect(0,0,w,h);
+    const radius=Math.max(1,...xyz.map(([x,y])=>Math.max(Math.abs(x),Math.abs(y))));
+    const scale=Math.min(w-70,h-90)/2/radius;
+    const zMin=Math.min(...xyz.map(r=>r[2])),zMax=Math.max(...xyz.map(r=>r[2]));
+    ctx.save();ctx.translate(w/2,h/2+6);
+    for(let i=-10;i<=10;i++){
+      ctx.strokeStyle=i?'#1f3b59':'#527292';
+      ctx.beginPath();ctx.moveTo(i*radius*scale/5,-h/2);ctx.lineTo(i*radius*scale/5,h/2);
+      ctx.moveTo(-w/2,i*radius*scale/5);ctx.lineTo(w/2,i*radius*scale/5);ctx.stroke();
+    }
+    for(const [x,y,z] of xyz){
+      ctx.fillStyle='hsl('+(193-151*(z-zMin)/Math.max(.001,zMax-zMin))+' 90% 64%)';
+      ctx.beginPath();ctx.arc(x*scale,-y*scale,3.6,0,Math.PI*2);ctx.fill();
+    }
+    ctx.fillStyle='white';ctx.beginPath();ctx.arc(0,0,6,0,Math.PI*2);ctx.fill();ctx.restore();
+    ctx.font='21px "Microsoft YaHei",sans-serif';
+    ctx.fillText('俯视投影   ·   '+xyz.length+' 个采样点',18,30);
+    ctx.font='18px "Microsoft YaHei",sans-serif';
+    ctx.fillText('网格 '+(radius/5).toFixed(2)+' m',18,h-14);
+    ctx.fillStyle='#59dafa';ctx.fillText('低 '+zMin.toFixed(2)+' m',w-234,h-14);
+    ctx.fillStyle='#ffce50';ctx.fillText('高 '+zMax.toFixed(2)+' m',w-114,h-14);
+    imageTime.textContent=(data.simulated?'模拟点云':'实时点云')+' · '+session.protocol+' · 第 '+session.received+' 帧';
+  }
   const pose=one('.debug-pose');
   pose.disabled=false;
   const station=select(pose,'rk-location','站点');
@@ -116,6 +157,7 @@
   }
   function offline(reason='服务连接中断，操作已停用'){
     revision++;data=null;camera(false);
+    projectScan(false);
     for(const b of buttons)b.disabled=true;
     status.textContent=reason;
     lockNote.textContent='控制权未确认';
@@ -149,7 +191,19 @@
     mapping.textContent=scan.vehicle?scan.vehicle+' · '+({starting:'等待确认',scanning:'扫图中',building:'等待获取建图结果'})[scan.state]:
       '获取建图结果后，在地图管理中编辑站点和路线。';
     sync.hidden=!ownScan||!['starting','building'].includes(scan.state);
+    scanMode.parentElement.hidden=!v.spatial_maps;
+    scanMode.disabled=pending||!!scan.vehicle;
+    rawMaps.hidden=!(ownScan&&v.raw_scans&&scan.mode===4);
+    verifyDevice.hidden=data.device_intent?.vehicle!==name;
+    const stats=v.map_log?.session;
+    if(ownScan&&stats?.received)mapping.textContent+=' · '+stats.protocol+' '+stats.received+' 帧，'+
+      (scan.mode===4?stats.points3d+' 个三维点':stats.beams+' 束测距')+(stats.invalid?'，异常 '+stats.invalid+' 帧':'');
+    if(ownScan&&scan.ticket&&scan.next){
+      setMarkup(downloads,Array.from({length:scan.next},(_,i)=>'<a class="button" href="/api/field/scan-files/'+
+        encodeURIComponent(scan.ticket)+'/'+i+'">扫描文件 '+(i+1)+'</a>').join(''));
+    }
     camera(Boolean(own&&data.preview&&active&&[1,2].includes(v.scan)));
+    projectScan(own&&active&&scan.mode===4,stats);
     const has=key=>Boolean(v.features?.includes(key));
     diagnosis.hidden=!v.operations?.includes('runtime');
     clearErrors.hidden=!v.operations?.includes('clear_errors');
@@ -184,9 +238,11 @@
       else if(op==='clear_errors')ok=ok&&v.stopped&&v.errors?.length&&!clearErrors.hidden;
       else if(op==='acquire')ok=writable&&v.online&&!own&&!v.owner;
       else if(op==='scan')ok=ok&&!scan.vehicle;
+      else if(op==='rawmaps')ok=ok&&!rawMaps.hidden&&['scanning','building'].includes(scan.state);
+      else if(op==='verify_device')ok=ok&&!verifyDevice.hidden;
       else if(op==='finish')ok=ok&&ownScan&&scan.state!=='building';
       else if(op==='result')ok=ok&&ownScan&&scan.state==='building';
-      else if(op==='jog')ok=motionAllowed&&(!scan.vehicle||active)&&Object.keys(data.vehicles).length===1;
+      else if(op==='jog')ok=motionAllowed&&(!scan.vehicle||active&&!scan.mode)&&Object.keys(data.vehicles).length===1;
       else if(['locate','locate_xy','cancel_loc'].includes(op))ok=ok&&map&&!scan.vehicle;
       else if(op==='charge')ok=motionAllowed&&has('charge')&&map&&r.enabled&&cp.value&&leave.value&&!task;
       else if(op==='stop_charge')ok=motionAllowed&&has('charge')&&task?.power==='starting'&&v.charging;
@@ -230,6 +286,9 @@
     if(op==='locate_xy'){args.op='locate';args.pose=[number(x),number(y),number(angle)];}
     if(op==='fork')args.height=number(height);
     if(op==='soft_reset')args.confirm=true;
+    if(op==='scan'&&car().spatial_maps&&scanMode.value)args.slam_type=Number(scanMode.value);
+    if(op==='rawmaps')args.ticket=data.scan.ticket;
+    if(op==='verify_device')args.ticket=data.device_intent.ticket;
     if(op==='download')args.name=source.value;
     return args;
   }
@@ -267,8 +326,10 @@
       }else{
         const r=await request('/api/field/controller',parameters(b,op));
         if(op==='maps'){choices(source,r.maps||[]);mapTools.hidden=!source.value;}
+        if(op==='scan')setMarkup(downloads,'');
         const notes={acquire:'已核实本服务持有控制权',release:'已确认控制权释放',scan:'控制器正在扫图',
-          finish:'等待建图结果',result:'地图已存为草稿 #'+r.id,
+          finish:'等待建图结果',result:'地图已存为草稿 #'+r.id+(r.representation?' · '+r.representation:''),
+          rawmaps:r.detail,verify_device:r.confirmed?'已核对调试终态与空载停靠':'未核实调试结果',
           maps:'控制器地图 '+(r.maps||[]).length+' 张',download:'已保存地图 #'+r.id,
           jog:'限时点动请求已发送',stop:r.confirmed?'已确认停止点动并停稳':'尚未核实点动停止',
           soft_stop:r.confirmed?'已确认软急停和停稳':'软急停或停稳未核实，请立即现场核对',

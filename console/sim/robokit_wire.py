@@ -11,6 +11,11 @@ import struct
 import time
 import zlib
 
+if __package__:
+    from .robokit_laser import sample
+else:
+    from robokit_laser import sample
+
 # Separate from the service register. Each port has its own request table.
 CHANNELS = {
     19204: {
@@ -311,15 +316,44 @@ class Handler(socketserver.StreamRequestHandler):
             if not hasattr(peer, 'clients'):
                 peer.clients = defaultdict(set)
             peer.clients[channel].add(self.client_address)
+        subscription = False
+        udp = None
+        due = 0.0
+
+        def scan_packet(payload):
+            nonlocal udp, due
+            if getattr(peer, 'legacy_scan_udp', False):
+                host, port = self.server.server_address
+                if udp is None:
+                    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    udp.bind((host, port))
+                udp.sendto(payload, (self.client_address[0], port + 91))
+                self.trace('udp', payload)
+            else:
+                self.send(0, 17002, payload)
+            due = time.monotonic() + 0.1
+
         try:
             if channel == 19301:
                 self.stream(peer)
                 return
             while not self.server.stop.is_set():
+                if (
+                    subscription
+                    and peer.scanning
+                    and not select.select([self.request], [], [], max(0.0, due - time.monotonic()))[0]
+                ):
+                    with peer.lock:
+                        if peer.scanning:
+                            scan_packet(sample(peer, stream=True))
+                    continue
                 seq, op, data, codec = self.read_request()
-                if op not in REPLIES:
+                special = op == 1780 and getattr(peer, 'raw_index_reply', None)
+                if op not in REPLIES and not special:
                     return
-                if op not in CHANNELS[channel] or op in getattr(peer, 'unsupported', ()):
+                if (op not in CHANNELS[channel] and not (special and channel == 19204)) or op in getattr(
+                    peer, 'unsupported', ()
+                ):
                     result = {'ret_code': 40000}
                 elif data is None:
                     result = {'ret_code': 40002}
@@ -333,15 +367,19 @@ class Handler(socketserver.StreamRequestHandler):
                 if (
                     op == 6100
                     and isinstance(data, dict)
-                    and data.get('real_time')
+                    and (data.get('real_time') or data.get('slam_type') == 4)
                     and not result.get('ret_code')
                 ):
-                    # A synthetic protobuf fragment, never interpreted as a navigation map.
-                    self.send(0, 17002, b'\x3a\x05laser')
-                self.send(seq, REPLIES[op], result, op, codec)
+                    subscription = True
+                    scan_packet(b'\x3a\x05laser' if data.get('slam_type') == 2 else sample(peer, stream=True))
+                if op == 6101 and not result.get('ret_code'):
+                    subscription = False
+                self.send(seq, special or REPLIES[op], result, op, codec)
         except (EOFError, OSError, ValueError, TypeError, RecursionError, zlib.error):
             pass
         finally:
+            if udp:
+                udp.close()
             with peer.lock:
                 peer.clients[channel].discard(self.client_address)
                 if channel == 19207 and peer.owner and peer.owner[0] == self.client_address:

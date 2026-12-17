@@ -7,6 +7,7 @@ import re
 from datetime import datetime
 import threading
 import time
+import uuid
 
 from common.telemetry import now, invalid_constant, finite_float, normalize
 from field.robokit_evidence import load_matches, scan_state, require, stationary, statuses, check_permits
@@ -14,6 +15,7 @@ from field.robokit_tcp import Connection
 from field.robokit_capabilities import OPTION_KEYS, capabilities, validate_device
 from field.robokit_devices import DeviceOperations, extension_names
 from field.robokit_registry import Registry
+from field.robokit_spatial import SpatialMaps
 from field.site_operations import finite, valid_pose
 
 
@@ -170,6 +172,8 @@ class Unit:
             commissioned=True,
             groups=self.caps.interfaces,
             push_id=row.get('push_id', 19301),
+            raw_index_reply=row.get('raw_index_reply'),
+            legacy_udp=row.get('legacy_scan_udp', False),
         )
         self.serial = threading.RLock()
         self.info = {}
@@ -288,7 +292,12 @@ class Unit:
             features=sorted(self.caps.enabled),
             interfaces=sorted(self.caps.interfaces),
             operations=extension_names(self),
-            map_log=dict(count=self.wire.log_count, bytes=self.wire.log_bytes),
+            spatial_maps='spatial_maps' in self.caps.enabled
+            and {'diagnostics', 'localization'} <= self.caps.interfaces,
+            raw_scans=bool(self.row.get('raw_index_reply')),
+            map_log=dict(
+                count=self.wire.log_count, bytes=self.wire.log_bytes, session=self.wire.scan_log.public()
+            ),
             host=self.row['host'],
             version=self.info.get('version'),
             online=False,
@@ -336,7 +345,7 @@ class Unit:
         return result
 
 
-class Commissioning(Registry, DeviceOperations):
+class Commissioning(Registry, DeviceOperations, SpatialMaps):
     def __init__(self, dispatch, cfg, enable):
         self.dispatch, self.db, self.cfg = dispatch, dispatch.db, cfg
         self.lab = cfg['mode'] == 'loopback'
@@ -359,6 +368,10 @@ class Commissioning(Registry, DeviceOperations):
                 """
                 CREATE TABLE IF NOT EXISTS rk_events(seq INTEGER PRIMARY KEY, at TEXT, vehicle TEXT,
                     job TEXT, event TEXT, detail TEXT);
+                CREATE TABLE IF NOT EXISTS rk_raw_scans(scan TEXT,idx INTEGER,vehicle TEXT,name TEXT,
+                    archive BLOB NOT NULL,PRIMARY KEY(scan,idx));
+                CREATE TABLE IF NOT EXISTS rk_spatial_receipts(map_id INTEGER,vehicle TEXT,token TEXT,
+                    PRIMARY KEY(map_id,vehicle));
                 CREATE TABLE IF NOT EXISTS rk_device_ops(ticket TEXT PRIMARY KEY,vehicle TEXT,action TEXT,
                     api INTEGER,at REAL,detail TEXT,state TEXT DEFAULT 'pending',sequence INTEGER);
                 CREATE TABLE IF NOT EXISTS rk_cargo(grant_id TEXT NOT NULL,leg INTEGER NOT NULL,
@@ -544,7 +557,7 @@ class Commissioning(Registry, DeviceOperations):
                 )
         return result
 
-    def install(self, u, doc):
+    def install(self, u, doc, spatial=None):
         with u.serial:
             u.guard()
             call = u.wire.call
@@ -552,9 +565,26 @@ class Commissioning(Registry, DeviceOperations):
             maps = call(1300).get('maps')
             require(isinstance(maps, list), '缺少控制器地图清单')
             request = {'map_name': name}
-            combined = name not in maps and u.row.get('map_transfer') == 'combined'
+            combined = name not in maps and (spatial is not None or u.row.get('map_transfer') == 'combined')
+            previous_token = None
+            if spatial is not None and not combined:
+                with self.dispatch.lock:
+                    saved = self.db.execute(
+                        'SELECT token FROM rk_spatial_receipts WHERE map_id=? AND vehicle=?',
+                        (self.pending, u.name),
+                    ).fetchone()
+                require(saved and saved[0], '同名 3D 地图无本版回执，禁止覆盖或仅凭导航层切图')
+                previous_token = saved[0]
+                listing = call(1302, {'map_names': [name + u.row.get('map_suffix', '')]}).get('map_info')
+                require(
+                    isinstance(listing, list)
+                    and len(listing) == 1
+                    and listing[0].get('name') == name + u.row.get('map_suffix', '')
+                    and listing[0].get('md5') == previous_token,
+                    '原 3D 地图版本已变化',
+                )
             if name not in maps:
-                call(2025 if combined else 4010, doc)
+                call(2025 if combined else 4010, spatial if spatial is not None else doc)
             stored = call(4011, request)
             require(same_map(stored, doc), '同名地图内容不符，禁止覆盖')
             u.guard()
@@ -606,6 +636,13 @@ class Commissioning(Registry, DeviceOperations):
                     )
                 u.identify()
                 require(u.owned(call(1060)), '切图期间失权')
+                if spatial is not None:
+                    require(not previous_token or previous_token == token, '3D 载图与原存图回执不符')
+                    with self.dispatch.lock, self.db:
+                        self.db.execute(
+                            'INSERT OR REPLACE INTO rk_spatial_receipts(map_id,vehicle,token) VALUES(?,?,?)',
+                            (self.pending, u.name, token),
+                        )
                 return token
             raise ValueError('载图未确认')
 
@@ -619,14 +656,23 @@ class Commissioning(Registry, DeviceOperations):
             with self.dispatch.lock:
                 doc = self.dispatch.map(mid, raw=True)
                 geo = self.dispatch.map(mid)
+                spatial = self.dispatch.map_archive(mid)
                 require(self.dispatch.map_warehouse(mid) == self.cfg['warehouse'], '地图站场不一致')
+            if spatial is not None:
+                require(
+                    not reference and all(self.supports_spatial(u) for u in self.units.values()),
+                    '须全车队核准 3D 地图，不允许以参考图代替',
+                )
+                from field.robokit_spatial import decode_spatial
+
+                require(same_map(decode_spatial(spatial)[0], doc), '3D 地图与本版导航层不符')
             require(re.fullmatch('[A-Za-z0-9_-]+', geo['name']), '控制器图名限英文字母、数字、下划线与短横线')
             require(type(reference) is bool and (not reference or self.lab), '参考图通行仅限隔离验证')
             self.validate_graph(doc, geo, reference=reference)
             self.pending = mid
             self.persist(rk_pending=mid, map_cutover={'old': self.mid, 'target': mid})
             self.event('*', 'map-staged', mid)
-            futures = {u.name: self.pool.submit(self.install, u, doc) for u in self.units.values()}
+            futures = {u.name: self.pool.submit(self.install, u, doc, spatial) for u in self.units.values()}
             results, errors = {}, []
             for k, f in futures.items():
                 try:
@@ -793,11 +839,13 @@ class Commissioning(Registry, DeviceOperations):
                 p = u.guard(permit=False)
                 observed = call(1025).get('slam_status')
                 require(
-                    type(observed) is int and observed in (0, 1, 2) and scan_state(p) == observed,
+                    type(observed) is int
+                    and observed in (0, self.scan.get('mode', 1), self.scan.get('mode', 2))
+                    and scan_state(p) == observed,
                     '等待扫图查询和推送一致',
                 )
                 if observed:
-                    updated = dict(vehicle=name, state='scanning')
+                    updated = dict(self.scan, state='scanning')
                 else:
                     # A finish in flight may still generate a map. Never discard it on an idle reading.
                     require(self.scan['state'] == 'starting', '请继续获取建图结果')
@@ -812,10 +860,13 @@ class Commissioning(Registry, DeviceOperations):
                         '控制器有待核结果或状态不稳定，保留原请求',
                     )
                     updated = {}
+                    u.wire.scan_log.close()
                 self.persist(rk_scan=updated)
                 self.scan = updated
                 self.event(name, 'scan-checked', updated.get('state', 'idle'))
                 return updated
+            if op == 'rawmaps':
+                return self.collect_raw(u, body)
             if op in ('scan', 'finish', 'result'):
                 require(not self.scan or self.scan['vehicle'] == name, '其他车辆正在扫图')
                 p = u.guard(permit=False)
@@ -823,18 +874,37 @@ class Commissioning(Registry, DeviceOperations):
                 u.live_permits(p)
                 if op == 'scan':
                     require(not self.scan and not self.pending and scan_state(call(1025)) == 0, '扫图或切图未决')
+                    preview = self.cfg.get('scan_preview', self.lab)
+                    mode = body.get('slam_type', 2 if preview else 1)
+                    require(
+                        type(mode) is int
+                        and (
+                            mode == 1
+                            or mode == 2
+                            and preview
+                            or mode in (3, 4)
+                            and self.supports_spatial(u)
+                            and 'diagnostics' in u.caps.interfaces
+                        ),
+                        '未授权此类扫图或缺少状态回读能力',
+                    )
+                    real = body.get('real_time', mode in (2, 4))
+                    require(type(real) is bool and (real == (mode in (2, 4)) or mode == 4), '实时参数与扫描类型不符')
                     self.scan = {'vehicle': name, 'state': 'starting'}
+                    if mode in (3, 4):
+                        self.scan.update(mode=mode, ticket=uuid.uuid4().hex, next=0)
                     self.persist(rk_scan=self.scan)
                     self.event(name, op)
-                    preview = self.cfg.get('scan_preview', self.lab)
-                    call(6100, {'slam_type': 2 if preview else 1, 'real_time': preview})
-                    require(scan_state(call(1025)) in (1, 2), '等待控制器确认扫图')
+                    call(6100, {'slam_type': mode, 'real_time': real})
+                    require(scan_state(call(1025)) == mode, '等待控制器确认扫图')
+                    if mode in (3, 4):
+                        require(scan_state(call(1100, {'keys': ['slam_status']})) == mode, '3D 扫图批量查询与单项状态冲突')
                     self.scan['state'] = 'scanning'
                 elif op == 'finish':
                     require(
                         self.scan
                         and self.scan['state'] in ('starting', 'scanning')
-                        and scan_state(call(1025)) in (1, 2),
+                        and scan_state(call(1025)) in (self.scan.get('mode', 1), self.scan.get('mode', 2)),
                         '请核对当前扫图状态',
                     )
                     self.scan['state'] = 'building'
@@ -851,6 +921,12 @@ class Commissioning(Registry, DeviceOperations):
                             item = self.dispatch.add_map(
                                 doc, allow_empty=True, warehouse=self.cfg['warehouse']
                             )
+                            if self.scan.get('mode') in (3, 4):
+                                item.update(
+                                    representation='2D 导航层草稿',
+                                    scan_ticket=self.scan['ticket'],
+                                    raw_files=self.scan['next'],
+                                )
                             self.persist(rk_scan={}, preview_map_id=item['id'])
                             self.scan = {}
                             self.event(name, 'scan-saved', item['id'])

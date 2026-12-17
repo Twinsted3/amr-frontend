@@ -37,6 +37,7 @@ class Dispatch:
                 id INTEGER PRIMARY KEY, name TEXT NOT NULL, raw TEXT NOT NULL, geometry TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS archived_maps (id INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS map_layers (map_id INTEGER PRIMARY KEY, archive BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS site_map_metadata (
                 map_id INTEGER PRIMARY KEY, warehouse TEXT, source_id INTEGER, scan_draft INTEGER NOT NULL,
                 series_id INTEGER, version_no INTEGER CHECK (version_no > 0), created_at TEXT
@@ -145,7 +146,13 @@ class Dispatch:
             row = self.db.execute('SELECT warehouse FROM site_map_metadata WHERE map_id=?', (map_id,)).fetchone()
             return row[0] if row else None
 
-    def add_map(self, raw, *, allow_empty=False, warehouse=None):
+    def map_archive(self, map_id):
+        with self.lock:
+            row = self.db.execute('SELECT archive FROM map_layers WHERE map_id=? AND map_id NOT IN '
+                                  '(SELECT id FROM archived_maps)', (map_id,)).fetchone()
+            return row[0] if row else None
+
+    def add_map(self, raw, *, allow_empty=False, warehouse=None, spatial=None):
         if warehouse is not None:
             if not isinstance(warehouse, str) or not re.fullmatch(r'[\w.-]{1,64}', warehouse.strip()):
                 raise ValueError('仓库编号须为 1 至 64 个字母、数字、汉字或 _.-')
@@ -153,6 +160,8 @@ class Dispatch:
         geometry = parse_map(raw, allow_empty=allow_empty)
         with self.lock, self.db:
             result = self._insert_map(raw, geometry)
+            if spatial is not None:
+                self.db.execute('INSERT INTO map_layers(map_id,archive) VALUES(?,?)', (result['id'],spatial))
             self._map_metadata(result, geometry, warehouse, field_map=allow_empty or warehouse is not None)
             row = self.db.execute('SELECT body FROM state WHERE id=1').fetchone()
             if row:
@@ -162,7 +171,7 @@ class Dispatch:
                     self.store_state(state)
             return result
 
-    def save_map_version(self, source_id, document, use=False, *, allow_empty=False):
+    def save_map_version(self, source_id, document, use=False, *, allow_empty=False, revise_spatial=None):
         geometry = parse_map(document, allow_empty=allow_empty)
         document = {**document, 'header': {**document['header'], 'mapName': geometry['name']}}
         with self.lock, self.db:
@@ -175,6 +184,12 @@ class Dispatch:
                                (geometry['name'],)).fetchone():
                 raise ValueError('地图名称已存在，请为新版本另取名称')
             result = self._insert_map(document, geometry)
+            original = self.map_archive(source_id)
+            if original is not None:
+                if revise_spatial is None:
+                    raise ValueError('当前模式不能修改 3D 图层')
+                archive = revise_spatial(original, source, document)
+                self.db.execute('INSERT INTO map_layers(map_id,archive) VALUES(?,?)', (result['id'],archive))
             warehouse = self.map_warehouse(source_id) if allow_empty else None
             self._map_metadata(result, geometry, warehouse, field_map=allow_empty, source_id=source_id)
             if use:
@@ -375,6 +390,7 @@ class Dispatch:
         with self.lock:
             state = self.state()
             maps = []
+            spatial = {row[0] for row in self.db.execute('SELECT map_id FROM map_layers')}
             for map_id, name, warehouse, draft, version_no, created_at in self.db.execute('''
                 SELECT id, name, warehouse, scan_draft, version_no, created_at FROM maps
                 LEFT JOIN site_map_metadata ON map_id=id
@@ -385,6 +401,8 @@ class Dispatch:
                     item['warehouse'] = warehouse
                 if draft:
                     item['scan_draft'] = True
+                if map_id in spatial:
+                    item['spatial'] = True
                 maps.append(item)
             preview = state.get('preview_map_id', state['map_id'])
             return {'maps': maps, 'preview_map_id': preview if preview is not None else maps[0]['id'] if maps else None}

@@ -7,6 +7,9 @@
 .vehicle-debug-console #rk-result {width:100%;font-size:13px;white-space:pre-wrap;max-height:10em;overflow:auto;color:#26734e;overflow-wrap:anywhere}
 .vehicle-debug-console #rk-result.is-error {color:#ae2929}
 .vehicle-debug-console #rk-image {max-width:100%;height:auto}
+.vehicle-debug-console #rk-cloud {display:block;max-width:100%;height:auto;background:#102844}
+.vehicle-debug-console .rk-select {white-space:nowrap;flex-wrap:wrap}
+.vehicle-debug-console .rk-select select {flex:1 1 110px}
 .vehicle-debug-console .rk-details {font-size:13px;margin-top:14px;color:#606266}
 .vehicle-debug-console .rk-details pre {overflow:auto;max-height:220px}
 .vehicle-debug-console [hidden] {display:none!important}
@@ -17,3 +20,7 @@
 .vehicle-debug-console .debug-session output:empty {display:none}
 .vehicle-debug-console .debug-ros-panel img {max-height:65vh;object-fit:contain}
 .vehicle-debug-console .debug-ros-panel {overflow:hidden}
+.vehicle-debug-console #debug-ros-map:has(#rk-cloud:not([hidden]),#rk-image:not([hidden])) {
+  display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:14px;padding:18px 12px;
+}
+.vehicle-debug-console #debug-ros-map #rk-image-time {margin:0;font-size:13px}

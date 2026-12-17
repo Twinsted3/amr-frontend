@@ -28,6 +28,7 @@ FUNCTIONS = frozenset(
         'maintenance',
         'priority_change',
         'parking',
+        'spatial_maps',
     }
 )
 OPTION_KEYS = {
@@ -42,6 +43,8 @@ OPTION_KEYS = {
     'firmware',
     'legacy_location',
     'performance',
+    'legacy_scan_udp',
+    'raw_index_reply',
     'map_suffix',
 }
 
@@ -64,6 +67,20 @@ def validate_device(row, loopback):
         validate_vehicle_performance(row['performance'])
     interfaces = checked_names(row.get('interfaces', []), GROUPS, '接口清单')
     features = checked_names(row.get('features', []), FUNCTIONS, '业务清单')
+    require(
+        type(row.get('legacy_scan_udp', False)) is bool
+        and (not row.get('legacy_scan_udp') or loopback and row.get('version') == 1),
+        'UDP 扫图仅限显式启用的旧版隔离配置',
+    )
+    if 'raw_index_reply' in row:
+        require(
+            loopback
+            and type(row['raw_index_reply']) is int
+            and 1 <= row['raw_index_reply'] <= 65535
+            and {'diagnostics', 'resources'} <= interfaces
+            and row['raw_index_reply'] not in (17002, 19301, 9301),
+            '3D 扫图文件列表须指定试验应答与读取能力',
+        )
     require(
         row.get('map_transfer', 'separate') in ('separate', 'combined')
         and (row.get('map_transfer') != 'combined' or 'localization' in interfaces),

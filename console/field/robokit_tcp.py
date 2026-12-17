@@ -8,6 +8,7 @@ import zlib
 
 from common.telemetry import HEADER, MAX_FRAME, finite_float, invalid_constant, receive_exact
 from field.robokit_contract import BINARY_REPLIES, GROUPS, LARGE, PUSH_PAGES, RPC
+from field.robokit_scanlog import ScanLog
 
 STATUS = (1000, 1004, 1005, 1006, 1007, 1012, 1021, 1022, 1028, 1050, 1060, 1110, 1300, 1301)
 PORT = {k: RPC[k].channel for k in (*STATUS, 3001, 3002, 3066, 3067, 4005, 4006, 9300)}
@@ -154,9 +155,10 @@ def receive(
     return seq, kind, unpack_body(body, kind)
 
 
-def check_reply(reply, seq, kind):
+def check_reply(reply, seq, kind, *, raw_index_reply=None):
     number, message, data = reply
-    if kind not in RPC or (number, message) != (seq, RPC[kind].reply):
+    expected = RPC[kind].reply if kind in RPC else raw_index_reply if kind == 1780 else None
+    if expected is None or (number, message) != (seq, expected):
         raise ValueError(f'{kind} 响应序号或类型不匹配')
     if not isinstance(data, dict):
         if kind == 3059 or (message in BINARY_REPLIES and isinstance(data, bytes)):
@@ -175,12 +177,36 @@ def check_reply(reply, seq, kind):
 class Connection:
     """Serialize RPCs per vehicle. Never retry a write on a new socket."""
 
-    def __init__(self, address, version, writable, *, commissioned=False, groups=(), push_id=19301):
+    def __init__(
+        self,
+        address,
+        version,
+        writable,
+        *,
+        commissioned=False,
+        groups=(),
+        push_id=19301,
+        raw_index_reply=None,
+        legacy_udp=False,
+    ):
         groups = frozenset(groups)
         if not groups <= GROUPS or (groups and not commissioned) or push_id not in PUSH_PAGES:
             raise ValueError('控制器能力或推送版本无效')
         self.ports = {**PORT, **EXTRA} if commissioned else PORT.copy()
         self.ports.update((k, r.channel) for k, r in RPC.items() if r.group in groups)
+        if raw_index_reply is not None or legacy_udp:
+            if not commissioned or address(19204)[0] != '127.0.0.1':
+                raise ValueError('未声明的应答或早期 UDP 扫图只在回环验证')
+        if raw_index_reply is not None:
+            if (
+                type(raw_index_reply) is not int
+                or not 1 <= raw_index_reply <= 65535
+                or 'resources' not in groups
+            ):
+                raise ValueError('须显式给出 1780 应答与资源读取能力')
+        self.raw_index_reply = raw_index_reply
+        self.legacy_udp = legacy_udp
+        self.scan_log = ScanLog()
         self.push_id = push_id
         self.log_count = self.log_bytes = 0
         self.last_log = b''
@@ -213,6 +239,7 @@ class Connection:
         self.log_count += 1
         self.log_bytes += len(payload)
         self.last_log = bytes(payload)
+        self.scan_log.observe(payload, 'TCP 17002')
 
     def retire_dead_channels(self):
         """Check old sockets after push loss; a healthy lock must survive a push-only outage."""
@@ -241,22 +268,36 @@ class Connection:
     def call(self, kind, data=None, *, binary=None, compression=0):
         if (
             self.stop.is_set()
-            or kind not in self.ports
+            or (kind not in self.ports and not (kind == 1780 and self.raw_index_reply is not None))
             or kind == 9300
-            or (RPC[kind].writes and not self.writable and not (kind == 3059 and data == ['getDisablePath']))
+            or (
+                kind != 1780
+                and RPC[kind].writes
+                and not self.writable
+                and not (kind == 3059 and data == ['getDisablePath'])
+            )
         ):
             raise ValueError('当前连接不允许此请求')
         with self.lock:
-            port = self.ports[kind]
+            port = 19204 if kind == 1780 else self.ports[kind]
             if self.stop.is_set():
                 raise ValueError('连接已停止')
             self.sequence = (self.sequence + 1) % 65536
             packet = frame(self.version, self.sequence, kind, data, binary=binary, compression=compression)
+            streaming = (
+                kind == 6100
+                and isinstance(data, dict)
+                and (data.get('real_time') or data.get('slam_type') == 4)
+            )
             if port not in self.sockets:
                 self.sockets[port] = self._open(port)
                 if port == 19207:
                     self.control_endpoint = self.sockets[port].getsockname()
             sock = self.sockets[port]
+            if kind == 6100:
+                self.scan_log.reset()
+                if self.legacy_udp and streaming:
+                    self.scan_log.subscribe(self.address(19301), self.address(19210))
             try:
                 large = kind in LARGE
                 sock.settimeout(8 if large else 0.65)
@@ -278,8 +319,8 @@ class Connection:
                         on_map_log=self._map_log,
                     )
                     if reply is not None:
-                        value = check_reply(reply, self.sequence, kind)
-                        if kind == 6100 and data and data.get('real_time'):
+                        value = check_reply(reply, self.sequence, kind, raw_index_reply=self.raw_index_reply)
+                        if streaming and not self.legacy_udp:
                             self.scan_active = True
                             if not self.scan_reader or not self.scan_reader.is_alive():
                                 self.scan_reader = threading.Thread(
@@ -288,8 +329,11 @@ class Connection:
                                 self.scan_reader.start()
                         if kind == 6101:
                             self.scan_active = False
+                            self.scan_log.close()
                         return value
             except Rejected:
+                if kind == 6100:
+                    self.scan_log.close()
                 # A protocol refusal is a complete answer. Closing 19207 would relinquish ownership.
                 raise
             except (ValueError, OSError, RecursionError) as exc:
@@ -416,6 +460,7 @@ class Connection:
     def close(self):
         self.stop.set()
         with self.lock:
+            self.scan_log.close()
             for sock in self.sockets.values():
                 sock.close()
             self.sockets.clear()

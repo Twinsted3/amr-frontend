@@ -247,15 +247,6 @@ class Scenario(Trial):
             self.position()
         self.orders([dict(id='power', target='CP', exit='B1', type='charge')])
         self.current('power', 'succeeded')
-        self.orders([dict(id='stop', target='A1')])
-        self.current('stop', 'executing')
-        self.fleet('pause', id='stop')
-        self.current('stop', 'paused')
-        self.fleet('resume', id='stop')
-        self.current('stop', 'executing')
-        self.fleet('cancel', id='stop')
-        self.current('stop', 'cancelled')
-        self.position()
         # Switch to another map with an intermediate stop and remove only the inactive old copy.
         doc = layout(1, True)
         doc['header']['mapName'] = 'next'
@@ -272,6 +263,22 @@ class Scenario(Trial):
         self.fleet('resume', id='cut')
         assert self.current('cut', 'cancelled')['progress'] == [4, 6, 6]
         self.command('release')
+        wait(lambda: not self.state()['vehicle']['owned'])
+        self.command('acquire')
+        wait(lambda: self.state()['vehicle']['owned'])
+        # A roadway stop must be the final scenario here. The separate safety
+        # exercise demonstrates independent parking and clearance after restart.
+        self.orders([dict(id='stop', target='B1')])
+        self.current('stop', 'executing')
+        self.fleet('pause', id='stop')
+        self.current('stop', 'paused')
+        self.fleet('resume', id='stop')
+        self.current('stop', 'executing')
+        wait(lambda: not self.state()['vehicle']['station'])
+        self.fleet('cancel', id='stop')
+        job = self.current('stop', 'cancelled')
+        assert self.state()['road_holds']['V1']['grant'] == job['grant']
+        self.record(dict(road_hold=reject(lambda: self.position())))
 
     def negative(self):
         cases = [

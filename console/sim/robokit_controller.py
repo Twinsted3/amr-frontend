@@ -1,5 +1,6 @@
 """Independent RoboKit commissioning peer. Only simulated appliances on loopback."""
 import argparse
+import zipfile
 import json
 import math
 import os
@@ -14,11 +15,13 @@ import time
 from collections import deque
 
 if __package__:
+    from .robokit_laser import recordings, inspect_archive
     from .robokit_peer import Handler, Vehicle
     from .robokit_motion import Motion
     from .robokit_floor import PalletRack
     from .robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token
 else:
+    from robokit_laser import recordings, inspect_archive
     from robokit_peer import Handler, Vehicle
     from robokit_motion import Motion
     from robokit_floor import PalletRack
@@ -87,6 +90,10 @@ class Controller(Motion, Vehicle):
         self.push_id = 19301
         self.needs_location_confirmation = False
         self.scan_type = 0
+        self.spatial_maps = False
+        self.legacy_scan_udp = False
+        self.raw_index_reply = None
+        self.raw_scans = {}
         self.omit = set()
         self.faults = set()
         self.commands = {}
@@ -328,6 +335,16 @@ class Controller(Motion, Vehicle):
     def dispatch(self, channel, op, data, address):
         with self.lock:
             self.tick()
+            if channel == 19204 and op == 1780:
+                check(self.raw_index_reply and type(data['index']) is int and data['index'] >= 0)
+                return dict(list=list(self.raw_scans)[data['index'] :])
+            if (
+                channel == 19204
+                and op == 1800
+                and data.get('type') == 'users'
+                and data.get('file_path') in self.raw_scans
+            ):
+                return self.raw_scans[data['file_path']]
             if op in READS or (op == 3059 and data == ['getDisablePath']):
                 self.calls[op] += 1
                 if op == 3059:
@@ -431,15 +448,32 @@ class Controller(Motion, Vehicle):
                 return {}
             if self.queue:
                 return bad
+            if op == 2025 and isinstance(data, bytes):
+                if not self.spatial_maps:
+                    return {'ret_code': 40000}
+                try:
+                    data = inspect_archive(data)
+                except (ValueError, zipfile.BadZipFile):
+                    return bad
             if (
                 channel == 19210
                 and op == 6100
                 and not self.scanning
-                and data in ({'slam_type': 1, 'real_time': False}, {'slam_type': 2, 'real_time': True})
+                and (
+                    data in ({'slam_type': 1, 'real_time': False}, {'slam_type': 2, 'real_time': True})
+                    or self.spatial_maps
+                    and data
+                    in (
+                        {'slam_type': 3, 'real_time': False},
+                        {'slam_type': 4, 'real_time': True},
+                        {'slam_type': 4, 'real_time': False},
+                    )
+                )
             ):
                 self.scan_type = data['slam_type']
                 self.scan_start = time.monotonic()
                 self.scanning, self.build_at = True, 0
+                self.raw_scans = recordings(self) if self.scan_type in (3, 4) else {}
             elif channel == 19210 and op == 6101 and self.scanning:
                 self.scanning, self.build_at = False, time.monotonic() + 0.35
             elif op in (4010, 2025) and isinstance(data, dict) and 'header' in data:
@@ -636,6 +670,9 @@ if __name__ == '__main__':
     parser.add_argument('--push-id', type=int, choices=(19301, 9301), default=19301)
     parser.add_argument('--draft', choices=('goods', 'shelf'), help='显式选取争议页候选，并指定 4356 的清除对象')
     parser.add_argument('--legacy-location', action='store_true', help='旧版定位等待 2003 确认')
+    parser.add_argument('--legacy-scan-udp', action='store_true', help='旧版 19301 映射端口上的 UDP 扫图试验')
+    parser.add_argument('--spatial-maps', action='store_true', help='模拟 3D 扫图与 ZIP 上传')
+    parser.add_argument('--raw-index-reply', type=int, help='隔离样例对 1780 约定的响应编号，非官方编号')
     parser.add_argument('--inventory', help='独立模拟货架，JSON 为站点到唯一 RFID 正整数的映射')
     parser.add_argument('--motion-log', help='控制器运动、作业、充电和终态记录')
     parser.add_argument('--state-dir', help='控制器独立恢复目录，禁止与调度库共用')
@@ -644,6 +681,10 @@ if __name__ == '__main__':
     parser.add_argument('--forget-history', action='store_true', help='重启时清空任务记录，保留地图、位置和货态')
     parser.add_argument('--kinematic', action='store_true', help='采用限速、加减速及参考叉高速度')
     args = parser.parse_args()
+    if args.legacy_scan_udp and args.version != 1:
+        parser.error('UDP 只在旧版场景启用')
+    if args.raw_index_reply is not None and not (args.spatial_maps and 1 <= args.raw_index_reply <= 65535):
+        parser.error('须指定隔离的 3D 响应编号')
     if args.forget_history and not args.state_dir:
         parser.error('丢历史试验需指定控制器恢复目录')
     if args.manual_parking and (not args.state_dir or args.count != 1 or args.forget_history):
@@ -674,6 +715,9 @@ if __name__ == '__main__':
 
     def configure(peer):
         peer.rack = rack
+        peer.legacy_scan_udp = args.legacy_scan_udp
+        peer.spatial_maps = args.spatial_maps
+        peer.raw_index_reply = args.raw_index_reply
         peer.motion_log = motions
         peer.kinematic = args.kinematic
         peer.faults.update(args.fault)

@@ -214,6 +214,11 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/field/fleet/traffic' and getattr(self.server,'rk',False):
                 self.reply(field.traffic_history())
                 return
+            scan_file = re.fullmatch(r'/api/field/scan-files/([a-f0-9]{32})/(\d{1,3})',path)
+            if scan_file and getattr(self.server,'rk',False):
+                name,data=field.raw_download(scan_file[1],int(scan_file[2]))
+                self.reply(data,media='application/zip',attachment=name)
+                return
             if path == '/api/health':
                 self.reply({'ready': True, 'pid': os.getpid(), 'mode': self.server.mode,
                             'map_capabilities': MAP_CAPABILITIES, **(field.health() if getattr(self.server,'rk',False) else {})})
@@ -252,8 +257,12 @@ class Handler(BaseHTTPRequestHandler):
             if match:
                 with dispatch.lock:
                     value = dispatch.map(int(match[1]), raw=bool(match[2]))
+                    archive = dispatch.map_archive(int(match[1])) if match[2] else None
                 name = export_name(value['header']['mapName']) if match[2] else None
-                self.reply(value, attachment=name)
+                if archive is None:
+                    self.reply(value, attachment=name)
+                else:
+                    self.reply(archive,media='application/octet-stream',attachment=name)
                 return
             editor_map = re.fullmatch(r'/api/maps/([1-9][0-9]{0,17})/edit', path)
             if editor_map:
@@ -337,6 +346,23 @@ class Handler(BaseHTTPRequestHandler):
         received_ns = time.perf_counter_ns()
         if not self.allowed():
             self.reply({'error': '请通过本机地址访问'}, 403)
+            return
+        if urlsplit(self.path).path=='/api/field/maps/spatial' and getattr(self.server,'rk',False):
+            self.close_connection=True
+            try:
+                length=int(self.headers.get('Content-Length','0'))
+                if (self.headers.get_content_type()!='application/octet-stream' or self.headers.get('Transfer-Encoding')
+                        or not 0<length<=16_000_000):
+                    raise ValueError('3D 地图须为不超过 16 MB 的完整 SMAP 压缩文件')
+                self.connection.settimeout(10)
+                data=self.rfile.read(length)
+                if len(data)!=length:
+                    raise ValueError('3D 地图接收不完整')
+                self.reply(self.server.field_operations.import_spatial(data))
+            except (ValueError,TypeError,KeyError,RecursionError,OverflowError,OSError,sqlite3.Error) as exc:
+                if isinstance(exc,sqlite3.Error):
+                    self.server.field_operations.error='运行库异常，停止派单'
+                self.reply({'error':str(exc)},409)
             return
         if self.headers.get_content_type() != 'application/json':
             self.reply({'error': '请使用 JSON 请求'}, 415)
@@ -511,7 +537,9 @@ class Handler(BaseHTTPRequestHandler):
                         return
                 else:
                     result = dispatch.save_map_version(int(editor_map[1]), body.get('map'), use=use,
-                                                       allow_empty=self.server.mode == 'field')
+                                                       allow_empty=self.server.mode == 'field',
+                                                       revise_spatial=getattr(field,'revise_spatial',None)
+                                                       if getattr(self.server,'rk',False) else None)
                     if use and self.server.mode == 'field':
                         result['preview_map_id'] = result['id']
             elif path == '/api/field/map-application' and self.server.mode == 'field':
