@@ -179,3 +179,5 @@ service_s 为预计服务时间，独立虚拟车按该值模拟停靠作业等�
 ## 复验
 
 在仓库根运行 `python3 -B tools/robokit_protocol_trial.py runtime/typed-probe-01`。须选择未使用的目录。测试启动本机隔离服务器、独立控制器和能力缺失的对照控制器，保存 HTTP 结果及按连接记录的帧。summary.json 列出实际收到的编号，vectors.json 为首个匹配字节样例，rejections.jsonl 为从受控拒绝配置收到的结果。详见[操作指南](../手动操作指南.md)。完整运行数据留在本地。
+
+通过 [服务权限试验](../tools/robokit_permission_trial.py) 检查未配置能力和只读两种情况。HTTP 拒绝后核查目标帧、任务和写入票据均未产生。通过 [设备缺失试验](../tools/robokit_absent_trial.py) 与独立控制器验证相反配置。服务器允许的具名操作已发往设备，设备明确拒绝并回显 40000，HTTP 返回 409。每个写入的 ticket、API 编号、原序号和 rejected 均可在 `rk_device_ops` 找到。两组同为 HTTP 409，处置时需区分发包前和发包后。具体命令见[测试指南](TCP虚拟实车与测试指南.md)。

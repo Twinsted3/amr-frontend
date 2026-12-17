@@ -69,13 +69,15 @@ testroot=$(mktemp -d "$PWD/runtime/accept-XXXXXX")
 | 验证目标 | 仓库内命令 | 判断方法 |
 |---|---|---|
 | 报文及缺失能力 | `python3 -B tools/robokit_protocol_trial.py "$testroot/protocol"` | 观察 current、legacy、对应负例，核对帧头、序号、原始请求和实际应答、推送、拒绝和设备状态 |
+| 服务器未授权或只读 | `python3 -B tools/robokit_permission_trial.py "$testroot/permissions"` | 对比 no-capability 和 read-only。配置拒绝，目标请求未发送，无写入记录或执行动作 |
+| 服务器允许但设备未安装 | `python3 -B tools/robokit_absent_trial.py "$testroot/absent"` | 观察 read、write、legacy 的 checks.json，核对控制器明确拒绝和服务存储状态 |
 | 辅助通道 | `python3 -B tools/robokit_maplog_trial.py "$testroot/maplog"` | 17002、旧版 UDP、三维附件、错误应答及拒绝路径。1780 应答号仍是样例 |
 | 地图切换 | `python3 -B tools/robokit_cutover_trial.py "$testroot/cutover"` | 四车和五车在途拒绝，部分拒载和重启后冻结，退回旧图后再上新版本 |
 | 任务变更 | `python3 -B tools/robokit_order_trial.py "$testroot/order"` | 排队、停稳、截停、替换、改派和带货拒绝 |
 | 取卸与交接 | `python3 -B tools/robokit_cargo_trial.py "$testroot/cargo"` | 原车、标签、库位与交接车一致，异常保留归属 |
 | 前移与识别 | `python3 -B tools/robokit_fork_trial.py "$testroot/fork"` | 量程、收回、定高、识别资源、暂停和重启 |
 | 工位 | `python3 -B tools/robokit_workcell_trial.py "$testroot/workcell"` 及 `python3 -B tools/robokit_workcell_queue.py "$testroot/queue"` | 接近、倒入、作业、正出和清场。出口未空、确认迟到时保留占用 |
-| 道路与多车 | `python3 -B tools/robokit_traffic_trial.py "$testroot/traffic"` 及 `python3 -B tools/robokit_incident_trial.py "$testroot/incident"` | 有解让行、无解停车、人工处理分列，检查叠加故障与旧连接反馈 |
+| 道路与多车 | `python3 -B tools/robokit_traffic_trial.py "$testroot/traffic"` 及 `python3 -B tools/robokit_incident_trial.py "$testroot/incident"` | 有解让行、无解停车、人工处理分列。checkpoint 核实首车在 K 中停后才提交 K 至 Y0。检查叠加故障与旧连接反馈 |
 | 选车与策略 | `python3 -B tools/robokit_selection_trial.py "$testroot/selection"` | 比对四种策略、改策略、等待提级和车型能力 |
 | 暂停与恢复 | `python3 -B tools/robokit_recovery_trial.py "$testroot/recovery"`，另用新目录并加 `--holding` | 同一授权对账，等待线后段只有重审通过才可发送 |
 | 故障、急停和时钟 | 顺序运行 `python3 -B tools/robokit_fault_trial.py "$testroot/fault"`、`python3 -B tools/robokit_safety_trial.py "$testroot/safety"`、`python3 -B tools/robokit_clock_trial.py "$testroot/clock"` | 明确 NotFound、已拒绝、无应答分开处理。仅改变控制器样例时间，不改计算机时钟 |
@@ -101,6 +103,19 @@ python3 -B tools/robokit_spare_trial.py "$testroot/alternates" --count 100
 - 在 `--mixed` 原图上分别去掉 `--bypass`、换用 `--handoff`，或保留 `--bypass` 再加 `--shortest-only`。另测 `--traffic throat --auto --whole-route`、`--traffic network --auto`、`--traffic linked --auto --start-low`、`--traffic linked --auto --forecast --stream`、`--traffic junction --auto`，这些替换原先的 `--mixed --bypass --auto`，每次使用新目录。拓扑、可选等待站和到单方式均会影响结果。
 - 补能矩阵按同图、同初始电量、同速度与充电速率，2 秒时给每台车一笔普通任务。nearest 把每辆车固定给最近桩，classic 由原策略分配，adaptive 允许按可用桩数打破同电量平局。第二轮反序。主等待从统一触发时刻到首次实际电量增加。每车的接触、供电、增量、停供、物理脱离和驶离点都在 per-car.json。普通单可能因指定低电车全部超过 1 s，也须报告。
 - 可替代车辆对照中，每两辆有一辆初始低电。pinned 指定原车，available 不指定，under-rated 让备选车额定载重低于订单声明值。查每单计划、承诺、实际发送、接收和完成时间。额定不足的车即使空闲也不能接该单。
+
+### 百车同时处理普通任务和多个等待环
+
+下列独立负载保留 92 辆车的业务，另 8 辆构成三车和五车两个等待环。每环有一个允许让行的站点。首批 100 单同时进入，其后普通单按预生成时间表释放，环内车辆每 185 秒再接一批转移任务。每车首次导航的直接应答丢失。地图、到单、每台车的运动和作业证据都保存在新目录。默认入单 450 秒，等待清空再核查。执行目录不能复用。
+
+~~~bash
+python3 -B tools/robokit_mixed_trial.py "$testroot/mixed" --count 100 --seconds 450 --seed 4769
+python3 -B tools/robokit_mixed_audit.py "$testroot/mixed" "$testroot/mixed-recheck.json"
+~~~
+
+对照 `independent.json` 和复算结果。按 `business` 统计全部业务，按 `ordinary`、`injected_original` 分列普通和环内原单。另看自动补能与让行、自然竞争、注入环次、`cycles.from_first` 让行首发和 `cycles.to_clear` 完成清场。只计入真实发出的指令。业务响应超过 1 s 或让行处理超过 100 ms 要保留，不因最终完成而忽略。若遇超时，检查 `failure.json`、`samples.jsonl`、`observations.jsonl` 和最后的受理、占用记录。脚本退出成功表示证据一致，时延要另行评价。
+
+### 固定到单和逐档长稳
 
 同一台 Ubuntu 的固定时刻混合负载用以下命令，每档更换目录。驱动在服务正常时按计划入单，过期批次仍会保留。关闭入单窗口后等待清空，再离线审计。下面使用 Bash。不中途改源码、重启机器或暂停虚拟机。
 
