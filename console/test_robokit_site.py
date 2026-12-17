@@ -104,6 +104,46 @@ class SiteTests(unittest.TestCase):
             self.op('acquire', name)
         wait(lambda: all(x['owned'] for x in self.site.snapshot()['vehicles'].values()))
 
+    def recent_history(self, with_events):
+        self.start(write=False)
+        db = self.db.db
+        states = ('succeeded', 'failed', 'cancelled', 'rejected')
+        orders = [(f'history-{i}', states[i % 4]) for i in range(4096)]
+        # Count SQLite operations rather than timing a particular disk or CPU.
+        blocks = 0
+
+        def progress():
+            nonlocal blocks
+            blocks += 1
+            return 0
+
+        with self.site.lock:
+            with self.db.lock, db:
+                db.executemany(
+                    'INSERT INTO rk_jobs(id,state,priority,body) VALUES (?,?,?,?)',
+                    [(key, state, i % 3, json.dumps(dict(id=key, state=state)))
+                     for i, (key, state) in enumerate(orders)],
+                )
+                # The very first order finished last, after all later submissions.
+                if with_events:
+                    db.executemany('INSERT INTO rk_events(job,event) VALUES (?,?)', orders[1:])
+                db.execute('INSERT INTO rk_events(job,event) VALUES (?,?)', orders[0])
+                db.execute("INSERT INTO rk_events(job,event) VALUES ('history-1','succeeded')")
+                db.execute("INSERT INTO rk_events(job,event) VALUES ('','failed')")
+            db.set_progress_handler(progress, 100)
+            try:
+                tasks = self.site.snapshot()['tasks']
+            finally:
+                db.set_progress_handler(None, 0)
+        self.assertEqual([(t['id'], t['state']) for t in tasks], [orders[0], *orders[:-30:-1]])
+        self.assertLess(blocks, 100, 'state polling scanned the closed order history')
+
+    def test_state_poll_starts_at_latest_valid_terminal_event(self):
+        self.recent_history(True)
+
+    def test_state_poll_backfills_missing_legacy_events_without_a_history_sort(self):
+        self.recent_history(False)
+
     def op(self, op, vehicle='V1', **args):
         return self.site.operate(dict(op=op, vehicle=vehicle, **args))
 

@@ -2071,10 +2071,13 @@ class RoboKitFleet(
                     j['detail'] = self.waiting[j['id']]
             # Recent execution means last terminal transition. An older standby or an
             # interrupted cycle may finish well after dozens of later requests.
+            # SQLite may otherwise start from every closed job and sort the join
+            # while holding the dispatch lock. Walk rk_final_events newest first,
+            # looking up a single job by ID until 30 matching events are found.
             recent = dict(
                 self.db.execute(
                     """
-                SELECT j.id,j.body FROM rk_events e JOIN rk_jobs j ON j.id=e.job
+                SELECT j.id,j.body FROM rk_events e CROSS JOIN rk_jobs j ON j.id=e.job
                 WHERE e.event IN ('cancelled','succeeded','failed','rejected') AND e.job<>''
                       AND e.event=j.state
                 ORDER BY e.seq DESC LIMIT 30
@@ -2082,9 +2085,11 @@ class RoboKitFleet(
                 )
             )
             if len(recent) < 30:
-                # Older databases can contain a job without the companion event.
+                # Older databases can lack companion events. seq is the rowid, so
+                # reverse table order also avoids sorting the legacy fallback.
                 for key, raw in self.db.execute(
-                    "SELECT id,body FROM rk_jobs WHERE state IN ('cancelled','succeeded','failed','rejected') ORDER BY seq DESC LIMIT 30"
+                    "SELECT id,body FROM rk_jobs NOT INDEXED "
+                    "WHERE state IN ('cancelled','succeeded','failed','rejected') ORDER BY seq DESC LIMIT 30"
                 ):
                     recent.setdefault(key, raw)
                     if len(recent) >= 30:
