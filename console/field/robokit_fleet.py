@@ -738,8 +738,17 @@ class RoboKitFleet(
             states = self.read_segments(u, j, p)
             require(any(s in (2, 3) for s in states), '当前无执行段')
             if op == 'resume':
-                require(3 in states and stationary(p), '未确认暂停停稳')
-                self.occupancy(self.open_jobs())
+                height = self.resume_evidence(j, u, p, states)
+                require(u.wire.wait_sample(u.wire.count, time.monotonic() + 0.6), '等待暂停后的新鲜车辆反馈')
+                recent = u.guard(idle=False)
+                self.verify_map(u, recent)
+                again = self.read_segments(u, j, recent)
+                require(
+                    recent['create_on'] != p['create_on']
+                    and states == again
+                    and abs(self.resume_evidence(j, u, recent, again) - height) < 0.005,
+                    '暂停状态、载荷或货叉高度发生变化',
+                )
             self.save(j, 'checking', op, cancel=op == 'cancel')
             u.wire.call({'pause': 3001, 'resume': 3002, 'cancel': 3067}[op])
             return j

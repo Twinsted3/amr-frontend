@@ -21,6 +21,49 @@ def missing_suffix(segments, observed):
 
 
 class Recovery:
+    def resume_evidence(self, j, u, p, states):
+        """Resuming a paused queue is a motion command. Revalidate the original grant and physical load."""
+        from field.robokit_cargo import needs_load
+        from field.robokit_docks import dock_step
+
+        require(
+            self.can_run()
+            and j['map_id'] == self.mid
+            and j['vehicle'] == u.name
+            and self.roster[u.name]['enabled']
+            and not self.qualified(u.name, j['spec'])
+            and self.dock_capable(u.name, j),
+            '继续前须核实车辆、能力与地图版本',
+        )
+        require(3 in states and stationary(p) and stationary(u.wire.call(1005)), '未确认暂停停稳')
+        self.verify_active(u)
+        self.verify_roads(u)
+        position = u.wire.call(1004)
+        require(
+            finite(position.get('confidence'))
+            and 0.8 <= position['confidence'] <= 1.0
+            and all(finite(position.get(k)) and abs(position[k] - p[k]) < 0.05 for k in ('x', 'y', 'angle'))
+            and position.get('current_station') == p.get('current_station'),
+            '继续前主动定位与推送不一致',
+        )
+        loaded = needs_load(j)
+        if loaded and j.get('custody'):
+            require(j['custody'].get('holder') == u.name, '保留原授权，带货归属不符')
+        actual = u.wire.call(1028)
+        for sample in (p.get('fork'), actual):
+            require(
+                load_matches(sample, loaded)
+                and sample['fork_pressure_actual']
+                <= min(u.caps.capacity, dock_step(j).get('payload', u.caps.capacity))
+                and sample.get('fork_auto_flag') is True
+                and u.caps.height(sample.get('fork_height')),
+                '继续前载荷、货叉高度或自动许可未核实',
+            )
+        require(abs(actual['fork_height'] - p['fork']['fork_height']) < 0.005, '继续前货叉仍在运动')
+        self.cargo_before(j, u)
+        self.occupancy(self.open_jobs())
+        return actual['fork_height']
+
     def recovery_context(self, j, body, *, unsent=False):
         require(
             body.get('confirm') is True

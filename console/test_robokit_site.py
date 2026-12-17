@@ -596,6 +596,30 @@ class SiteTests(unittest.TestCase):
         self.assertEqual([j['state'] for j in self.site.open_jobs()], ['queued', 'queued'])
         self.assertEqual([s.peer.calls[3066] for s in self.peers], [0, 0])
 
+    def test_no_resume_after_loaded_feedback_disappears(self):
+        self.start(speed=3)
+        self.provision()
+        self.submit(dict(id='test', type='transport', pickup='P', target='D', exit='B1'))
+        wait(lambda: self.site.snapshot()['tasks'][0].get('leg') == 1 and not self.peer.station, 12)
+        self.task('executing')
+        self.control('pause')
+        original = self.task('paused')
+        self.assertEqual(original['custody']['holder'], 'V1')
+        with self.peer.lock:
+            self.peer.fork['fork_pressure_actual'] = 0.0
+        wait(lambda: self.site.snapshot()['vehicles']['V1']['fork']['fork_pressure_actual'] == 0)
+        with self.assertRaisesRegex(ValueError, '载荷'):
+            self.control('resume')
+        self.assertEqual(self.peer.calls[3002], 0)
+        self.assertEqual(self.task('paused')['grant'], original['grant'])
+        with self.peer.lock:
+            self.peer.fork['fork_pressure_actual'] = 250.0
+        wait(lambda: self.site.snapshot()['vehicles']['V1']['fork']['fork_pressure_actual'] == 250.0)
+        self.control('resume')
+        self.task('succeeded', timeout=20)
+        self.assertEqual(self.peer.calls[3002], 1)
+        self.assertEqual([op for _, op in self.peer.operations], ['ForkLoad', 'ForkUnload'])
+
     def test_storage_fence_before_motion(self):
         self.start()
         self.provision()
