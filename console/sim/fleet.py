@@ -58,6 +58,7 @@ class Fleet:
                 self.connection_id = uuid.uuid4().hex
                 self.fixture_binding = None
             self.address = address
+            self._failed_poll = None
             return self.config()
 
     def config(self):
@@ -88,8 +89,16 @@ class Fleet:
             connection.close()
 
     def snapshot(self):
+        # Readers waiting on the same failed GET can report its offline state.
+        # A later request sees the same object before and after taking the lock
+        # and retries immediately. Never reuse a successful read or permission.
+        previous = self._failed_poll
         with self.lock:
-            return self.read_snapshot()
+            if self._failed_poll is not None and previous is not self._failed_poll:
+                return self._failed_poll.copy()
+            result = self.read_snapshot()
+            self._failed_poll = result.copy() if result['connected'] is False else None
+            return result
 
     def read_snapshot(self):
         try:
