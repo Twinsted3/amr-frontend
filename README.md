@@ -1,31 +1,76 @@
-# AMR 智能调度系统
+# AMR 叉车调度系统
 
-项目仍在持续开发和实车联调准备阶段。控制台提供 CAS 风格的地图、车辆、任务和调试页面。共享模块负责派单与策略，轻量及 Gazebo 用于复跑调度验证。
+从完整源码启动。本阶段在用户电脑上，用独立 TCP 控制器验证服务器和原 CAS 操作，尚未确认现场版本。四个入口是地图总览、任务管理、车辆管理、地图管理。服务器使用同一套选车、路权、工位、任务状态及恢复逻辑。控制器独立保存地图、任务、位置、货叉和电量。设备选配和写入权限单独核准。
 
-| 目录 | 职责 |
-| --- | --- |
-| console/common、console/field、console/sim | 公共页面与存储、实车适配、仿真控制台 |
-| dispatch_core | 公共派单和调度策略 |
-| warehouse_dispatch_ws_20261104 | ROS 2 场景、执行端、实验与测试 |
-| cas_recovery | 原版恢复参考资料 |
+## 先跑一笔搬运
 
-实车空库页面使用 Python 3.10+ 标准库。ROS 2 对接、轻量与 Gazebo 使用 Ubuntu 上的 ROS 2 Kilted 工程。仿真求解依赖见 ROS 工作区的 requirements-dispatch.txt。
+使用 Python 3.10 或更新版本，建议 Ubuntu 24.04 自带的 Python 3.12，也可在 Windows PowerShell 将 `python3` 改为 `python`。在仓库根目录打开终端。配置式回环服务只用 Python 标准库和本仓库模块，不需要启动 ROS 2。保留完整目录，包括 `dispatch_core` 与 `warehouse_dispatch_ws_20261104/src/warehouse_sim`。手动操作使用 Edge，自动浏览器用例另需 Playwright 和已安装的 Edge。
 
 ~~~bash
-# 在仓库根目录运行，三个模式使用各自数据库
-python3 -B console/app.py --mode field --port 8081
-source warehouse_dispatch_ws_20261104/scripts/env.sh
-python3 -B console/app.py --mode sim --lightweight --port 8082
-# Gazebo 调度服务运行后，单开一个控制台
-python3 -B console/app.py --mode sim --port 8083 --gazebo-url http://127.0.0.1:8866
+python3 -B tools/robokit_local.py runtime/plant-01 --scenario plant
 ~~~
 
-浏览器访问相应端口的环回地址。跨机演示经 SSH 本地转发访问。Gazebo 场景的构建、启动及停止见 [ROS 工作区](warehouse_dispatch_ws_20261104/README.md)。关闭控制台在其终端按 Ctrl+C。
+首次启动使用尚不存在的运行目录。等到终端显示“CAS 已就绪”。浏览器与服务器同机时直接打开[车辆管理](http://127.0.0.1:18461/vehicles)。若服务器在 Ubuntu、浏览器在 Windows，在 Windows 另开 PowerShell，将下行的用户名和主机改为自己的 Ubuntu 登录信息，保持窗口打开。
+
+~~~powershell
+ssh -N -T -o ExitOnForwardFailure=yes -L 127.0.0.1:18461:127.0.0.1:18461 用户名@Ubuntu主机
+~~~
+
+1. 在[健康检查](http://127.0.0.1:18461/api/health)核对服务 PID、`mode=field`、`ready=true`、`online=1` 和 `dispatch_ready=true`。在[车队状态](http://127.0.0.1:18461/api/field/state)核对 `simulated=true`、`active_map_name=plant`。V1 应已持有控制权，定位在 A1。V2 是备用档案。
+2. 在[任务管理](http://127.0.0.1:18461/tasks)进入[到站与车队调度](http://127.0.0.1:18461/tasks/fleet)。新建任务，填单号 `first-01`，类型选“物料搬运”，指派 V1，取货 P，目标 D，驶离 B1，保留“直接搬运”，点击“下发任务”。
+3. 查看 V1 进站、取货、带货行驶、卸货、空载驶离。“已完成”后打开“追溯”，核对同一车、图版和授权，以及 P 取货、D 卸货、B1 驶离三项凭证。回到[地图总览](http://127.0.0.1:18461/)查看位置。用不同单号可以继续试“充电并驶离”，目标 CP，驶离 B1。
+4. 在启动终端按 Ctrl+C，或在同一工程另一个终端按下列命令停机、检查原库、重启。停止命令只通知这个运行目录。重启不会自动取权，依次进入车辆管理、V1 调试、车辆控制，点击“申请控制权”，核对原图版、车况、队列和未结单。结束后再关隧道。
+
+~~~bash
+python3 -B tools/robokit_local.py runtime/plant-01 --stop
+python3 -B tools/robokit_database.py runtime/plant-01/runtime.db
+python3 -B tools/robokit_local.py runtime/plant-01 --resume
+~~~
+
+只执行一种停机方式。运行目录内的 `demo.json`、`runtime.db`、`appliances/` 和每次启动的 `run-0001/` 等记录须配套保留。控制器日志与运动证据仅用于本地核查。重新开始另选目录，原目录用 `--resume`，不能用空库接旧车。
+
+## 进一步复验
+
+同一组端口顺序使用。默认 HTTP 18461，控制器基端口 24004，每车间隔 100。可在首次启动时指定 `--http`、`--base` 和 `--speed`，同步调整浏览器及转发端口。后两项分别是首车回环端口和模拟速度参数（m/s），较高取值用于加速测试。
+
+| 场景 | 在工程根运行 | 核实内容 |
+|---|---|---|
+| 从无图开始 | `python3 -B tools/robokit_local.py runtime/blank-01 --scenario blank` | V1 取权、扫图、原编辑器建立 LM1 与 LM2、双向连线、保存图版、应用、定位、往返 |
+| 四车与故障 | `python3 -B tools/robokit_local.py runtime/fleet-01 --scenario fleet --exercise-faults` | V3 在途失权，V4 不能提前进入共享通道。再核对 RFID 交接、多工位、充电和清场 |
+| 只读协议 | `python3 -B console/app.py --mode field --robokit-config console/field/robokit-loopback.example.json --port 18672 --db runtime/read-only.db` | 先另开终端执行 `python3 -B console/sim/robokit_controller.py --base 24004 --speed 1`。省略写入开关。浏览器端口改 18672，检查在线、只读及未持锁，两个终端依次 Ctrl+C |
+
+- 端口占用或 PID 不符时停止本次操作，核实 `run-*/ready.json`、`process.log` 和原终端。另选一组空闲端口与新目录。启动失败后保留目录，不覆盖原始数据。
+- 按钮不可用时先核对连接、控制权、是否纳入、载图和定位，再看功能授权及未结任务。“待核对”或路中停车时保留原占用，先查“追溯”，不要重复建单。设备成功应答不能代替执行结果。
+- 配置式服务由 `console/app.py --mode field` 启动。脚本固定生成本地回环配置、独立服务器进程和控制器进程。控制指令还需配置允许、启动允许、车辆能力和当前状态全部满足。勿将示例改成真实设备地址。
+
+## 模块和资料
+
+| 入口 | 内容 |
+|---|---|
+| [手动操作指南](手动操作指南.md) | 四个 CAS 页面、车辆调试、复验顺序、重启和排查 |
+| [调度算法说明](调度算法说明.md) | 实际启用的评分、路径、占用、死锁和补能 |
+| [系统接口与 RoboKit 对接说明](docs/系统接口与RoboKit对接说明.md) | API、协议端口、能力、状态和失败语义 |
+| [控制台说明](console/README.md) | common 公共存储与页面、field 配置车队、sim 控制器和仿真 |
+| [共享策略](dispatch_core/) · [ROS 工作区](warehouse_dispatch_ws_20261104/README.md) | 无 ROS 的共享规则、路网与交通策略、轻量及 Gazebo 专项 |
+| [复跑工具](tools/) · [工程约定](AGENTS.md) | 试验程序和开发边界。原 CAS 参考保留在 `cas_recovery/` |
+
+## 旧模式与回归
+
+每个模式单独建库。未配置车队的 field 可以离线维护档案。轻量与 Gazebo 的完整开发环境使用 Ubuntu、ROS 2 Kilted 及工作区依赖，见 [ROS 工作区](warehouse_dispatch_ws_20261104/README.md)。Gazebo 服务须先自行启动并确认只连接目标实验。按需选一个控制台命令，退出用 Ctrl+C。
+
+~~~bash
+python3 -B console/app.py --mode field --port 8081 --db runtime/offline-test.db
+source warehouse_dispatch_ws_20261104/scripts/env.sh
+python3 -B console/app.py --mode sim --lightweight --port 8082 --db runtime/light-test.db
+python3 -B console/app.py --mode sim --port 8083 --db runtime/gazebo-test.db --gazebo-url http://127.0.0.1:8866
+~~~
+
+运行完整回归时使用本地隔离 ROS 域。未启用隔离域的环境会跳过相关专项。轻量和 Gazebo 只作为补充，RoboKit 功能通过独立 TCP 验证。
 
 ~~~bash
 source warehouse_dispatch_ws_20261104/scripts/env.sh
-python3 -B -m unittest discover -s console -p 'test_*.py'
-(cd warehouse_dispatch_ws_20261104 && python3 -B -m unittest discover -s tests)
+export ROS_DOMAIN_ID=68 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+unset ROS_STATIC_PEERS
+python3 -B -m unittest discover -s console -p 'test_*.py' -v
+(cd warehouse_dispatch_ws_20261104 && python3 -B -m unittest discover -s tests -v)
 ~~~
-
-[操作入口](手动操作指南.md) · [调度原理](调度算法说明.md) · [工程约定](AGENTS.md)。经确认后可用 tools/package_field.py 从选定提交生成独立实车联调包。
