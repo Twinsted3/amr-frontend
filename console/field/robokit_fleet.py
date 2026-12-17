@@ -29,7 +29,7 @@ from field.robokit_evidence import (
     statuses,
     require,
 )
-from field.robokit_site import Commissioning, idle_queue, finite, now
+from field.robokit_site import Commissioning, DelayedPush, idle_queue, finite, now
 from common.maps import shortest_edges
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -883,84 +883,130 @@ class RoboKitFleet(
         if not initial or j.get('conflict') or len(batch) >= 6:
             self.flush_grants(batch)
 
+    def preflight(self, j, u):
+        # Do not reuse a prior check after waiting for a different controller's fresh frame.
+        require(
+            not self.stop.is_set()
+            and not self.error
+            and self.mid == j['map_id']
+            and self.units.get(u.name) is u
+            and j['vehicle'] == u.name,
+            '发送前车辆或图版已变化',
+        )
+        require(not self.qualified(u.name, j['spec']) and self.dock_capable(u.name, j), '发送前车辆能力不符')
+        leaving = j['kind'] == 'charge' and j['leg'] == 1
+        reach = forks.distance_before(j)
+        p = u.guard(permit=not leaving, reach=reach)
+        if leaving:
+            require(p.get('charging') is False and p.get('auto_charge') is True, '离桩状态未核实')
+            check_permits(dict(p, auto_charge=False))
+            u.live_permits(p, leaving=True)
+        self.verify_map(u, p)
+        loaded = needs_load(j)
+        require(
+            all(
+                load_matches(f, loaded)
+                and f['fork_pressure_actual'] <= u.caps.capacity
+                and f.get('fork_auto_flag') is True
+                for f in (p.get('fork'), u.wire.call(1028))
+            ),
+            '出发前未核实带货' if loaded else '出发前未核实空载',
+        )
+        start = j['segments'][0]['source_id']
+        if reach:
+            require(
+                start == j['segments'][0]['id'] == forks.SELF
+                and len(j['segments']) == 1
+                and j['segments'][0].get('operation') == 'ForkForward'
+                and j['segments'][0].get('fork_dist') == 0,
+                '只能按原地收回授权执行',
+            )
+            start = j['goals'][j['leg']]
+        require(self.at(p, start), '发送前起点已变化')
+        current = u.wire.call(1004)
+        require(
+            self.at(current, start) and finite(current.get('confidence')) and current['confidence'] >= 0.8,
+            '主动查询起点或定位不符',
+        )
+        self.verify_active(u)
+        self.verify_roads(u)
+        self.check_dock_pose(j, p, current, before=True)
+        self.cargo_before(j, u)
+        require(not self.stop.is_set() and not self.error, '服务已冻结')
+        if not j.get('output_ns'):
+            j['checked_ns'] = time.perf_counter_ns()
+        if len(self.units) > 1:
+            for other in self.units.values():
+                observed = other.observe()
+                self.verify_map(other, observed)
+                require(other.owned(observed.get('current_lock')), '其他车控制权变化')
+        latest = u.observe()
+        self.verify_map(u, latest)
+        require(
+            u.owned(latest.get('current_lock'))
+            and self.at(latest, start)
+            and stationary(latest)
+            and idle_queue(latest)
+            and scan_state(latest) == 0
+            and load_matches(latest.get('fork'), loaded)
+            and latest['fork']['fork_pressure_actual'] <= u.caps.capacity
+            and not self.stop.is_set()
+            and not self.error,
+            '发送前状态已变化',
+        )
+        check_permits(dict(latest, auto_charge=False) if leaving else latest)
+        forks.verify_reach(u.caps, latest.get('fork'), reach)
+        if 'reserve_soc' in j and not leaving:
+            require(latest.get('battery_level', 0) >= j['reserve_soc'], '发送前电量低于所需余量')
+
+    def wait_ordered(self, problem, deadline):
+        # Wait outside every unit lock. Other controls (including an emergency
+        # stop) remain available. Nothing is sent by a previous time stamp.
+        while time.monotonic() < deadline and not self.stop.is_set() and not self.error:
+            unit = problem.unit
+            if not unit.wire.wait_sample(problem.count, deadline):
+                break
+            try:
+                unit.observe()
+                return
+            except DelayedPush as updated:
+                problem = updated
+        raise problem
+
     def transmit(self, j, u):
         sent = False
         reply_ns = None
         if not j.get('output_ns'):
             j['sender_ns'] = time.perf_counter_ns()
+        deadline = None
         try:
-            with u.serial:
-                require(not self.qualified(u.name, j['spec']) and self.dock_capable(u.name, j), '发送前车辆能力不符')
-                leaving = j['kind'] == 'charge' and j['leg'] == 1
-                reach = forks.distance_before(j)
-                p = u.guard(permit=not leaving, reach=reach)
-                if leaving:
-                    require(p.get('charging') is False and p.get('auto_charge') is True, '离桩状态未核实')
-                    check_permits(dict(p, auto_charge=False))
-                    u.live_permits(p, leaving=True)
-                self.verify_map(u, p)
-                loaded = needs_load(j)
-                require(
-                    all(
-                        load_matches(f, loaded)
-                        and f['fork_pressure_actual'] <= u.caps.capacity
-                        and f.get('fork_auto_flag') is True
-                        for f in (p.get('fork'), u.wire.call(1028))
-                    ),
-                    '出发前未核实带货' if loaded else '出发前未核实空载',
-                )
-                start = j['segments'][0]['source_id']
-                if reach:
-                    require(
-                        start == j['segments'][0]['id'] == forks.SELF
-                        and len(j['segments']) == 1
-                        and j['segments'][0].get('operation') == 'ForkForward'
-                        and j['segments'][0].get('fork_dist') == 0,
-                        '只能按原地收回授权执行',
+            while True:
+                try:
+                    with u.serial:
+                        self.preflight(j, u)
+                        u.wire.last_motion_ns = None
+                        sent = True
+                        u.wire.call(3066, {'move_task_list': j['segments']})
+                        reply_ns = time.perf_counter_ns()
+                    break
+                except DelayedPush as interrupted:
+                    # A handover may already have requested a 6901 bin scan. Never reissue
+                    # a scan, a 3066 or an acknowledged operation in this read-only loop.
+                    if sent or j.get('exchange'):
+                        raise
+                    began = time.monotonic()
+                    if deadline is None:
+                        deadline = began + 0.95
+                    self.wait_ordered(interrupted, deadline)
+                    j.setdefault('preflight_waits', []).append(
+                        dict(
+                            leg=j['leg'],
+                            task_id=j['segments'][0]['task_id'],
+                            vehicle=interrupted.unit.name,
+                            reason=str(interrupted),
+                            elapsed_ms=round((time.monotonic() - began) * 1000, 3),
+                        )
                     )
-                    start = j['goals'][j['leg']]
-                require(self.at(p, start), '发送前起点已变化')
-                current = u.wire.call(1004)
-                require(
-                    self.at(current, start)
-                    and finite(current.get('confidence'))
-                    and current['confidence'] >= 0.8,
-                    '主动查询起点或定位不符',
-                )
-                self.verify_active(u)
-                self.verify_roads(u)
-                self.check_dock_pose(j, p, current, before=True)
-                self.cargo_before(j, u)
-                require(not self.stop.is_set() and not self.error, '服务已冻结')
-                if not j.get('output_ns'):
-                    j['checked_ns'] = time.perf_counter_ns()
-                if len(self.units) > 1:
-                    for other in self.units.values():
-                        observed = other.observe()
-                        self.verify_map(other, observed)
-                        require(other.owned(observed.get('current_lock')), '其他车控制权变化')
-                latest = u.observe()
-                self.verify_map(u, latest)
-                require(
-                    u.owned(latest.get('current_lock'))
-                    and self.at(latest, start)
-                    and stationary(latest)
-                    and idle_queue(latest)
-                    and scan_state(latest) == 0
-                    and load_matches(latest.get('fork'), loaded)
-                    and latest['fork']['fork_pressure_actual'] <= u.caps.capacity
-                    and not self.stop.is_set()
-                    and not self.error,
-                    '发送前状态已变化',
-                )
-                check_permits(dict(latest, auto_charge=False) if leaving else latest)
-                forks.verify_reach(u.caps, latest.get('fork'), reach)
-                if 'reserve_soc' in j and not leaving:
-                    require(latest.get('battery_level', 0) >= j['reserve_soc'], '发送前电量低于所需余量')
-                u.wire.last_motion_ns = None
-                sent = True
-                u.wire.call(3066, {'move_task_list': j['segments']})
-                reply_ns = time.perf_counter_ns()
             state, reason = 'checking', '已应答，等待逐段回读'
         except Exception as e:
             state, reason = (

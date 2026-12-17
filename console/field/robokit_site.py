@@ -167,6 +167,15 @@ QUERY_FIELDS = {
 }
 
 
+class DelayedPush(ValueError):
+    """An out-of-order sample cannot grant motion. Waiters can watch for a newer network frame."""
+
+    def __init__(self, unit, count):
+        super().__init__('车辆推送乱序或重复')
+        self.unit = unit
+        self.count = count
+
+
 class Unit:
     def __init__(self, row, writable, mode):
         self.row = row
@@ -209,7 +218,8 @@ class Unit:
         require(parsed.tzinfo is not None, '推送缺少时区')
         source = parsed.timestamp()
         require(abs(time.time() - source) < 0.95, '车辆推送已过期')
-        require(not self.stamp or source > self.stamp[0], '车辆推送乱序或重复')
+        if self.stamp and source <= self.stamp[0]:
+            raise DelayedPush(self, count)
         started = time.monotonic()
         p = p.copy()
         queries = []

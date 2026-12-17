@@ -435,6 +435,8 @@ class Controller(Motion, Vehicle):
     def request(self, channel, op, data, address):
         if self.delay:
             time.sleep(self.delay)
+        if self.incident:
+            self.incident.before_query(self, op)
         with self.lock:
             first = self.queue[0] if self.queue else None
             result = self.dispatch(channel, op, data, address)

@@ -739,6 +739,92 @@ class SiteTests(unittest.TestCase):
         self.task('succeeded')
         self.assertEqual(self.peer.calls[3066], 1)
 
+    def distort_push_during_preflight(self, *, duration=0.35, release=False, freeze=False, corrupt=False):
+        from datetime import datetime, timedelta
+        from threading import Event
+
+        self.start(n=2, speed=6)
+        self.provision(n=2)
+        peer = self.peers[1].peer
+        push = peer.push
+        requests = self.peer.request
+        flag = Event()
+        sent = []
+        shifted = []
+        armed = []
+        held = []
+
+        def stale():
+            sample = push()
+            if armed and time.monotonic() < armed[0]:
+                sample['create_on'] = (
+                    datetime.fromisoformat(sample['create_on']) - timedelta(seconds=0.5)
+                ).isoformat(timespec='milliseconds')
+                if freeze:
+                    held.append(sample['create_on'])
+                    sample['create_on'] = held[0]
+                shifted.append(time.monotonic())
+                flag.set()
+            elif armed and corrupt:
+                sample['current_map_md5'] = 'wrong-map'
+            return sample
+
+        def latency(port, op, data, address):
+            if op == 1004 and not armed:
+                armed.append(time.monotonic() + duration)
+                flag.wait(0.35)
+                time.sleep(0.04)
+                if release:
+                    with self.peer.lock:
+                        self.peer.owner = None
+            if op == 3066:
+                sent.append(time.monotonic())
+            return requests(port, op, data, address)
+
+        peer.push = stale
+        self.peer.request = latency
+        self.submit(dict(id='test', robot='V1', target='B1'))
+        wait(lambda: flag.is_set())
+        return armed, sent, shifted
+
+    def test_preflight_waits_for_strictly_new_push_before_the_first_transmission(self):
+        armed, sent, shifted = self.distort_push_during_preflight()
+        wait(lambda: self.site.snapshot()['tasks'][0]['state'] in ('executing', 'succeeded', 'rejected'), 4)
+        job = self.site.snapshot()['tasks'][0]
+        self.assertNotEqual(job['state'], 'rejected', job.get('detail'))
+        done = self.task('succeeded')
+        self.assertEqual(len(sent), 1)
+        self.assertGreater(sent[0], armed[0])
+        self.assertGreater(len(shifted), 1)
+        self.assertEqual(len(done['wire_sends']), 1)
+        self.assertEqual(done['preflight_waits'][0]['vehicle'], 'V2')
+        self.assertEqual(done['preflight_waits'][0]['task_id'], done['wire_sends'][0]['task_id'])
+        self.assertGreaterEqual(self.peer.calls[1004], 3)
+
+    def test_preflight_never_sends_after_continued_stale_push(self):
+        _, sent, _ = self.distort_push_during_preflight(duration=2.0, freeze=True)
+        job = self.task('rejected')
+        self.assertFalse(sent)
+        self.assertIn('推送', job['detail'])
+        self.assertFalse(job.get('wire_sends'))
+        self.assertNotIn('output_ns', job)
+        wait(lambda: self.site.health()['online'] == 2)
+        self.assertEqual(self.peer.calls[3066], 0)
+
+    def test_preflight_does_not_accept_a_newer_push_with_a_different_map(self):
+        _, sent, _ = self.distort_push_during_preflight(corrupt=True)
+        job = self.task('rejected')
+        self.assertFalse(sent)
+        self.assertNotIn('output_ns', job)
+        self.assertIn('图', job['detail'])
+
+    def test_preflight_rechecks_ownership_after_time_regression(self):
+        _, sent, _ = self.distort_push_during_preflight(release=True)
+        job = self.task('rejected')
+        self.assertFalse(sent)
+        self.assertNotIn('output_ns', job)
+        self.assertIn('控制权', job['detail'])
+
     def test_clock_and_identity_faults_prevent_control(self):
         self.start()
         push = self.peer.push
