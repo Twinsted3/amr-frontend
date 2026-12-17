@@ -21,7 +21,9 @@ def run(folder):
     demo = LightweightFleet(store, folder / 'sessions')
     try:
         with console('sim', store, demo) as port, sync_playwright() as driver:
-            browser = driver.chromium.launch(channel='msedge')
+            # Repeated canvas reads can switch Edge to software rendering partway
+            # through this exact pixel comparison. Keep all three images on one path.
+            browser = driver.chromium.launch(channel='msedge', args=['--disable-accelerated-2d-canvas'])
             p = browser.new_page(viewport=dict(width=1536, height=994))
             errors = []
             writes = []
@@ -40,6 +42,15 @@ def run(folder):
             toggle = frame.locator('#toggleEntitiesBtn')
             canvas = frame.locator('#mapCanvas')
             expect(frame.locator('#saveState')).to_have_text('已载入')
+            # The "loaded" state belongs to the map JSON. The optional raster arrives later.
+            if before.get('slam_background'):
+                canvas.evaluate(
+                    """async () => {
+                    await slamImage.decode();
+                    await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+                    if (!slamImage.naturalWidth) throw Error("missing SLAM raster");
+                }"""
+                )
             p.screenshot(path=folder / 'with-objects.png', full_page=True)
             expect(toggle).to_be_visible()
             assert len(shapes) > 0 and all(item['width'] > 0 and item['height'] > 0 for item in shapes)
@@ -66,6 +77,8 @@ def run(folder):
                 id=mid,
                 rectangles=len(shapes),
                 canvas_restored=True,
+                canvas_renderer='software',
+                slam_background=bool(before.get('slam_background')),
                 unchanged=True,
                 writes=writes,
                 errors=errors,
