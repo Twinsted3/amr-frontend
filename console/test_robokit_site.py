@@ -1746,6 +1746,71 @@ class SiteTests(unittest.TestCase):
         wait(lambda: all(j['state'] == 'succeeded' for j in self.site.snapshot()['tasks']))
         self.assertTrue(all(peer.peer.calls[6005] == 2 for peer in self.peers))
 
+    def uneven_charge(self, *, first=0.16, zone=False, layout='unequal'):
+        from robokit_energy_matrix import plant
+
+        self.start(n=2, speed=10, auto=True)
+        self.mid = self.add(plant(2, layout)[0])
+        self.site.apply(self.mid)
+        for i in (1, 2):
+            self.op('locate', f'V{i}', station=f'A{i}', map_id=self.mid)
+        wait(lambda: self.site.health()['eligible'] == 2)
+        with self.site.lock:
+            if zone:
+                self.site.set_control(
+                    dict(
+                        operation='set_traffic_zone',
+                        zone='charge',
+                        stations=['C0', 'CP1'],
+                        capacity=1,
+                        confirm=True,
+                        map_id=self.mid,
+                        revision=self.site.controls['revision'],
+                    )
+                )
+            for station, soc in zip(self.peers, (first, 0.19)):
+                with station.peer.lock:
+                    station.peer.charge_rate = 0.5
+                    station.peer.soc = soc
+            wait(lambda: all(u.observe()['battery_level'] < 0.2 for u in self.site.units.values()))
+        wait(lambda: len(self.site.snapshot()['tasks']) == 2, 12)
+        wait(lambda: all(j['state'] == 'succeeded' for j in self.site.snapshot()['tasks']), 14)
+        return sorted(self.site.snapshot()['tasks'], key=lambda j: j['commit_ns'])
+
+    def test_adaptive_charge_serves_lower_soc_first_without_occupying_the_only_shared_plug(self):
+        tasks = self.uneven_charge()
+        self.assertEqual([j['vehicle'] for j in tasks], ['V1', 'V2'])
+        self.assertEqual([j['goals'] for j in tasks], [['CP1', 'A1'], ['C0', 'A2']])
+        self.assertLess(tasks[1]['commit_ns'], tasks[0]['complete_ns'])
+        preview = tasks[0]['energy']['alternative']
+        self.assertEqual((preview['vehicle'], preview['plug']), ('V2', 'C0'))
+        self.assertAlmostEqual(preview['extra_m'], 4)
+        self.assertIn('C0', tasks[0]['selection']['reason'])
+        self.assertTrue(all(j['charged_soc'] >= 0.9 for j in tasks))
+        self.assertTrue(all(peer.peer.calls[6005] == 2 for peer in self.peers))
+
+    def check_shared_queue(self, tasks):
+        first, second = tasks
+        self.assertEqual([j['vehicle'] for j in tasks], ['V1', 'V2'])
+        self.assertEqual([j['goals'] for j in tasks], [['C0', 'A1'], ['C0', 'A2']])
+        self.assertNotIn('alternative', first['energy'])
+        self.assertLess(first['complete_ns'], second['commit_ns'])
+        self.assertTrue(all(peer.peer.calls[6005] == 2 for peer in self.peers))
+
+    def test_no_spare_plug_detour_with_common_capacity_limit(self):
+        self.check_shared_queue(self.uneven_charge(zone=True))
+
+    def test_no_spare_plug_detour_across_charge_reserve(self):
+        # The central 16 m round trip needs 2.8%, the 20 m spare trip needs 3%.
+        tasks = self.uneven_charge(first=0.029)
+        self.check_shared_queue(tasks)
+        self.assertEqual(tasks[0]['energy']['available'], 1)
+
+    def test_no_spare_plug_detour_beyond_occupied_wait_cost(self):
+        tasks = self.uneven_charge(layout='remote')
+        self.check_shared_queue(tasks)
+        self.assertEqual(tasks[0]['energy']['available'], 2)
+
     def test_single_charger_queue_lowest_first(self):
         self.start(n=2, speed=15, auto=True)
         doc = layout(2)

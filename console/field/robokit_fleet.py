@@ -1659,7 +1659,13 @@ class RoboKitFleet(
             # counting multiple legal exits of a single plug once.
             count = alternatives if self.policy['mode'] != 'classic' else 0
             candidates.append((soc, count, name, start, need, reachable, choices))
-        for soc, _, name, start, need, reachable, initial in sorted(candidates):
+        candidates.sort()
+        limited = {}
+        if self.policy['mode'] == 'adaptive' and not requests:
+            for _, count, name, _, need, _, initial in candidates:
+                if need == 'low' and count == 1:
+                    limited.setdefault(initial[0][2], []).append((name, initial))
+        for soc, _, name, start, need, reachable, initial in candidates:
             # Honour an existing unbound charge request when the same car can safely
             # service it. Do not reserve a second plug for an identical need.
             if requests and self.policy['mode'] != 'classic':
@@ -1700,7 +1706,11 @@ class RoboKitFleet(
                     else '无电量足够且可驶离的充电路径'
                 )
                 continue
-            cost, _, cp, out, area = min(choices)
+            if need == 'low' and limited:
+                selected, alternative = self.select_plug(name, choices, claims, limited)
+            else:
+                selected, alternative = min(choices), None
+            cost, _, cp, out, area = selected
             used.add(cp)
             claims[name] = area
             self.submit(
@@ -1715,6 +1725,7 @@ class RoboKitFleet(
                     available=len({c[2] for c in initial}),
                     considered=len({c[2] for c in choices}),
                     policy=self.policy['mode'],
+                    **({'alternative': alternative} if alternative else {}),
                 ),
             )
             planned = True

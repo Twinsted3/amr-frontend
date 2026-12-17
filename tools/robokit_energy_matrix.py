@@ -13,6 +13,7 @@ from robokit_trial_audit import distribution
 
 SCHEMES = ('nearest', 'classic', 'adaptive')
 MAPS = ('symmetric', 'scarce', 'single', 'offset')
+EXTRA_MAPS = ('unequal', 'mirrored', 'remote')
 
 
 def write(folder, name, value):
@@ -34,8 +35,13 @@ def plant(n, shape):
             b = p.point(f'B{k}', x, y + 8)
             p.link(a, b)
             p.link(a, centre)
-            if shape in ('symmetric', 'offset') or shape == 'scarce' and side == -1:
+            backup_side = 1 if shape == 'mirrored' else -1
+            if shape in ('symmetric', 'offset') or shape in ('scarce', *EXTRA_MAPS) and side == backup_side:
                 length = 10 if shape != 'offset' else gap + 1 + (3 * k) % 5
+                if shape == 'mirrored':
+                    length = gap + 1 + row % 4
+                if shape == 'remote':
+                    length = gap + 8
                 plug = p.point(f'CP{k}', x + side * length, y, 'ChargePoint')
                 stations.append(plug)
                 p.link(a, plug)
@@ -197,6 +203,9 @@ def run(folder, shape, scheme, n, speed, rate, seconds, base, http):
         f'V{i}': (0.18 if shape != 'offset' else round(0.16 + 0.01 * ((3 * i) % 5), 2))
         for i in range(1, n + 1)
     }
+    if shape in EXTRA_MAPS:
+        # The more depleted car can use either plug. Its partner only has the central one.
+        levels = {f'V{i}': 0.16 if i % 2 == int(shape != 'mirrored') else 0.19 for i in range(1, n + 1)}
     for car, level in levels.items():
         t.controller_args += ['--initial-soc', f'{car}={level}']
     low = [
@@ -251,7 +260,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('folder', type=Path)
     p.add_argument('--count', type=int, default=20)
-    p.add_argument('--shapes', choices=MAPS, nargs='+', default=list(MAPS))
+    p.add_argument('--shapes', choices=MAPS + EXTRA_MAPS, nargs='+', default=list(MAPS))
     p.add_argument('--schemes', choices=SCHEMES, nargs='+', default=list(SCHEMES))
     p.add_argument('--trials', type=int, default=1)
     p.add_argument('--speed', type=float, default=1.5)

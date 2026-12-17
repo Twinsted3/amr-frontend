@@ -289,12 +289,44 @@ class Selection:
             return best, None
         return best, None
 
+    def select_plug(self, name, choices, claims, limited):
+        """Keep low-SOC precedence. Preview a second car, never grant it a route here."""
+        best = min(choices)
+        cost, displaced, shared, start, _ = best
+        waiting = limited.get(shared)
+        if not waiting or displaced:
+            return best, None
+        profile = self.performance[name]
+        budget = profile['empty_speed_mps'] * profile['occupied_wait_s']
+        for option in sorted(choices):
+            distance, _, plug, out, area = option
+            if distance - cost > budget:
+                break
+            # Do not take someone else's sole plug or move the idle return station.
+            if plug in limited or out != start:
+                continue
+            trial = {**claims, name: area}
+            for other, routes in waiting:
+                if other == name:
+                    continue
+                if any(not self.blocking(other, route[4], trial) for route in routes):
+                    return option, dict(
+                        plug=shared, vehicle=other, extra_m=distance - cost, allowance_m=budget
+                    )
+        return best, None
+
     def record_selection(self, j, name, bids, refusals):
         mode = self.policy['mode']
         ordered = sorted(bids, key=lambda x: x['score'])
         chosen = next(b for b in ordered if b['robot'] == name)
         rank = self.priority_text[j['id']]
         reason = rank + ' · ' + MODE_NAMES[mode] + ' · ' + name + ' 预计 ' + str(chosen['distance_m']) + ' m'
+        alternative = j.get('energy', {}).get('alternative')
+        if alternative:
+            reason += (
+                f" · 选 {j['goals'][0]}，往返多 {alternative['extra_m']:.2f} m，"
+                f"避开 {alternative['vehicle']} 唯一可用桩 {alternative['plug']}"
+            )
         proposal = dict(
             revision=self.policy_revision,
             mode=mode,
