@@ -90,6 +90,34 @@ class FleetPage:
         self.capture(key + '-trace')
         self.click('close-detail')
 
+    def policy(self):
+        from robokit_selection_trial import fixture
+        from robokit_scenarios import commission
+
+        t = self.test
+        commission(t, fixture())
+        self.open()
+        self.create('first', 'move', '', 'S')
+        self.action('first', 'pause')
+        paused = self.settled('first', 'paused', '已暂停')
+        assert paused['vehicle'] == 'V2'
+        self.item('policy-view').locator('summary').click()
+        self.select('algorithm', 'distance')
+        self.item('age').fill('40')
+        self.click('save-policy')
+        expect(self.item('effective')).to_contain_text('#2 · 最短距离')
+        assert t.task('first', 'paused')['grant'] == paused['grant']
+        self.click('load-policy')
+        assert self.item('age').input_value() == '40'
+        self.action('first', 'resume')
+        first = self.settled('first')
+        assert first['selection']['mode'] == 'adaptive'
+        self.create('second', 'move', '', 'B')
+        second = self.settled('second')
+        assert second['selection']['mode'] == 'distance' and second['selection']['revision'] == 2
+        self.trace('first')
+        self.trace('second')
+
     def queue(self):
         t = self.test
         t.provision('throat')
@@ -267,9 +295,11 @@ class FleetPage:
 
 
 def run(folder, name, index, browser):
-    team = name in ('transfer', 'retry', 'multiple', 'reroute', 'queue')
+    team = name in ('transfer', 'retry', 'multiple', 'reroute', 'queue', 'policy')
     t = Orders(folder / name, 2 if team else 1, 30004 + index * 200, 18610 + index)
     t.speed = 3 if name in ('cut', 'reroute') else 12
+    if name == 'policy':
+        t.controller_args += ['--initial-soc', 'V1=0.30', '--initial-soc', 'V2=0.85']
     if name in ('transfer', 'retry', 'multiple'):
         cfg = roster(2, t.base)
         for v in cfg['vehicles']:
@@ -290,6 +320,8 @@ def run(folder, name, index, browser):
         try:
             if name == 'queue':
                 app.queue()
+            elif name == 'policy':
+                app.policy()
             elif name == 'reroute':
                 app.reroute()
             elif name in ('transfer', 'retry', 'multiple'):
@@ -313,7 +345,7 @@ def run(folder, name, index, browser):
 
 
 if __name__ == '__main__':
-    scenarios = ['queue', 'retry', 'reroute', 'transfer', 'multiple', 'resend', 'redo', 'cut']
+    scenarios = ['queue', 'retry', 'reroute', 'transfer', 'multiple', 'resend', 'redo', 'cut', 'policy']
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
     parser.add_argument('--cases', nargs='+', choices=scenarios, default=scenarios)

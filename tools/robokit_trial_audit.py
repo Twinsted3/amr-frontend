@@ -127,14 +127,28 @@ def audit(folder):
         automatic = {
             k
             for k, j in jobs.items()
-            if options.get('seconds')
+            if (options.get('seconds') or options.get('forecast') or options.get('start_low'))
             and k.startswith('energy-')
             and j['kind'] == 'charge'
             and j.get('energy')
         }
         require(set(jobs) == expected | automatic, 'database order list')
-        if options.get('start_low'):
+        if options.get('start_low') and options.get('traffic') != 'linked':
             require(len(automatic) >= options['count'] // 4, 'missing initial energy jobs')
+        if options.get('start_low') or options.get('forecast'):
+            for i in range(3, options['count'] + 1, 4):
+                first = min(
+                    (j for j in jobs.values() if j.get('vehicle') == f'V{i}'),
+                    key=lambda j: j.get('commit_ns', float('inf')),
+                    default=None,
+                )
+                require(
+                    first
+                    and first['kind'] == 'charge'
+                    and first.get('charged_soc', 0) >= 0.9
+                    and first.get('initial_soc', 1) < first['charged_soc'],
+                    f'V{i} first charge or energy rise missing',
+                )
         intents = {}
         ids = set()
         for job, grant, leg, vehicle, mid, body in db.execute(

@@ -39,6 +39,17 @@
 
 `GET /api/field/fleet/history?limit=25` 按登记序号降序返回历史。下一页追加 before 返回值，末页为 null。可筛选 state，或用 id 精确查询单号、历次授权、货物确认和最近 500 条相关事件。查询无控制写入。见[订单复跑工具](../tools/robokit_order_trial.py)。
 
+### 调度策略
+
+配置车队快照的 policy 包含 revision、settings、effective 和 basis。任务根路径 `/api/field/fleet/tasks` 可提交下列请求。仅限所有纳入清单的控制器均有权限、图版及策略修订匹配、未冻结时处理。策略保存在当前运行库。换库时采用独立配置 dispatch_policy 或隔离默认 adaptive。
+
+```json
+{"operation":"policy","map_id":2,"revision":1,"confirm":true,
+ "settings":{"mode":"adaptive","normal_wait_s":300,"weights":{"travel":1,"congestion":1,"energy":1}}}
+```
+
+设置项可单独更新。权重须为 0 到 10 的有限数，不可全为零。策略为 adaptive、balanced、distance 或 classic，计算见[算法说明](../调度算法说明.md)。已派任务的 selection 对应当次决策，后续转派保留 earlier_selections。请求重放不得绕过图版、锁、原授权和状态复核。
+
 ### 多工位与交接
 
 单车搬运可追加 `"additional":[{"pickup":"Q","target":"D"}]`，按顺序完成 1 至 15 对附加取卸后才驶离。取卸点为 AP，工位路径须倒入正出，进入与退出经过同一 LM。配置 prepoint 时必须与该 LM 相符。前置站、工艺高度、叉载、终态或停车证据不一致均保留占用。

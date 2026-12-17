@@ -41,6 +41,7 @@ OPTION_KEYS = {
     'min_height',
     'firmware',
     'legacy_location',
+    'performance',
     'map_suffix',
 }
 
@@ -56,6 +57,11 @@ def checked_names(value, allowed, label):
 
 
 def validate_device(row, loopback):
+    if 'performance' in row:
+        from field.robokit_policy import validate_vehicle_performance
+
+        require(loopback, '现场车辆不能套用试验性能模型')
+        validate_vehicle_performance(row['performance'])
     interfaces = checked_names(row.get('interfaces', []), GROUPS, '接口清单')
     features = checked_names(row.get('features', []), FUNCTIONS, '业务清单')
     require(

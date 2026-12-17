@@ -64,12 +64,12 @@ def layout(n, shared=False, bypass=False):
                 )
             )
 
-    if shared in ('throat', 'cross', 'junction', 'network'):
+    if shared in ('throat', 'cross', 'junction', 'network', 'linked'):
         # No parallel lane. H/J are ordinary marked stop lines, not new edges around the bottleneck.
         for i in range(1, n + 1):
             group, row = divmod(i - 1, 4)
             y = group * 160
-            cross = shared in ('cross', 'junction') or shared == 'network' and group % 2
+            cross = shared in ('cross', 'junction') or shared in ('network', 'linked') and group % 2
             if row < 2 or shared == 'junction':
                 if cross:
                     angle = row * math.pi / (4 if shared == 'junction' else 2)
@@ -87,6 +87,28 @@ def layout(n, shared=False, bypass=False):
                     link(f'N{group}', f'J{i}')
                 link(f'A{i}', f'H{i}')
                 link(f'J{i}', f'B{i}')
+            elif shared == 'linked':
+                # The two operators have an alternative to waiting on the same low-SOC
+                # vehicle. Both retain a route to each task, including both exits.
+                if row == 2:
+                    for label, x, dy in [('A', -12, 48), ('B', 12, 68)]:
+                        add(f'{label}{i}', x, y + dy)
+                        add(f'CP{label}{i}', x + (-8 if x < 0 else 8), y + dy, 'ChargePoint')
+                        link(f'{label}{i}', f'CP{label}{i}')
+                else:
+                    k = i - 1
+                    add(f'A{i}', -12, y + 68)
+                    add(f'B{i}', 12, y + 48)
+                    link(f'A{k}', f'A{i}')
+                    link(f'B{k}', f'B{i}')
+                    link(f'A{k}', f'B{i}')
+                    link(f'A{i}', f'B{k}')
+                    add(f'P{k}', -12, y + 75, 'ActionPoint')
+                    add(f'D{k}', 12, y + 75, 'ActionPoint')
+                    link(f'A{i}', f'P{k}')
+                    link(f'B{k}', f'D{k}')
+                    add(f'CP{i}', 20, y + 48, 'ChargePoint')
+                    link(f'B{i}', f'CP{i}')
             else:
                 y += 48 if row == 2 else 68
                 add(f'A{i}', -12, y)
@@ -99,7 +121,7 @@ def layout(n, shared=False, bypass=False):
                 else:
                     add(f'CP{i}', 20, y, 'ChargePoint')
                     link(f'B{i}', f'CP{i}')
-            if shared == 'network' and row != 3:
+            if shared == 'network' and row != 3 or shared == 'linked' and row < 2:
                 for side, sign in [('A', -1), ('B', 1)]:
                     station = f'{side}{i}'
                     coord = points[station]['pos']
@@ -429,7 +451,7 @@ def run(t, shared, rounds, auto=False):
 
             def order_at(r, i):
                 order = dict(id=f'o{r}-{i}', target=('A' if r % 2 else 'B') + str(i), robot=f'V{i}')
-                if shared in ('mixed', 'throat', 'cross', 'network') and not r % 2:
+                if shared in ('mixed', 'throat', 'cross', 'network', 'linked') and not r % 2:
                     if i % 4 == 3:
                         order.update(type='transport', pickup=f'P{i}', target=f'D{i}', exit=f'B{i}')
                     elif i % 4 == 0:
@@ -481,8 +503,12 @@ def run(t, shared, rounds, auto=False):
                 (t.folder / 'arrivals.json').write_text(json.dumps(batches), encoding='utf8')
                 (t.folder / 'resources.json').write_text(json.dumps(samples), encoding='utf8')
             report = t.report()
+            with sqlite3.connect(t.db.as_uri() + '?mode=ro', uri=True) as db:
+                saved = {k: json.loads(v) for k, v in db.execute('SELECT id,body FROM rk_jobs')}
+            received = {key for key, j in saved.items() if not j.get('energy')}
+            assert received == {f'o{r}-{i}' for r in range(rounds) for i in range(1, t.n + 1)}
             assert (
-                report['completed'] == report['accepted'] == rounds * t.n
+                report['completed'] == report['accepted'] == len(saved)
                 and not report['leg_mismatch']
                 and not report['duplicate_ids']
                 and not report['no_output']
@@ -505,13 +531,26 @@ if __name__ == '__main__':
     p.add_argument('--drop', action='store_true')
     p.add_argument('--auto', action='store_true')
     p.add_argument('--speed', type=float, default=8.0)
-    p.add_argument('--traffic', choices=('throat', 'cross', 'junction', 'network'))
+    p.add_argument('--traffic', choices=('throat', 'cross', 'junction', 'network', 'linked'))
+    p.add_argument('--strategy', choices=('classic', 'distance', 'balanced', 'adaptive'), default='adaptive')
+    p.add_argument('--forecast', action='store_true', help='每四车第三辆初始电量 21%，按来单行程预测补能')
+    p.add_argument('--start-low', action='store_true', help='每四车第三辆初始电量 18%，立即触发低电策略')
     p.add_argument('--whole-route', action='store_true', help='同图全程互斥对照')
     p.add_argument('--handoff', action='store_true', help='原始无旁路混合图在 M/N 停稳交接')
     p.add_argument('--bypass', action='store_true', help='混合场景为每组增加可选绕行路线')
     p.add_argument('--stream', action='store_true', help='混合场景分区滚动到单，不等待全场清空')
     p.add_argument('--shortest-only', action='store_true', help='同图仅等待主路的对照')
     args = p.parse_args()
+    if args.traffic == 'linked' and (not args.auto or args.count % 4):
+        p.error('互通对照采用自动选车，数量须为 4 的倍数')
+    if (args.forecast or args.start_low) and (
+        args.traffic not in ('network', 'linked')
+        or not args.auto
+        or args.count % 4
+        or args.forecast
+        and args.start_low
+    ):
+        p.error('补能试验在四车分组 network 或 linked 进行，启用自动选车并选择一种初始电量')
     if args.handoff and (not args.mixed or args.bypass or args.whole_route):
         p.error('交接仅用于原始 --mixed 无旁路布局')
     if args.traffic and (args.mixed or args.shared or args.bypass):
@@ -528,6 +567,13 @@ if __name__ == '__main__':
     trial.bypass = args.bypass
     trial.stream = args.stream
     settings = roster(args.count, args.base)
+    settings['dispatch_policy'] = dict(mode=args.strategy)
+    trial.start_low = args.start_low
+    if args.forecast:
+        for i in range(3, args.count + 1, 4):
+            trial.controller_args += ['--initial-soc', f'V{i}=0.21']
+    if args.forecast or args.start_low:
+        settings['auto_charge'] = True
     settings['reroute'] = not args.shortest_only
     if args.handoff:
         lines = [f'{label}{i}' for i in range((args.count + 3) // 4) for label in ('M', 'N')]

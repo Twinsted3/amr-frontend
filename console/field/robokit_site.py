@@ -55,6 +55,7 @@ def configuration(path):
             'reserve',
             'scan_preview',
             'reroute',
+            'dispatch_policy',
         },
         '配置字段无效',
     )
@@ -70,6 +71,11 @@ def configuration(path):
         isinstance(cfg.get('warehouse'), str) and re.fullmatch(r'[\w.-]{1,64}', cfg['warehouse']), '仓库编号无效'
     )
     bays = cfg.get('yield_stations', [])
+    if 'dispatch_policy' in cfg:
+        from field.robokit_policy import checked_policy
+
+        require(cfg['mode'] == 'loopback', '现场部署不启用试验策略')
+        checked_policy(cfg['dispatch_policy'])
     require(
         isinstance(bays, list)
         and all(isinstance(b, str) and b for b in bays)

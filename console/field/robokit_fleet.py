@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import Counter
 
 from field.operations import TASK_ID
 from field.robokit_roads import Roads, RoadOperations
@@ -31,8 +32,10 @@ from common.maps import shortest_edges
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'warehouse_dispatch_ws_20261104/src/warehouse_sim'))
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from dispatch_core.scheduling_policy import valid_business_priority
+from field.robokit_policy import Selection
 from warehouse_sim.route_graph import occupied_cells
 from warehouse_sim.traffic_policy import wait_cycles
 
@@ -61,8 +64,9 @@ def sweep(edges):
     return zone(points)
 
 
-class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, OrderOperations):
+class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, OrderOperations, Selection):
     def __init__(self, dispatch, cfg, enable=False):
+        self.load_policy(cfg, dispatch)
         super().__init__(dispatch, cfg, enable)
         self.cache = {}
         self.graph_id = None
@@ -520,6 +524,8 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
             op = body.get('operation', 'submit')
             if op == 'redo':
                 return self.redo(body, received_ns)
+            if op == 'policy':
+                return self.change_policy(body)
             if op in ('close_path', 'open_path'):
                 return self.change_path(body)
             if op == 'submit':
@@ -597,7 +603,22 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
                     self.at(p, j['goals'][0]) and p.get('auto_charge') is True and p.get('charging') is True,
                     '未核实桩位或充电反馈',
                 )
-                self.save(j, 'checking', '已请求停止补能，待断电、退出核对', power='stopping', interrupted=True)
+                live = u.wire.call(1007)
+                require(
+                    live.get('auto_charge') is True
+                    and live.get('charging') is True
+                    and live.get('manual_charge') is False,
+                    '请先主动核实供电和桩位反馈',
+                )
+                self.save(
+                    j,
+                    'checking',
+                    '已请求停止补能，待断电、退出核对',
+                    power='stopping',
+                    interrupted=True,
+                    power_stop_ns=time.perf_counter_ns(),
+                    interrupted_soc=live.get('battery_level'),
+                )
                 u.wire.call(6005, {'status': False})
                 return j
             if j['state'] == 'queued':
@@ -695,7 +716,9 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
         remaining = sum(self.roads().edges[a, b]['length'] for leg in j['legs'][k:] for a, b in leg)
         if j.get('gate') and not k:
             remaining += self.path(j['gate'], j['spec']['target'])[2]
-        j['reserve_soc'] = (0.02 if j['kind'] == 'charge' else 0.2) + remaining * 0.0005
+        j['reserve_soc'] = (0.02 if j['kind'] == 'charge' else 0.2) + self.projected(
+            u.name, j, j['legs'][k:], remaining, k
+        )[2]
         self.save(j, 'sending', segments=segments, progress=[], intent_ns=time.perf_counter_ns())
         if not k and not j.get('commit_ns'):
             j['commit_ns'] = time.perf_counter_ns()
@@ -891,7 +914,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
                 '充电状态存在异常',
             )
             require(stationary(p) and self.at(p, j['goals'][0]) and p.get('auto_charge') is True, '未确认充电位占用')
-            if j['state'] == 'unknown' or j['power'] == 'stopping' or p.get('battery_level', 0) >= 0.9:
+            if j['state'] != 'charging' or j['power'] == 'stopping' or p.get('battery_level', 0) >= 0.9:
                 # Neither a retained relay flag nor battery rise proves the original docking task.
                 # After reconnect and before a phase change, recheck its terminal history.
                 require(all(v == 4 for v in self.read_segments(u, j, p)) and idle_queue(p), '充电停靠授权无完整终态')
@@ -903,19 +926,37 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
                     '桩位反馈未同步',
                 )
             if j['power'] == 'starting':
-                require(p.get('charging') is True and p['battery_level'] > j['initial_soc'], '等待实际补能')
+                require(
+                    p.get('charging') is True
+                    and finite(p.get('battery_level'))
+                    and j['initial_soc'] < p['battery_level'] <= 1,
+                    '等待实际补能',
+                )
+                if j['state'] != 'charging' or p['battery_level'] >= 0.9:
+                    require(
+                        finite(live.get('battery_level')) and j['initial_soc'] < live['battery_level'] <= 1,
+                        '主动查询未证实实际电量增加',
+                    )
+                    j.setdefault('power_rise_ns', time.perf_counter_ns())
+                    j.setdefault('rise_soc', live['battery_level'])
                 if p['battery_level'] < 0.9:
                     if j['state'] != 'charging':
                         self.save(j, 'charging')
                     return
                 u.guard(permit=False)
                 require(live.get('battery_level', 0) >= 0.9, '主动查询未达到断电目标')
-                self.save(j, 'checking', power='stopping', charged_soc=p['battery_level'])
+                self.save(
+                    j,
+                    'checking',
+                    power='stopping',
+                    charged_soc=p['battery_level'],
+                    power_stop_ns=time.perf_counter_ns(),
+                )
                 u.wire.call(6005, {'status': False})
                 return
             require(p.get('charging') is False and u.wire.call(1007).get('charging') is False, '等待停供确认')
             j.setdefault('completed_legs', []).append(j['segments'])
-            j.update(leg=1, power=None)
+            j.update(leg=1, power=None, power_off_ns=time.perf_counter_ns())
             self.dispatch_leg(j, u)
             return
         # Push is the hot path. Query before changes, terminal release and after any disconnect.
@@ -1031,7 +1072,23 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
             require(p.get('auto_charge') is True and p.get('charging') is False, '等待模拟桩接触')
             u.guard(permit=False)
             check_permits(dict(p, auto_charge=False))
-            self.save(j, 'checking', power='starting', initial_soc=p['battery_level'], progress=states)
+            live = u.wire.call(1007)
+            require(
+                live.get('charging') is False
+                and live.get('auto_charge') is True
+                and live.get('manual_charge') is False
+                and finite(live.get('battery_level'))
+                and 0 < live['battery_level'] < 1,
+                '未核实接桩、供电初态或电量',
+            )
+            self.save(
+                j,
+                'checking',
+                power='starting',
+                initial_soc=live['battery_level'],
+                progress=states,
+                contact_ns=time.perf_counter_ns(),
+            )
             u.wire.call(6005, {'status': True})
             return
         check_permits(p)
@@ -1178,7 +1235,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
                 continue
             try:
                 p = self.confirm_gate(j)
-                require(p['battery_level'] >= 0.2 + cost * 0.0005, '等待线剩余电量不足')
+                require(p['battery_level'] >= 0.2 + self.projected(name, j, legs, cost)[2], '等待线剩余电量不足')
             except (ValueError, OSError) as exc:
                 self.save(j, 'unknown', str(exc))
                 raise ValueError('等待线未再次核实') from exc
@@ -1195,6 +1252,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
         claims = dict(areas)
         charge_orders = [j for j in pending if j['kind'] == 'charge']
         used = {j['spec']['target'] for j in charge_orders}
+        requests = [j for j in charge_orders if not selected_vehicle(j) and not j.get('energy')]
         for name in sorted(idle, key=lambda n: (idle[n]['battery_level'], n)):
             p = idle[name]
             if not self.supports('automatic_charge', name) or not self.supports('charge', name):
@@ -1207,25 +1265,48 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
             for j in pending:
                 if need or soc >= 0.9:
                     break
-                if (
-                    j['kind'] == 'charge'
-                    or selected_vehicle(j) not in (None, name)
-                    or self.qualified(name, j['spec'])
-                    or any(old['vehicle'] == name for old in j.get('retired', []))
-                ):
+                if j['kind'] == 'charge' or selected_vehicle(j) not in (None, name):
                     continue
                 if start not in self.reachable_sources(j['goals'][0]) or start == j['goals'][0]:
+                    continue
+                if self.qualified(name, j['spec']) or any(
+                    old['vehicle'] == name for old in j.get('retired', [])
+                ):
                     continue
                 if j['kind'] == 'chain' and j['spec']['chain'][0] != start:
                     continue
                 try:
-                    _, _, distance = self.route(start, j['goals'])
+                    legs, _, distance = self.route(start, j['goals'])
                 except ValueError:
                     continue
-                if soc < 0.2 + distance * 0.0005:
+                if soc < 0.2 + self.projected(name, j, legs, distance)[2]:
                     need = 'forecast'
             if not need:
                 continue
+            # Honour an existing unbound charge request when the same car can safely
+            # service it. Do not reserve a second plug for an identical need.
+            if requests and self.policy['mode'] != 'classic':
+                matches = []
+                for other in requests:
+                    if (
+                        other['id'] in self.energy_booking
+                        or start not in self.reachable_sources(other['goals'][0])
+                        or self.qualified(name, other['spec'])
+                    ):
+                        continue
+                    try:
+                        legs, area, cost = self.route(start, other['goals'])
+                    except ValueError:
+                        continue
+                    if soc >= 0.02 + self.projected(name, other, legs, cost)[2] and all(
+                        n == name or area.isdisjoint(a) for n, a in claims.items()
+                    ):
+                        matches.append((-other['priority'], cost, other['id'], area))
+                if matches:
+                    _, _, order_id, area = min(matches)
+                    self.energy_booking[order_id] = name
+                    claims[name] = area
+                    continue
             choices = []
             reachable = False
             for cp, out in self.roads().chargers:
@@ -1235,7 +1316,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
                     _, area, cost = self.route(start, [cp, out])
                 except ValueError:
                     continue
-                if soc < 0.02 + cost * 0.0005:
+                if soc < 0.02 + cost * max(0.0005, self.performance[name].get('empty_soc_per_m', 0.0005)):
                     continue
                 reachable = True
                 if cp in used or any(n != name and not area.isdisjoint(a) for n, a in claims.items()):
@@ -1272,6 +1353,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
         pending_ids = {j['id'] for j in pending}
         self.conflicts = {key: c for key, c in self.conflicts.items() if key in pending_ids}
         self.energy_wait = {}
+        self.energy_booking = {}
         if (
             not self.reference
             and self.cfg.get('auto_charge')
@@ -1279,46 +1361,53 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
             and self.plan_energy(idle, areas, pending)
         ):
             pending = [j for j in self.open_jobs() if j['state'] == 'queued']
-        pending.sort(
-            key=lambda j: (
-                not bool(j.get('energy')),
-                not bool(j.get('urgent')),
-                -(j['priority'] + min(200, int((time.time() - j['created']) / 300) * 100)),
-            )
-        )
+        self.prepare_selection(pending, jobs, idle)
         for j in pending:
             spec = j['spec']
-            selected = selected_vehicle(j)
+            selected = self.energy_booking.get(j['id']) or selected_vehicle(j)
+            bids, refusals = [], Counter()
             best = None
             reason = '无空闲合格车辆'
             sources = self.reachable_sources(j['goals'][0])
             for name in [selected] if selected in idle else [] if selected else idle:
                 if any(attempt['vehicle'] == name for attempt in j.get('retired', [])):
                     reason = '该车已因执行失败退出本单'
+                    refusals[reason] += 1
                     continue
                 condition = self.qualified(name, spec)
                 if condition:
                     reason = condition
+                    refusals[reason] += 1
                     continue
                 p = idle[name]
                 start = p['current_station']
                 if j['kind'] == 'standby' and start == j['goals'][0]:
+                    bids.append(self.bid(j, name, 0.0, (0.0, 0.0, 0.0, 0), p['battery_level'], False))
                     best = 0.0, name, start, [], areas[name], False
                     break
                 if start not in sources or start == j['goals'][0]:
                     reason = '已在目标站' if start == j['goals'][0] else '当前站到首个目标不可达'
+                    refusals[reason] += 1
                     continue
                 if j['kind'] == 'chain' and start != spec['chain'][0]:
                     reason = '等待已在任务链起点的车辆'
+                    refusals[reason] += 1
                     continue
                 try:
                     legs, cells, distance = self.route(start, j['goals'])
                     self.workcell_entry(j, legs)
                 except ValueError as exc:
                     reason = str(exc)
+                    refusals[reason] += 1
                     continue
-                if p['battery_level'] < distance * 0.0005 + (0.02 if j['kind'] == 'charge' else 0.2):
+                if j['kind'] == 'charge' and p['battery_level'] >= 1.0:
+                    reason = '满电，无法取得补能增量'
+                    refusals[reason] += 1
+                    continue
+                metrics = self.projected(name, j, legs, distance)
+                if p['battery_level'] < metrics[2] + (0.02 if j['kind'] == 'charge' else 0.2):
                     reason = '电量不足或需补能'
+                    refusals[reason] += 1
                     continue
                 blockers = [k for k, v in areas.items() if k != name and not cells.isdisjoint(v)]
                 conflict_key = j['id']
@@ -1345,19 +1434,33 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
                         prefix = self.roads().approach(legs[0], stops, areas, name)
                         if prefix:
                             replacement = (*prefix, distance)
-                    if not replacement or p['battery_level'] < replacement[2] * 0.0005 + 0.2:
+                    if replacement:
+                        metrics = self.projected(name, j, replacement[0], replacement[2])
+                    if not replacement or p['battery_level'] < metrics[2] + 0.2:
                         reason = '等待清场 ' + ','.join(blockers)
+                        refusals[reason] += 1
                         if selected:
                             waits.setdefault(name, dict(blockers=blockers))
                         continue
                     legs, cells, distance = replacement
-                cost = distance + 10 * (1 - p['battery_level'])
+                proposal = self.bid(
+                    j, name, distance, metrics, p['battery_level'], legs[-1][-1][1] != j['goals'][-1]
+                )
+                bids.append(proposal)
+                cost = proposal['score']
                 if best is None or cost < best[0]:
                     best = cost, name, start, legs, cells, bool(blockers)
             if not best:
                 self.waiting[j['id']] = reason
+                self.reasons[j['id']] = dict(
+                    rank=self.priority_text[j['id']],
+                    excluded=dict(refusals),
+                    revision=self.policy_revision,
+                    mode=self.policy['mode'],
+                )
                 continue
             _, name, start, legs, cells, detoured = best
+            self.record_selection(j, name, bids, refusals)
             if not j.get('planned_ns'):
                 j['planned_ns'] = time.perf_counter_ns()
             if not legs:
@@ -1537,6 +1640,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
             for j in jobs:
                 if j['state'] == 'queued':
                     j['detail'] = self.waiting.get(j['id'], '等待派单')
+                    j['decision'] = self.reasons.get(j['id'])
                 elif j['state'] == 'holding' and j['id'] in self.waiting:
                     j['detail'] = self.waiting[j['id']]
             jobs.extend(
@@ -1588,6 +1692,7 @@ class RoboKitFleet(Commissioning, RoadOperations, Recovery, CargoOperations, Ord
                 energy_wait=self.energy_wait,
                 error=self.error,
                 cycles=self.cycles,
+                policy=self.policy_view(),
             )
 
     def health(self):

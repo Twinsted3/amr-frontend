@@ -630,6 +630,7 @@ if __name__ == '__main__':
     parser.add_argument('--wire-log', help='按连接记录独立模拟器收到和发出的完整帧，仅用于隔离协议复核')
     parser.add_argument('--drain', type=float, default=0.001)
     parser.add_argument('--start-low', action='store_true', help='每四车第三辆以低电启动')
+    parser.add_argument('--initial-soc', action='append', default=[], metavar='V1=0.35', help='首次启动时按车设置电量')
     parser.add_argument('--without', type=int, nargs='+', default=[], help='模拟未安装的接口编号')
     parser.add_argument('--omit', nargs='+', default=[], help='19301 省略字段，主动查询仍保留')
     parser.add_argument('--push-id', type=int, choices=(19301, 9301), default=19301)
@@ -644,6 +645,18 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.forget_history and not args.state_dir:
         parser.error('丢历史试验需指定控制器恢复目录')
+    levels = {}
+    for item in args.initial_soc:
+        name, sep, value = item.partition('=')
+        if (
+            not sep
+            or not re.fullmatch(r'V[1-9][0-9]{0,2}', name)
+            or name in levels
+            or not re.fullmatch(r'0\.\d{1,6}|1(?:\.0{1,6})?', value)
+            or not 0 < float(value) <= 1
+        ):
+            parser.error('初始电量应为不重复的 V1=0.35，取值大于 0 且不超过 1')
+        levels[name] = float(value)
     if not 0 < args.drain <= 0.004:
         parser.error('模拟每段耗电量无效')
     if not 1 <= args.count <= 100:
@@ -671,6 +684,8 @@ if __name__ == '__main__':
         peer.needs_location_confirmation = args.legacy_location
         if args.start_low and int(peer.identity['vehicle_id'][1:]) % 4 == 3:
             peer.soc = 0.18
+        if peer.identity['vehicle_id'] in levels:
+            peer.soc = levels[peer.identity['vehicle_id']]
         peer.drain = args.drain
         peer.audit = audit
         peer.charge_rate = args.charge_rate

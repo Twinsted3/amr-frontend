@@ -54,6 +54,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(['executing','paused'].includes(j.state)&&!empty.includes(j.kind)&&j.kind!=='chain')
       list.push('须核实作业与退出，不能直接撤销或改派');
     if(j.selection?.reason)list.push(j.selection.reason);
+    if(j.decision?.rank)list.push(j.decision.rank);
     return list.filter(Boolean).join(' · ')||'—';
   }
   function jobTable(rows,active) {
@@ -241,7 +242,15 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       if(!j)throw Error('未找到历史记录');
       $('rk-trace-title').textContent=id+' · '+(labels[j.state]||j.state);
       let html='<p>图版 #'+escape(j.map_id)+' · 修订 '+escape(j.revision??0)+' · '+escape(detail(j))+'</p>';
-      if(j.selection)html+='<p>选车依据 '+escape(j.selection.reason)+'</p>';
+      if(j.selection){
+        const pick=j.selection;
+        html+='<h3>选车依据 · 策略 #'+escape(pick.revision)+'</h3><p>'+escape(pick.basis.join('，'))+'</p>';
+        html+=table(['候选','行驶（m）','空驶（m）','预计剩余电量','专属排队单','代价'],
+          [pick.chosen,...pick.alternatives].map((v,i)=>tr([(i?'':'已选 ')+v.robot,v.distance_m,v.empty_m,
+            (v.predicted_soc*100).toFixed(1)+'%',v.queue,v.score])));
+        const excluded=Object.entries(pick.excluded).map(([why,n])=>why+' '+n+' 台').join('，');
+        if(excluded)html+='<p>已排除 '+escape(excluded)+'</p>';
+      }
       if(j.changes?.length)html+='<h3>任务变更</h3>'+table(['时间','操作','原车 / 目标','新车 / 目标','停车点'],
         j.changes.map(c=>tr([formatTime(c.at),titles[c.operation],(c.vehicle||c.before.robot||'自动')+' / '+c.before.target,
           (c.after.robot||'自动')+' / '+c.after.target,c.parked])));
@@ -302,6 +311,41 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     };
   }
   $('rk-road').onchange=()=>{if(getState())roads(getState(),!getState().motion);};
+  let policyVersion=null;
+  const coefficients=['travel','congestion','energy'];
+  function loadPolicy(){
+    const p=getState()?.policy;
+    if(!p)return;
+    policyVersion=p.revision;
+    $('rk-algorithm').value=p.settings.mode;
+    $('rk-age').value=p.settings.normal_wait_s;
+    for(const name of coefficients)$('rk-'+name).value=p.settings.weights[name];
+  }
+  $('rk-load-policy').onclick=loadPolicy;
+  $('rk-policy').onsubmit=async e=>{
+    e.preventDefault();
+    const s=getState();
+    if(!s||!policyVersion||s.policy.revision!==policyVersion)return result('策略已变化，请重新读取后再调整。');
+    const weights=Object.fromEntries(coefficients.map(name=>[name,$('rk-'+name).valueAsNumber]));
+    if(!Object.values(weights).some(x=>x>0))return result('权重不能全为 0');
+    if(!confirm('确认对后续派单应用新策略？'))return;
+    const data=await send('fleet/tasks',{operation:'policy',revision:policyVersion,confirm:true,
+      map_id:s.active_map_id,settings:{mode:$('rk-algorithm').value,weights,normal_wait_s:$('rk-age').valueAsNumber}});
+    if(data)loadPolicy();
+  };
+  function policy(s,blocked){
+    if(!policyVersion)loadPolicy();
+    const p=s.policy;
+    $('rk-policy-view').hidden=!p;
+    if(!p)return;
+    const stale=p.revision!==policyVersion;
+    const mode=$('rk-algorithm').querySelector('[value="'+p.settings.mode+'"]').textContent;
+    const summary=['distance','classic'].includes(p.settings.mode)?'按固定公式排序':
+      '当前行驶、拥堵、电量权重 '+coefficients.map(k=>Number(p.effective[k]).toFixed(2)).join(' / ');
+    $('rk-effective').textContent='生效策略 #'+p.revision+' · '+mode+' · '+summary+' · '+p.basis.join('，')+
+      (stale?' · 策略已变化，请重新读取':'')+(!p.editable?' · 未开放策略修改':'');
+    $('rk-save-policy').disabled=blocked||!p.editable||stale;
+  }
   return function render(s,pending) {
     inputState();
     const cars=Object.values(s.vehicles);
@@ -320,5 +364,6 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     for(const b of document.querySelectorAll('#rk-batch button:not(#rk-submit-batch)'))b.disabled=pending;
     for(const b of document.querySelectorAll('#rk-jobs button[data-act]'))b.disabled=blocked;
     roads(s,blocked);
+    policy(s,blocked);
   };
 }

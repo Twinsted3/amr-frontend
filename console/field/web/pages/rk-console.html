@@ -116,6 +116,18 @@
       </div></div>
     </section>
     <section class="panel rk-section"><h2>执行记录</h2><div id="rk-jobs"></div></section>
+    <details class="panel rk-section" id="rk-policy-view"><summary>派单策略与权重</summary>
+      <form class="rk-row" id="rk-policy">
+        <label>选车策略 <select id="rk-algorithm"><option value="adaptive">动态权重</option><option value="balanced">固定权重</option><option value="distance">最短距离</option><option value="classic">原距离与电量</option></select></label>
+        <label>等待提级（秒） <input id="rk-age" type="number" min="30" max="3600" required></label>
+        <label>行驶 <input id="rk-travel" type="number" min="0" max="10" step="any" required></label>
+        <label>拥堵 <input id="rk-congestion" type="number" min="0" max="10" step="any" required></label>
+        <label>电量 <input id="rk-energy" type="number" min="0" max="10" step="any" required></label>
+        <button class="primary" id="rk-save-policy">应用于待派单</button>
+        <button type="button" id="rk-load-policy">读取当前策略</button>
+      </form>
+      <p id="rk-effective"></p><p>动态权重以输入值为基础，随拥堵和低电比例变化。更改策略不撤回车端既有授权。</p>
+    </details>
     <details class="panel rk-section" id="rk-traffic"><summary>道路管制</summary>
       <div class="rk-row">
         <label>有向路线 <select id="rk-road"></select></label>
