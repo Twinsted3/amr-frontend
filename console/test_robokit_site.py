@@ -1285,6 +1285,30 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(self.peer.calls[6005], 2)
         self.assertFalse(self.peer.attached or self.peer.charging)
 
+    def test_equal_charge_need_reserves_the_only_reachable_plug_first(self):
+        from robokit_energy_matrix import plant
+
+        self.start(n=2, speed=15, auto=True)
+        self.mid = self.add(plant(2, 'scarce')[0])
+        self.site.apply(self.mid)
+        for i in (1, 2):
+            self.op('locate', f'V{i}', station=f'A{i}', map_id=self.mid)
+        wait(lambda: self.site.health()['eligible'] == 2)
+        with self.site.lock:
+            for station in self.peers:
+                with station.peer.lock:
+                    station.peer.charge_rate = 0.5
+                    station.peer.soc = 0.18
+            wait(lambda: all(u.observe()['battery_level'] == 0.18 for u in self.site.units.values()))
+        tasks = wait(lambda: self.site.snapshot()['tasks'])
+        # Allow asynchronous publication. A vehicle cannot finish, return and give up C0 in this window.
+        if len(tasks) < 2:
+            time.sleep(0.5)
+            tasks = self.site.snapshot()['tasks']
+        self.assertEqual({j['spec']['robot']: j['spec']['target'] for j in tasks}, {'V1': 'CP1', 'V2': 'C0'})
+        wait(lambda: all(j['state'] == 'succeeded' for j in self.site.snapshot()['tasks']))
+        self.assertTrue(all(peer.peer.calls[6005] == 2 for peer in self.peers))
+
     def test_single_charger_queue_lowest_first(self):
         self.start(n=2, speed=15, auto=True)
         doc = layout(2)

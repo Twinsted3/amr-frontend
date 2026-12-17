@@ -1385,6 +1385,7 @@ class RoboKitFleet(
         charge_orders = [j for j in pending if j['kind'] == 'charge']
         used = {j['spec']['target'] for j in charge_orders}
         requests = [j for j in charge_orders if not selected_vehicle(j) and not j.get('energy')]
+        candidates = []
         for name in sorted(idle, key=lambda n: (idle[n]['battery_level'], n)):
             p = idle[name]
             if (
@@ -1421,6 +1422,27 @@ class RoboKitFleet(
                     need = 'forecast'
             if not need:
                 continue
+            choices = []
+            reachable = False
+            for cp, out in self.roads().chargers:
+                if start not in self.reachable_sources(cp):
+                    continue
+                try:
+                    _, area, cost = self.route(start, [cp, out])
+                except ValueError:
+                    continue
+                if soc < 0.02 + cost * max(0.0005, self.performance[name].get('empty_soc_per_m', 0.0005)):
+                    continue
+                reachable = True
+                if cp in used or cp in self.controls['chargers'] or self.blocking(name, area, claims):
+                    continue
+                choices.append((cost, out != start, cp, out, area))
+            alternatives = len({cp for _, _, cp, _, _ in choices})
+            # Preserve the lower SOC priority. Only break ties by actual available plugs,
+            # counting multiple legal exits of a single plug once.
+            count = alternatives if self.policy['mode'] != 'classic' else 0
+            candidates.append((soc, count, name, start, need, reachable, choices))
+        for soc, _, name, start, need, reachable, initial in sorted(candidates):
             # Honour an existing unbound charge request when the same car can safely
             # service it. Do not reserve a second plug for an identical need.
             if requests and self.policy['mode'] != 'classic':
@@ -1446,21 +1468,12 @@ class RoboKitFleet(
                     self.energy_booking[order_id] = name
                     claims[name] = area
                     continue
-            choices = []
-            reachable = False
-            for cp, out in self.roads().chargers:
-                if start not in self.reachable_sources(cp):
-                    continue
-                try:
-                    _, area, cost = self.route(start, [cp, out])
-                except ValueError:
-                    continue
-                if soc < 0.02 + cost * max(0.0005, self.performance[name].get('empty_soc_per_m', 0.0005)):
-                    continue
-                reachable = True
-                if cp in used or cp in self.controls['chargers'] or self.blocking(name, area, claims):
-                    continue
-                choices.append((cost, out != start, cp, out, area))
+            # Earlier awards include entry AND departure. Recheck geometry and finite capacity.
+            choices = [
+                choice
+                for choice in initial
+                if choice[2] not in used and not self.blocking(name, choice[4], claims)
+            ]
             if not choices:
                 self.energy_wait[name] = '等待充电通道或桩位清场' if reachable else '无电量足够且可驶离的充电路径'
                 continue
@@ -1471,7 +1484,14 @@ class RoboKitFleet(
                 [dict(id='energy-' + uid(), robot=name, type='charge', target=cp, exit=out, priority=100)],
                 self.mid,
                 time.perf_counter_ns(),
-                energy=dict(reason=need, soc=soc, distance=cost),
+                energy=dict(
+                    reason=need,
+                    soc=soc,
+                    distance=cost,
+                    available=len({c[2] for c in initial}),
+                    considered=len({c[2] for c in choices}),
+                    policy=self.policy['mode'],
+                ),
             )
             planned = True
         return planned
