@@ -9,7 +9,7 @@ import threading
 import time
 
 from common.telemetry import now, invalid_constant, finite_float, normalize
-from field.robokit_lab import require, stationary, statuses, check_permits
+from field.robokit_evidence import load_matches, scan_state, require, stationary, statuses, check_permits
 from field.robokit_tcp import Connection
 from field.robokit_registry import Registry
 from field.site_operations import finite, valid_pose
@@ -115,6 +115,23 @@ def idle_queue(data):
     return all(code in (4, 5, 6) for code in statuses(data).values())
 
 
+# An omitted push field is not a negative reading. Only fill it from the
+# documented status channel, for this push, without copying arbitrary fields
+# (e.g. create_on or indicators belonging to another sensor) across messages.
+QUERY_FIELDS = {
+    1004: ('x', 'y', 'angle', 'confidence', 'current_station'),
+    1005: ('vx', 'vy', 'w', 'is_stop'),
+    1006: ('blocked',),
+    1007: ('battery_level', 'charging', 'manual_charge', 'auto_charge'),
+    1012: ('emergency', 'driver_emc', 'soft_emc'),
+    1021: ('reloc_status',),
+    1022: ('loadmap_status',),
+    1025: ('slam_status',),
+    1050: ('fatals', 'errors', 'warnings', 'notices'),
+    1300: ('current_map', 'current_map_md5'),
+}
+
+
 class Unit:
     def __init__(self, row, writable):
         self.row = row
@@ -125,6 +142,7 @@ class Unit:
         self.serial = threading.RLock()
         self.info = {}
         self.stamp = None
+        self.resolved = None
         self.error = ''
         self.verified = 0.0
         self.sample_guard = threading.RLock()
@@ -136,18 +154,38 @@ class Unit:
             return self._observe()
 
     def _observe(self):
-        p, _, count = self.wire.latest()
+        p, age, count = self.wire.latest()
         stamp = p.get('create_on')
         if self.stamp and self.stamp[1] == count:
             require(abs(time.time() - self.stamp[0]) < 0.95, '车辆推送已过期')
-            return p
-        require(isinstance(stamp, str) and p.get('vehicle_id') == self.name, '车号或时钟异常')
+            return self.resolved
+        require(p.get('vehicle_id') == self.name, '推送车号缺失或不符')
+        require(isinstance(stamp, str), '推送缺少 create_on，无法核验新鲜度')
+        require(type(p.get('ret_code', 0)) is int and not p.get('ret_code'), '推送错误码异常')
         parsed = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
         require(parsed.tzinfo is not None, '推送缺少时区')
         source = parsed.timestamp()
         require(abs(time.time() - source) < 0.95, '车辆推送已过期')
         require(not self.stamp or source > self.stamp[0], '车辆推送乱序或重复')
-        self.stamp = source, count
+        started = time.monotonic()
+        p = p.copy()
+        queries = []
+        for code, names in QUERY_FIELDS.items():
+            missing = [key for key in names if key not in p]
+            if missing:
+                live = self.wire.call(code)
+                queries.append(code)
+                p.update((key, live[key]) for key in missing if key in live)
+        for key, code in (('current_lock', 1060), ('fork', 1028), ('task_status_package', 1110)):
+            if key not in p:
+                live = self.wire.call(code)
+                queries.append(code)
+                p[key] = live.get(key, live) if code == 1110 else live
+        if queries:
+            require(age + time.monotonic() - started < 0.65 and abs(time.time() - source) < 0.95,
+                    '补查期间推送已过期')
+        self.queries = queries
+        self.stamp, self.resolved = (source, count), p
         return p
 
     def identify(self):
@@ -184,17 +222,19 @@ class Unit:
         if permit:
             check_permits(p)
             self.live_permits(p)
-            require(not p.get('slam_status'), '正在扫图')
+            require(scan_state(p) == 0, '正在扫图')
         return p
 
     def live_permits(self, p):
         # Independent reads immediately before a new execution. Stale pushes alone do not grant permission.
         observed = {}
         for kind in (1006, 1007, 1012, 1050):
-            observed.update(self.wire.call(kind))
+            live = self.wire.call(kind)
+            observed.update((key, live[key]) for key in QUERY_FIELDS[kind] if key in live)
         observed['fork'] = self.wire.call(1028)
         check_permits(observed)
         require(p.get('fork', {}).get('fork_auto_flag') is True, '货叉许可变化')
+        return observed
 
     def public(self, expected_token=None):
         result = dict(
@@ -215,6 +255,7 @@ class Unit:
                     and 0.8 <= p['confidence'] <= 1
                 ),
                 online=True,
+                status_queries=self.queries,
                 owned=self.owned(p.get('current_lock')),
                 station=p.get('current_station'),
                 map=p.get('current_map'),
@@ -355,6 +396,22 @@ class Commissioning(Registry):
                 and valid_pose([p.get(k) for k in ('x', 'y', 'angle')]),
                 '定位未确认',
             )
+
+    def verify_active(self, u):
+        """A newly connected controller may reuse a vehicle name and the same map name."""
+        identity = u.identify()
+        loaded = u.wire.call(1300)
+        for data in (identity, loaded):
+            require(data.get('current_map', self.geometry['name']) == self.geometry['name']
+                    and data.get('current_map_md5', self.tokens[u.name]) == self.tokens[u.name],
+                    '身份和载图回读冲突')
+        loc = u.wire.call(1021).get('reloc_status')
+        status = u.wire.call(1022).get('loadmap_status')
+        require(loaded.get('current_map') == self.geometry['name']
+                and loaded.get('current_map_md5') == self.tokens[u.name]
+                and type(loc) is int and loc == 1 and type(status) is int and status == 1,
+                '控制器载图或定位已变化')
+        require(u.owned(u.wire.call(1060)), '失去控制权')
 
     def vehicles(self):
         # The configured catalog has a fixed order bound to this database. Never
@@ -600,7 +657,7 @@ class Commissioning(Registry):
                 p = u.guard(permit=False)
                 observed = call(1025).get('slam_status')
                 require(
-                    type(observed) is int and observed in (0, 1, 2) and p.get('slam_status') == observed,
+                    type(observed) is int and observed in (0, 1, 2) and scan_state(p) == observed,
                     '等待扫图查询和推送一致',
                 )
                 if observed:
@@ -613,8 +670,8 @@ class Commissioning(Registry):
                     second = call(1025, {'return_resultmap': True})
                     require(
                         again['create_on'] != p['create_on']
-                        and again.get('slam_status') == 0
-                        and second.get('slam_status') == 0
+                        and scan_state(again) == 0
+                        and scan_state(second) == 0
                         and not second.get('resultmap'),
                         '控制器有待核结果或状态不稳定，保留原请求',
                     )
@@ -630,20 +687,20 @@ class Commissioning(Registry):
                 u.live_permits(p)
                 if op == 'scan':
                     require(
-                        not self.scan and not self.pending and call(1025).get('slam_status') == 0, '扫图或切图未决'
+                        not self.scan and not self.pending and scan_state(call(1025)) == 0, '扫图或切图未决'
                     )
                     self.scan = {'vehicle': name, 'state': 'starting'}
                     self.persist(rk_scan=self.scan)
                     self.event(name, op)
                     preview = self.cfg.get('scan_preview', self.lab)
                     call(6100, {'slam_type': 2 if preview else 1, 'real_time': preview})
-                    require(call(1025).get('slam_status') in (1, 2), '等待控制器确认扫图')
+                    require(scan_state(call(1025)) in (1, 2), '等待控制器确认扫图')
                     self.scan['state'] = 'scanning'
                 elif op == 'finish':
                     require(
                         self.scan
                         and self.scan['state'] in ('starting', 'scanning')
-                        and call(1025).get('slam_status') in (1, 2),
+                        and scan_state(call(1025)) in (1, 2),
                         '请核对当前扫图状态',
                     )
                     self.scan['state'] = 'building'
@@ -655,7 +712,7 @@ class Commissioning(Registry):
                     for _ in range(20):
                         reply = call(1025, {'return_resultmap': True})
                         raw = reply.get('resultmap')
-                        if reply.get('slam_status') == 0 and raw:
+                        if scan_state(reply) == 0 and raw:
                             doc = decode(raw) if isinstance(raw, str) else raw
                             item = self.dispatch.add_map(
                                 doc, allow_empty=True, warehouse=self.cfg['warehouse']
@@ -676,11 +733,11 @@ class Commissioning(Registry):
                 if self.scan:
                     require(
                         self.scan == dict(vehicle=name, state='scanning')
-                        and call(1025).get('slam_status') in (1, 2),
+                        and scan_state(call(1025)) in (1, 2),
                         '扫图未确认，禁止点动',
                     )
                 else:
-                    require(call(1025).get('slam_status') == 0, '存在未知扫图')
+                    require(scan_state(call(1025)) == 0, '存在未知扫图')
                 key = body.get('direction')
                 moves = {
                     'forward': (0.1, 0.0),
@@ -752,7 +809,7 @@ class Commissioning(Registry):
                     height = round(current + (0.05 if op == 'raise' else -0.05), 3)
                 require(self.lab and self.motion and finite(height) and 0.085 <= height <= 1.6, '仅模拟车支持限定高度')
                 p = u.guard()
-                require(p['fork'].get('fork_pressure_actual') == 0, '调试只允许空载')
+                require(load_matches(p.get('fork')) and load_matches(call(1028)), '调试只允许已确认空载')
                 self.fork_request = dict(vehicle=name, height=height)
                 self.fork_sample = None
                 self.persist(rk_fork=self.fork_request)

@@ -13,7 +13,7 @@ import uuid
 
 from field.operations import TASK_ID
 from field.robokit_roads import Roads
-from field.robokit_lab import check_route, check_permits, stationary, statuses, require
+from field.robokit_evidence import load_matches, scan_state, check_route, check_permits, stationary, statuses, require
 from field.robokit_site import Commissioning, idle_queue, finite, now
 from common.maps import shortest_edges
 
@@ -418,7 +418,7 @@ class RoboKitFleet(Commissioning):
                 p = u.guard()
                 self.verify_map(u, p)
                 require(
-                    self.at(p, j['spec']['target']) and p['fork'].get('fork_pressure_actual') == 0,
+                    self.at(p, j['spec']['target']) and load_matches(p.get('fork')),
                     '尚未核实空载及人工工位停靠',
                 )
                 self.save(
@@ -573,12 +573,11 @@ class RoboKitFleet(Commissioning):
                     require(p.get('charging') is False and p.get('auto_charge') is True, '离桩状态未核实')
                     check_permits(dict(p, auto_charge=False))
                 self.verify_map(u, p)
-                if not j['leg']:
-                    require(
-                        p.get('fork', {}).get('fork_pressure_actual') == 0
-                        and u.wire.call(1028).get('fork_pressure_actual') == 0,
-                        '首段出发前未核实空载',
-                    )
+                loaded = j['kind'] == 'transport' and 0 < j['leg'] <= len(j['legs']) - 2
+                require(
+                    load_matches(p.get('fork'), loaded) and load_matches(u.wire.call(1028), loaded),
+                    '出发前未核实带货' if loaded else '出发前未核实空载',
+                )
                 start = j['segments'][0]['source_id']
                 require(self.at(p, start), '发送前起点已变化')
                 current = u.wire.call(1004)
@@ -588,15 +587,7 @@ class RoboKitFleet(Commissioning):
                     and current['confidence'] >= 0.8,
                     '主动查询起点或定位不符',
                 )
-                if not self.lab:
-                    loaded = u.wire.call(1300)
-                    require(
-                        loaded.get('current_map') == self.geometry['name']
-                        and loaded.get('current_map_md5') == self.tokens[u.name]
-                        and u.wire.call(1021).get('reloc_status') == 1
-                        and u.wire.call(1022).get('loadmap_status') == 1,
-                        '控制器载图或定位已变化',
-                    )
+                self.verify_active(u)
                 require(not self.stop.is_set() and not self.error, '服务已冻结')
                 if not j.get('output_ns'):
                     j['checked_ns'] = time.perf_counter_ns()
@@ -612,6 +603,8 @@ class RoboKitFleet(Commissioning):
                     and self.at(latest, start)
                     and stationary(latest)
                     and idle_queue(latest)
+                    and scan_state(latest) == 0
+                    and load_matches(latest.get('fork'), loaded)
                     and not self.stop.is_set()
                     and not self.error,
                     '发送前状态已变化',
@@ -748,7 +741,7 @@ class RoboKitFleet(Commissioning):
                 self.save(j, state, progress=states)
             return
         require(stationary(p) and stationary(u.wire.call(1005)), '等待停车反馈')
-        require(u.owned(u.wire.call(1060)), '失去控制权')
+        self.verify_active(u)
         position = u.wire.call(1004)
         require(
             math.dist([p['x'], p['y']], [position['x'], position['y']]) < 0.08
@@ -758,6 +751,8 @@ class RoboKitFleet(Commissioning):
         if self.stops.setdefault(j['id'], p['create_on']) == p['create_on']:
             return
         self.stops.pop(j['id'], None)
+        if j['kind'] != 'transport':
+            require(load_matches(p.get('fork')) and load_matches(u.wire.call(1028)), '终态未核实空载')
         if not all(v == 4 for v in states):
             if (
                 self.lab
@@ -776,11 +771,11 @@ class RoboKitFleet(Commissioning):
                     and self.at(p, parked)
                     and parked != j['goals'][0]
                     and idle_queue(p)
-                    and p.get('fork', {}).get('fork_pressure_actual') == 0,
+                    and load_matches(p.get('fork')),
                     '故障转派需要确认空载、原车停靠与队列退役',
                 )
                 u.guard(permit=False)
-                require(u.wire.call(1028).get('fork_pressure_actual') == 0, '转派前载态发生变化')
+                require(load_matches(u.wire.call(1028)), '转派前载态发生变化')
                 history = j.setdefault('retired', [])
                 history.append(
                     dict(
@@ -810,7 +805,7 @@ class RoboKitFleet(Commissioning):
                 require(
                     finite(f.get('fork_height'))
                     and abs(f['fork_height'] - target) < 0.005
-                    and f.get('fork_pressure_actual') == 0,
+                    and load_matches(f),
                     '等待空载任务链叉高核对',
                 )
         if j['kind'] == 'transport':
@@ -849,8 +844,8 @@ class RoboKitFleet(Commissioning):
                 and j['kind'] == 'move'
                 and j['clearance'] == end
                 and idle_queue(p)
-                and p['fork'].get('fork_pressure_actual') == 0
-                and u.wire.call(1028).get('fork_pressure_actual') == 0,
+                and load_matches(p.get('fork'))
+                and load_matches(u.wire.call(1028)),
                 '段间清场未确认',
             )
             j['cleared_ns'] = time.perf_counter_ns()
@@ -924,7 +919,7 @@ class RoboKitFleet(Commissioning):
                 cells = zone([(p['x'], p['y'])])
                 try:
                     check_permits(p)
-                    require(not p.get('slam_status') and p['fork'].get('fork_pressure_actual') == 0, '未核实空载')
+                    require(scan_state(p) == 0 and load_matches(p.get('fork')), '未核实空载')
                     if self.roster[name]['enabled']:
                         idle[name] = p
                 except ValueError:
@@ -944,7 +939,7 @@ class RoboKitFleet(Commissioning):
             and self.at(p, j['gate'])
             and stationary(p)
             and idle_queue(p)
-            and p['fork'].get('fork_pressure_actual') == 0,
+            and load_matches(p.get('fork')),
             '等待线停车、空载或授权未核实',
         )
         require(
@@ -960,7 +955,7 @@ class RoboKitFleet(Commissioning):
         self.holding_pose(j, u, p)
         require(
             self.at(u.wire.call(1004), j['gate'])
-            and u.wire.call(1028).get('fork_pressure_actual') == 0
+            and load_matches(u.wire.call(1028))
             and all(k == 4 for k in self.read_segments(u, j, p)),
             '等待线车辆任务状态不一致',
         )

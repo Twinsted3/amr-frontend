@@ -20,6 +20,14 @@ from robokit_trial import roster, layout, wait
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_unknown_foreign_status_does_not_mean_idle(self):
+        segments = [dict(task_id='ours', source_id='A', id='B')]
+        for code in (0, 7, 404):
+            with self.subTest(code=code):
+                state = dict(task_status_list=[dict(task_id='ours', status=4),
+                                               dict(task_id='other', status=code)])
+                self.assertFalse(check_route(state, segments, [4]))
+
     def test_order_and_current_path(self):
         segments = [dict(task_id=str(i), source_id=a, id=b) for i, (a, b) in enumerate(zip('AMN', 'MNC'))]
         rows = [dict(task_id=str(i), status=code) for i, code in enumerate((2, 1, 1))]
@@ -346,6 +354,75 @@ class SiteTests(unittest.TestCase):
         self.task('queued')
         time.sleep(0.3)
         self.assertEqual(self.peer.calls[3066], 0)
+
+    def test_device_substitution_at_completion_keeps_grant(self):
+        self.start(speed=5)
+        self.provision()
+        self.submit(dict(id='test', target='B1'))
+        grant = self.task('executing')['grant']
+        self.peer.identity['id'] = 'replacement'
+        wait(lambda: self.peer.station == 'B1')
+        time.sleep(0.45)
+        task = self.site.snapshot()['tasks'][0]
+        self.assertEqual(task['state'], 'unknown')
+        self.assertIn('身份', task['detail'])
+        self.peer.identity['id'] = 'DEV-1'
+        self.assertEqual(self.task('succeeded')['grant'], grant)
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_missing_load_is_not_zero_and_missing_scan_is_not_idle(self):
+        self.start()
+        self.provision()
+        self.peer.fork['fork_pressure_actual'] = False
+        time.sleep(0.25)
+        self.assertFalse(self.site.health()['dispatch_ready'])
+        with self.assertRaises(ValueError):
+            self.op('fork', height=0.24)
+        self.assertFalse(self.peer.calls[6040])
+        self.peer.fork['fork_pressure_actual'] = 0.0
+        push, status = self.peer.push, self.peer.status
+
+        def omitted():
+            state = push()
+            del state['slam_status']
+            return state
+
+        self.peer.push = omitted
+        self.peer.status = lambda: {**status(), 1025: {}}
+        time.sleep(0.25)
+        self.submit(dict(id='test', target='B1'))
+        time.sleep(0.6)
+        self.assertFalse(self.peer.calls[3066])
+
+    def test_sparse_push_fills_only_from_current_sensor_queries(self):
+        self.start()
+        self.provision()
+        push = self.peer.push
+        omitted = {'blocked', 'manual_charge', 'current_lock', 'soft_emc', 'warnings', 'slam_status'}
+        self.peer.push = lambda: {k: v for k, v in push().items() if k not in omitted}
+        wait(lambda: set(self.site.snapshot()['vehicle']['status_queries']) == {1006, 1007, 1012, 1025, 1050, 1060})
+        self.peer.blocked = True
+        wait(lambda: not self.site.health()['dispatch_ready'])
+        self.submit(dict(id='test', target='B1'))
+        time.sleep(0.3)
+        self.assertFalse(self.peer.calls[3066])
+        self.peer.blocked = False
+        self.task('succeeded')
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_clock_and_identity_faults_prevent_control(self):
+        self.start()
+        push = self.peer.push
+        for override in ({'create_on': None}, {'create_on': '2001-01-01T00:00:00Z'},
+                         {'vehicle_id': 'V2'}, {'ret_code': 40020}):
+            self.peer.push = lambda: dict(push(), **override)
+            time.sleep(0.22)
+            self.assertFalse(self.site.snapshot()['vehicle']['online'])
+            with self.assertRaises(ValueError):
+                self.op('jog', direction='forward')
+        self.assertFalse(self.peer.calls[2010])
+        self.peer.push = push
+        wait(lambda: self.site.health()['online'] == 1)
 
     def test_curve_is_followed(self):
         self.start(speed=4)

@@ -6,7 +6,7 @@ from contextlib import closing
 import struct
 
 from common.telemetry import now
-from field.robokit_lab import require, stationary
+from field.robokit_evidence import load_matches, scan_state, require, stationary
 
 
 class Registry:
@@ -94,7 +94,7 @@ class Registry:
                     p = unit.guard()
                     self.verify_map(unit, p)
                     require(
-                        p.get('fork', {}).get('fork_pressure_actual') == 0
+                        load_matches(p.get('fork'))
                         and p.get('current_station') in self.geometry['stations']
                         and self.at(p, p['current_station']),
                         '请先确认空载及停靠位置',
@@ -142,7 +142,7 @@ class Registry:
             require(self.scan.get('vehicle') == name and self.scan.get('state') == 'scanning', '没有正在进行的本车扫图')
             u = self.units[name]
             p = u.observe()
-            require(u.owned(p.get('current_lock')) and p.get('slam_status') in (1, 2), '扫图或控制权未确认')
+            require(u.owned(p.get('current_lock')) and scan_state(p) in (1, 2), '扫图或控制权未确认')
             row = u.row
             scan = self.scan
         try:

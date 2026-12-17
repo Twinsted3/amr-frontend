@@ -1,7 +1,7 @@
 """Routing on the active SMAP. Occupancy is reconstructed only from persisted, granted edges."""
 import heapq
 import math
-from field.robokit_lab import require
+from field.robokit_evidence import require
 
 
 class Roads:
