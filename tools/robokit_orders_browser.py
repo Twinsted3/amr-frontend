@@ -266,6 +266,46 @@ class FleetPage:
         assert loads == [('V1', 1001), ('V1', 1002) if multiple else ('V2', 1001)]
         self.trace('pair')
 
+    def ordinary_docks(self):
+        from robokit_workcell_trial import docks
+        from robokit_scenarios import commission
+        from robokit_workcell_queue import monitor, verify
+
+        t = self.test
+        commission(t, docks(competition=True), dict(V1='A1', V2='Z'))
+        page = self.page
+        page.goto(t.url + '/tasks')
+        page.locator('#cas-task-new').click()
+        page.locator('[name=taskType]').select_option('transport')
+        page.locator('[name=pathName]').fill('ordinary-docks')
+        for name, value in [
+            ('startStation', 'P'),
+            ('endStation', 'D'),
+            ('startOperation', 'pickup'),
+            ('endOperation', 'dropoff'),
+            ('endPoint', 'F'),
+        ]:
+            page.locator('[name=' + name + ']').select_option(value)
+        for name in ('startHeight', 'endHeight', 'runHeight'):
+            page.locator('[name=' + name + ']').fill('')
+        self.capture('ordinary-form')
+        page.locator('#cas-task-save').click()
+        row = page.locator('tbody tr').filter(has_text='ordinary-docks')
+        row.locator('[data-cas-action=execute]').click()
+        order = wait(lambda: next((j for j in t.state()['tasks'] if j['kind'] == 'transport'), None))
+        assert (
+            abs(order['spec']['work']['lift'] - 0.42) < 1e-6
+            and abs(order['spec']['work']['down'] - 0.13) < 1e-6
+        )
+        self.capture('ordinary-authorized')
+        transition = monitor(t, order['id'], False)
+        expect(row).to_contain_text('已完成')
+        self.capture('ordinary-end')
+        audit = dict(**verify(t), transition=transition)
+        (t.folder / 'transition.json').write_text(json.dumps(audit, indent=2), encoding='utf8')
+        self.open()
+        self.trace(order['id'])
+
     def docks(self):
         from robokit_workcell_trial import docks
         from robokit_scenarios import commission
@@ -330,7 +370,7 @@ class FleetPage:
 
 
 def run(folder, name, index, browser):
-    team = name in ('transfer', 'retry', 'multiple', 'reroute', 'queue', 'policy')
+    team = name in ('transfer', 'retry', 'multiple', 'reroute', 'queue', 'policy', 'ordinary')
     t = Orders(folder / name, 2 if team else 1, 30004 + index * 200, 18610 + index)
     t.speed = 3 if name in ('cut', 'reroute') else 12
     if name == 'policy':
@@ -357,6 +397,8 @@ def run(folder, name, index, browser):
                 app.queue()
             elif name == 'docks':
                 app.docks()
+            elif name == 'ordinary':
+                app.ordinary_docks()
             elif name == 'policy':
                 app.policy()
             elif name == 'reroute':
@@ -393,6 +435,7 @@ if __name__ == '__main__':
         'cut',
         'policy',
         'docks',
+        'ordinary',
     ]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)

@@ -9,7 +9,7 @@ from robokit_scenarios import Plan, commission
 from robokit_trial import Trial, wait, roster
 
 
-def docks(*, detailed=False, payload=600.0, timeout=60.0, service=0.6):
+def docks(*, detailed=False, payload=600.0, timeout=60.0, service=0.6, competition=False):
     p = Plan('high-bays')
     p.point('A1', 0, 0)
     p.point('C', 0, 10)
@@ -44,11 +44,20 @@ def docks(*, detailed=False, payload=600.0, timeout=60.0, service=0.6):
         p.points['B']['ignoreDir'] = False
         p.points['D']['workcell']['maneuver'] = ['B', 'A2']
         p.link('C', 'A2', one_way=True)
+    if competition:
+        p.point('Z', -10, -10)
+        p.point('G', 30, 10)
+        p.link('Z', 'A1', one_way=True)
+        p.link('F', 'G', one_way=True)
     for c in p.edges:
         a, b = c['startPos']['pos'], c['endPos']['pos']
         for i in (1, 2):
             c['controlPos' + str(i)] = {k: a[k] + i * (b[k] - a[k]) / 3 for k in ('x', 'y')}
         c['drive_reverse'] = bool(c['property'][0]['int32Value'])
+        if c['instanceName'] == 'Z-A1':
+            c.update(
+                className='BezierPath', controlPos1=dict(x=-10.0, y=-4.0), controlPos2=dict(x=-4.0, y=0.0)
+            )
     return p.document()
 
 
