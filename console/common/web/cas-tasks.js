@@ -237,7 +237,7 @@
       if(operation==='pause'&&row.state==='executing'||operation==='resume'&&row.state==='paused')return '';
       if(operation==='cancel'&&!row.exchange?.released_ns&&!row.cut&&(['queued','holding'].includes(row.state)||
            ['executing','paused'].includes(row.state)&&['move','standby','return','chain'].includes(row.kind)&&
-           row.segments?.at(-1)?.operation!=='ForkHeight')) return '';
+           !['ForkHeight','ForkForward'].includes(row.segments?.at(-1)?.operation))) return '';
       return '当前状态不允许该操作';
     }
     if (row.bucket === 'path' || row.bucket === 'chain') {

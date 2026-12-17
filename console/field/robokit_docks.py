@@ -71,6 +71,8 @@ class ProfiledDocks:
                 require('pallet' not in spec, '指定托盘时取卸双方必须登记工位')
                 continue
             require(profile.kind in ('transfer', stage), '工位工艺方向不允许该操作')
+            if stage == 'pickup' and spec.get('recfile'):
+                require(profile.recognition, '指定识别文件与当前工位识别配置冲突')
             if profile.recognition and stage == 'pickup':
                 j['needs_recognition'] = True
             for path in profile.paths:
@@ -111,6 +113,12 @@ class ProfiledDocks:
         )
 
     def planned_route(self, start, j):
+        if j['kind'] == 'chain' and any(
+            'fork_dist' in opt for opt in j['spec'].get('work', {}).get('options', [])
+        ):
+            from field.robokit_forks import actuated_route
+
+            return actuated_route(self, start, j)
         if not j.get('dock_heights'):
             legs, cells, cost = self.route(start, j['goals'])
             self.workcell_entry(j, legs)

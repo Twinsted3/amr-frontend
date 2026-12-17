@@ -27,7 +27,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       cars.some(c=>c.interfaces?.includes('routes'))&&j.progress.slice(0,-1).some(v=>v===1||v===3);
     if(['executing','paused'].includes(j.state)){
       op.push(j.state==='paused'?'resume':'pause');
-      if((moving||j.kind==='chain')&&!j.cut&&j.segments?.at(-1)?.operation!=='ForkHeight')op.push('cancel');
+      if((moving||j.kind==='chain')&&!j.cut&&!['ForkHeight','ForkForward'].includes(j.segments?.at(-1)?.operation))op.push('cancel');
     }
     if(j.state==='paused'&&cars[0]?.soft&&allows('reset')&&allows('redispatch'))op.push('reset_paused');
     const held=getState().road_holds?.[j.vehicle]?.job===j.id;
@@ -95,6 +95,9 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     $('rk-wait').disabled=!wait;
     $('rk-cargo').hidden=$('rk-pick-label').hidden=!cargo;
     $('rk-mass').disabled=!cargo;
+    const modelFile=cargo&&Object.values(s.vehicles).some(v=>v.features?.includes('pallet_recognition')&&
+      v.interfaces?.includes('resources'));
+    $('rk-recfile').disabled=$('rk-recfile-label').hidden=!modelFile;
     $('rk-pairs').hidden=!more;
     $('rk-transfer-point').hidden=!handover;
     $('rk-tag').disabled=!handover;
@@ -121,6 +124,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       order.pickup=$('rk-pick').value;
       if($('rk-mass').value)order.weight_kg=$('rk-mass').valueAsNumber;
       if($('rk-pallet').value)order.pallet=$('rk-pallet').value;
+      if(!$('rk-recfile').disabled&&$('rk-recfile').value.trim())order.recfile=$('rk-recfile').value.trim();
       if($('rk-transfer').value==='more'){
         order.additional=$('rk-extra').value.trim().split('/').map(value=>{
           const pair=value.split(/[,，]/).map(s=>s.trim());

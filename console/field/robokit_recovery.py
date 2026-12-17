@@ -47,8 +47,8 @@ class Recovery:
             '继续前主动定位与推送不一致',
         )
         loaded = needs_load(j)
-        if loaded and j.get('custody'):
-            require(j['custody'].get('holder') == u.name, '保留原授权，带货归属不符')
+        if loaded:
+            require(j.get('custody', {}).get('holder') == u.name, '保留原授权，带货归属不符')
         actual = u.wire.call(1028)
         for sample in (p.get('fork'), actual):
             require(
@@ -281,6 +281,7 @@ class Recovery:
         return {'id': body['new_id'], 'redo_of': link}
 
     def reset_paused(self, j, body):
+        from field import robokit_forks as forks
         from field.robokit_evidence import check_permits
         from field.robokit_cargo import needs_load
 
@@ -304,7 +305,8 @@ class Recovery:
                 self.verify_map(u, p)
                 self.verify_active(u)
                 self.verify_roads(u)
-                live = u.live_permits(p, reset=True)
+                live = u.live_permits(p, reset=True, reach=forks.pause_limit(j), paused=True)
+                forks.verify_pause(self, j, u, p)
                 check_permits(dict(p, soft_emc=False))
                 require(
                     stationary(p) and stationary(u.wire.call(1005)) and 3 in self.read_segments(u, j, p),
@@ -327,6 +329,7 @@ class Recovery:
             fresh = inspect()
             require(
                 first['create_on'] != fresh['create_on']
+                and abs(forks.verify_pause(self, j, u, first) - forks.verify_pause(self, j, u, fresh)) < 0.002
                 and abs(first['fork']['fork_height'] - fresh['fork']['fork_height']) < 0.005,
                 '未取得两次独立的停稳反馈',
             )

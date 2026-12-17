@@ -41,6 +41,8 @@ def cargo_leg(j, segments):
         segments[-1].update(operation='ForkLoad', start_height=down, end_height=lift)
         if dock.get('recognize'):
             segments[-1]['recognize'] = True
+        if j['spec'].get('recfile'):
+            segments[-1].update(recognize=True, recfile=j['spec']['recfile'])
         j['custody'] = dict(
             state='pickup_pending',
             station=j['goals'][j['leg']],
@@ -184,6 +186,21 @@ class CargoOperations(ProfiledDocks):
         return seq
 
     def cargo_before(self, j, u):
+        resource = j['spec'].get('recfile')
+        if resource and (j['leg'] == 0 or phases(j)[j['leg']] == 'pickup'):
+            data = u.wire.call(1798, {'type': 'users', 'path': 'shelf'})
+            entries = data.get('entries')
+            require(
+                data.get('type') == 'users'
+                and data.get('path') == 'shelf'
+                and isinstance(entries, list)
+                and sum(
+                    isinstance(e, dict) and e.get('name') == resource[6:] and e.get('is_directory') is False
+                    for e in entries
+                )
+                == 1,
+                '车端货架识别文件不存在或未唯一确认',
+            )
         if j.get('dock_steps') and needs_load(j):
             mass = u.wire.call(1028).get('fork_pressure_actual')
             require(finite(mass) and 0 < mass <= dock_step(j)['payload'], '实测载荷不符合工位限制')
@@ -252,6 +269,8 @@ class CargoOperations(ProfiledDocks):
                 clearance_checked=dock['motion'] == 'egress',
             )
         transfer = j.get('exchange')
+        if stage == 'pickup' and j['spec'].get('recfile'):
+            evidence.update(recognition_requested=True, recfile=j['spec']['recfile'])
         if transfer:
             tags = u.wire.call(1015).get('rfids')
             evidence.update(tag=transfer['tag'], observed=tags)

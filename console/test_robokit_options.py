@@ -42,12 +42,41 @@ class OptionsTest(unittest.TestCase):
                 dict(push_id=9301),
                 dict(max_height=9.5),
                 dict(capacity_kg=True),
+                dict(reach_limit_m=0.2),
                 dict(host='127.0.0.1'),
             ]:
                 with self.assertRaises(ValueError):
                     parse(dict(row, **extra))
             with self.assertRaises(ValueError):
                 capabilities(dict(row, base=24004), 'loopback')
+
+    def test_reach_requires_explicit_profile_and_consistent_feedback(self):
+        from field.robokit_forks import verify_reach, fork_attributes
+
+        base = dict(id='V1', device='sim', model='test', host='127.0.0.1', base=25004, version=2)
+        for limit in (True, None, 0, 1, float('inf'), -0.1, 0.009):
+            with self.assertRaises(ValueError):
+                capabilities(dict(base, reach_limit_m=limit), 'loopback')
+        with self.assertRaises(ValueError):
+            capabilities(dict(base, reach_limit_m=0.12, features=['chain_options']), 'loopback')
+        fixed = capabilities(base, 'loopback')
+        movable = capabilities(dict(base, reach_limit_m=0.16), 'loopback')
+        verify_reach(fixed, {})
+        operational = dict(forward_val=0.15, forward_in_place=True)
+        verify_reach(movable, operational, 0.15)
+        for bad in (
+            {},
+            dict(operational, forward_in_place=1),
+            dict(operational, forward_in_place=False),
+            dict(operational, forward_val=True),
+            dict(operational, forward_val=0.1),
+        ):
+            with self.assertRaises(ValueError):
+                verify_reach(movable, bad, 0.15)
+        with self.assertRaises(ValueError):
+            verify_reach(fixed, operational)
+        with self.assertRaises(ValueError):
+            fork_attributes(dict(operation='ForkForward', fork_dist=True))
 
     def test_firmware_and_resource_boundaries(self):
         self.assertEqual(firmware('v3.4.7.1002'), (3, 4, 7, 1002))

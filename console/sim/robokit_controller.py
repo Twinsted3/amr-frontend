@@ -75,6 +75,7 @@ class Controller(Motion, Vehicle):
         self.tracks = {}
         self.docks = {}
         self.pallet_recognition = True
+        self.reach_limit = 0.0
         self.track = deque()
         self.operations = []
         self.load = False
@@ -253,6 +254,8 @@ class Controller(Motion, Vehicle):
         ):
             return {'ret_code': 40001}
         start, seen, loaded = self.station, set(), self.load
+        previous = self.commands.get(self.finished, {})
+        at_reach = self.fork.get('forward_val') != 0 or self.fork.get('forward_in_place') is not True
         nodes = [start] + [m.get('id') if isinstance(m, dict) else None for m in moves]
         if not all(isinstance(key, str) for key in nodes):
             return {'ret_code': 40001}
@@ -304,9 +307,43 @@ class Controller(Motion, Vehicle):
                 'start_height',
                 'end_height',
                 'recognize',
+                'recfile',
+                'fork_dist',
             }:
                 return {'ret_code': 40001}
             target, uid = m.get('id'), m.get('task_id')
+            if 'fork_dist' in m or m.get('operation') == 'ForkForward' or at_reach:
+                dist = m.get('fork_dist')
+                if not (
+                    len(moves) == 1
+                    and not loaded
+                    and self.reach_limit
+                    and number(dist)
+                    and 0 <= dist <= self.reach_limit
+                    and m.get('operation') == 'ForkForward'
+                    and isinstance(uid, str)
+                    and uid
+                    and uid not in self.history
+                    and not {'start_height', 'end_height', 'fork_mid_height', 'recognize'}.intersection(m)
+                ):
+                    return {'ret_code': 40001}
+                if at_reach:
+                    if not (
+                        set(m) == {'source_id', 'id', 'task_id', 'operation', 'fork_dist'}
+                        and self.fork['forward_in_place'] is True
+                        and self.fork['forward_val'] > 0
+                        and dist == 0
+                        and m['source_id'] == target == 'SELF_POSITION'
+                        and self.station
+                        and previous.get('id') == self.station
+                        and previous.get('operation') == 'ForkForward'
+                        and previous.get('fork_dist') == self.fork['forward_val']
+                        and self.history.get(self.finished) == 4
+                    ):
+                        return {'ret_code': 40001}
+                    continue
+                if dist < 0.01 or self.types.get(target) != 'LocationMark':
+                    return {'ret_code': 40001}
             if (
                 not isinstance(uid, str)
                 or not uid
@@ -329,6 +366,14 @@ class Controller(Motion, Vehicle):
                 or not self.pallet_recognition
             ):
                 return {'ret_code': 40001}
+            if 'recfile' in m and not (
+                m.get('recognize') is True
+                and isinstance(m['recfile'], str)
+                and m['recfile'].startswith('shelf/')
+                and m['recfile'].endswith('.shelf')
+                and m['recfile'] in self.equipment.resources
+            ):
+                return {'ret_code': 40001}
             if any(
                 k in m and (not number(m[k]) or not 0.085 <= m[k] <= 1.6)
                 for k in ('fork_mid_height', 'start_height', 'end_height')
@@ -337,15 +382,20 @@ class Controller(Motion, Vehicle):
             if any(k in m for k in ('start_height', 'end_height')) and m.get('operation') not in (
                 'ForkLoad',
                 'ForkUnload',
+                'ForkHeight',
             ):
                 return {'ret_code': 40001}
-            if height and (loaded or 'fork_mid_height' not in m or self.types[target] != 'LocationMark'):
+            if height and (
+                loaded
+                or not {'fork_mid_height', 'end_height'}.intersection(m)
+                or self.types[target] != 'LocationMark'
+            ):
                 return {'ret_code': 40001}
             if 'fork_mid_height' in m and (
                 not (loaded or height) or not 0.085 <= m['fork_mid_height'] <= 1.6
             ):
                 return {'ret_code': 40001}
-            if m.get('operation', 'Wait') not in ('Wait', 'ForkHeight'):
+            if m.get('operation', 'Wait') not in ('Wait', 'ForkHeight', 'ForkForward'):
                 if (
                     self.types[target] != 'ActionPoint'
                     or m is not moves[-1]
@@ -752,6 +802,7 @@ if __name__ == '__main__':
             'no-pressure',
             'lose-suffix',
             'bin-offline',
+            'reach-stuck',
         ],
         default=[],
         help='一次性故障，由虚拟控制器独立触发',
@@ -780,10 +831,13 @@ if __name__ == '__main__':
     parser.add_argument('--forget-history', action='store_true', help='重启时清空任务记录，保留地图、位置和货态')
     parser.add_argument('--kinematic', action='store_true', help='采用限速、加减速及参考叉高速度')
     parser.add_argument('--without-recognition', action='store_true', help='模拟未安装托盘识别功能的控制器')
+    parser.add_argument('--reach-limit', type=float, help='仿真前移轴行程（米），默认未安装')
     parser.add_argument(
         '--stored-map', action='append', default=[], metavar='V2=sample.smap', help='在指定模拟车预存独立 SMAP 文件，不激活'
     )
     args = parser.parse_args()
+    if args.reach_limit is not None and not 0.01 <= args.reach_limit <= 0.30:
+        parser.error('隔离样例的前移行程须为 0.01 到 0.30 m')
     if args.track_dir and (not args.motion_log or not os.path.isdir(args.track_dir)):
         parser.error('分车轨迹需要 motion-log 和独立的试验目录')
     try:
@@ -848,6 +902,7 @@ if __name__ == '__main__':
             peer.track_log.write(struct.pack('<4sI', b'RKT1', number))
         peer.kinematic = args.kinematic
         peer.pallet_recognition = not args.without_recognition
+        peer.reach_limit = args.reach_limit or 0.0
         peer.faults.update(args.fault)
         peer.trace_output = trace
         peer.effects = effects

@@ -98,6 +98,7 @@
         <div id="rk-cargo" class="rk-row" hidden>
           <label>预计载荷（kg） <input id="rk-mass" type="number" min="0.01" step="0.01" max="2000" placeholder="选填"></label>
           <label>托盘（mm） <select id="rk-pallet"><option value="">按工位配置</option><option value="800x1200">800 × 1200</option><option value="1000x1200">1000 × 1200</option><option value="1000x1000">1000 × 1000</option></select></label>
+          <label id="rk-recfile-label" hidden>取货识别文件 <input id="rk-recfile" maxlength="76" placeholder="例 shelf/standard.shelf"></label>
           <label>搬运方式 <select id="rk-transfer"><option value="">直接搬运</option><option value="more">多工位</option><option value="handover">双车交接</option></select></label>
           <div id="rk-transfer-point" class="rk-row" hidden>
             <label>交接工位 <select id="rk-handover"></select></label>

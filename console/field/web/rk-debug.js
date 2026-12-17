@@ -175,7 +175,8 @@
     const own=v.online&&v.owned;
     const writable=data.writable&&!data.error;
     const motionAllowed=writable&&data.motion&&own;
-    const debugEmpty=motionAllowed&&v.fork?.fork_pressure_actual===0;
+    const debugEmpty=motionAllowed&&v.fork?.fork_pressure_actual===0&&(!v.reach_limit_m||
+      (v.fork.forward_in_place===true&&v.fork.forward_val===0));
     const map=data.active_map_id;
     if(mapId!==map){mapId=map;x.value=y.value='';}
     choices(station,data.stations,'自动定位');
@@ -214,6 +215,9 @@
     $('debug-fork-feedback').textContent=Number.isFinite(v.fork?.fork_height)?
       '货叉高度 '+v.fork.fork_height.toFixed(3)+' m'+(data.fork_request?.vehicle===name?' · 等待稳定':''):'货叉高度未上报';
     $('debug-charge-state').textContent=v.charging?'正在补能':v.charging===false?'未充电':'未上报';
+    if(v.reach_limit_m)$('debug-fork-feedback').textContent+=' · 前移 '+
+      (Number.isFinite(v.fork?.forward_val)?v.fork.forward_val.toFixed(3)+' m':'未上报')+
+      (v.fork?.forward_in_place===true?' 已到位':' 待核实');
     debugMetric('debug-charge-battery',Number.isFinite(v.soc)?100*v.soc:null,'%',1);
     $('debug-charge-gauge').style.setProperty('--battery-charge',Number.isFinite(v.soc)?100*v.soc+'%':'0%');
     power.textContent=[v.attached?'桩位已接触':v.attached===false?'未接触桩位':'接触状态未知',

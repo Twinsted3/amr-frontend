@@ -190,7 +190,8 @@ class Orders(Trial):
             }
         accepted = [
             (r['vehicle'], task)
-            for line in (self.folder / 'accepted-0.jsonl').read_text().splitlines()
+            for source in sorted(self.folder.glob('accepted-*.jsonl'))
+            for line in source.read_text(encoding='utf8').splitlines()
             for r in [json.loads(line)]
             for task in r['ids']
         ]

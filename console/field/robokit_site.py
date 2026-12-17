@@ -12,6 +12,7 @@ import uuid
 from common.telemetry import now, invalid_constant, finite_float, normalize
 from field.robokit_evidence import load_matches, scan_state, require, stationary, statuses, check_permits
 from field.robokit_tcp import Connection
+from field.robokit_forks import verify_reach
 from field.robokit_capabilities import OPTION_KEYS, capabilities, validate_device
 from field.robokit_devices import DeviceOperations, extension_names
 from field.robokit_registry import Registry
@@ -248,7 +249,7 @@ class Unit:
     def owned(self, lock):
         return isinstance(lock, dict) and self.wire.owns(lock) and lock.get('nick_name') == self.nick
 
-    def guard(self, *, idle=True, own=True, permit=True):
+    def guard(self, *, idle=True, own=True, permit=True, reach=0.0, paused=False):
         self.identify()
         p = self.observe()
         if own:
@@ -263,11 +264,11 @@ class Unit:
             )
         if permit:
             check_permits(p)
-            self.live_permits(p)
+            self.live_permits(p, reach=reach, paused=paused)
             require(scan_state(p) == 0, '正在扫图')
         return p
 
-    def live_permits(self, p, *, leaving=False, reset=False):
+    def live_permits(self, p, *, leaving=False, reset=False, reach=0.0, paused=False):
         # Independent reads immediately before a new execution. Stale pushes alone do not grant permission.
         observed = {}
         for kind in (1006, 1007, 1012, 1050):
@@ -289,6 +290,10 @@ class Unit:
             )
             observed['auto_charge'] = False
         check_permits(observed)
+        for sample in (p.get('fork'), observed['fork']):
+            verify_reach(self.caps, sample, reach, paused=paused)
+        if self.caps.reach:
+            require(abs(p['fork']['forward_val'] - observed['fork']['forward_val']) < 0.002, '前移轴回读与推送矛盾')
         require(p.get('fork', {}).get('fork_auto_flag') is True, '货叉许可变化')
         return observed
 
@@ -296,6 +301,7 @@ class Unit:
         result = dict(
             id=self.name,
             features=sorted(self.caps.enabled),
+            reach_limit_m=self.caps.reach,
             interfaces=sorted(self.caps.interfaces),
             operations=extension_names(self),
             spatial_maps='spatial_maps' in self.caps.enabled

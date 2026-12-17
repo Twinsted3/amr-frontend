@@ -40,6 +40,7 @@ OPTION_KEYS = {
     'push_id',
     'capacity_kg',
     'max_height',
+    'reach_limit_m',
     'min_height',
     'firmware',
     'legacy_location',
@@ -73,6 +74,14 @@ def validate_device(row, loopback):
         and (not row.get('legacy_scan_udp') or loopback and row.get('version') == 1),
         'UDP 扫图仅限显式启用的旧版隔离配置',
     )
+    if 'reach_limit_m' in row:
+        require(
+            loopback
+            and type(row['reach_limit_m']) in (int, float)
+            and 0.01 <= row['reach_limit_m'] <= 0.30
+            and ('features' not in row or {'height', 'chain_options'} <= features),
+            '前移叉须显式核准隔离机构、定高和任务链能力，行程 0.01–0.30 m',
+        )
     if 'raw_index_reply' in row:
         require(
             loopback
@@ -125,6 +134,7 @@ class Capabilities:
     minimum: float
     maximum: float
     capacity: float
+    reach: float = 0.0
 
     def height(self, value):
         return type(value) in (float, int) and self.minimum <= value <= self.maximum
@@ -143,4 +153,5 @@ def capabilities(row, mode):
         row.get('min_height', 0.085),
         row.get('max_height', 1.6),
         row.get('capacity_kg', 2000),
+        row.get('reach_limit_m', 0.0),
     )

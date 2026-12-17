@@ -240,6 +240,7 @@ class FleetPage:
         self.select('exit', 'B2')
         self.select('model', 'SFL-CDD20-Y')
         self.item('mass').fill('250')
+        self.item('recfile').fill('shelf/standard.shelf')
         self.select('transfer', 'more' if multiple else 'handover')
         if multiple:
             self.item('extra').fill('Q,D')
@@ -264,6 +265,9 @@ class FleetPage:
         )
         loads = [(e['vehicle'], e['cargo']) for e in t.motion() if e['event'] == 'loaded']
         assert loads == [('V1', 1001), ('V1', 1002) if multiple else ('V2', 1001)]
+        recognized = [(e['vehicle'], e['recognition_file']) for e in t.motion() if e['event'] == 'recognized']
+        assert recognized == [(vehicle, 'shelf/standard.shelf') for vehicle, _ in loads]
+        assert all(e['recfile'] == 'shelf/standard.shelf' for e in trace['cargo'] if e['stage'] == 'pickup')
         self.trace('pair')
 
     def ordinary_docks(self):
@@ -320,6 +324,7 @@ class FleetPage:
         self.select('exit', 'F')
         self.select('pallet', '800x1200')
         self.item('mass').fill('250')
+        self.item('recfile').fill('shelf/standard.shelf')
         self.capture('mapped-order')
         self.click('submit')
         for i, station in enumerate(('P', 'A1')):
@@ -338,6 +343,10 @@ class FleetPage:
         trace = t.api('field/fleet/history?id=mapped')
         assert len(trace['cargo']) == 6 and sum(1 for r in trace['cargo'] if r.get('clearance_checked')) == 2
         assert [r['height'] for r in t.motion() if r['event'] in ('loaded', 'unloaded')] == [0.42, 0.13]
+        assert [e['recognition_file'] for e in t.motion() if e['event'] == 'recognized'] == [
+            'shelf/standard.shelf'
+        ]
+        assert trace['cargo'][0]['recfile'] == 'shelf/standard.shelf'
         self.trace('mapped')
 
     def recovery(self, name):
@@ -373,12 +382,16 @@ def run(folder, name, index, browser):
     team = name in ('transfer', 'retry', 'multiple', 'reroute', 'queue', 'policy', 'ordinary')
     t = Orders(folder / name, 2 if team else 1, 30004 + index * 200, 18610 + index)
     t.speed = 3 if name in ('cut', 'reroute') else 12
+    if name == 'docks':
+        cfg = roster(1, t.base)
+        cfg['vehicles'][0]['interfaces'] = ['routes', 'resources']
+        t.config.write_text(json.dumps(cfg), encoding='utf8')
     if name == 'policy':
         t.controller_args += ['--initial-soc', 'V1=0.30', '--initial-soc', 'V2=0.85']
     if name in ('transfer', 'retry', 'multiple'):
         cfg = roster(2, t.base)
         for v in cfg['vehicles']:
-            v['interfaces'] = ['bin', 'io', 'routes']
+            v['interfaces'] = ['bin', 'io', 'routes', 'resources']
         t.config.write_text(json.dumps(cfg), encoding='utf8')
         inventory = t.folder / 'fixture.json'
         inventory.write_text(

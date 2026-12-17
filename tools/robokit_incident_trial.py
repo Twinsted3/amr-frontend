@@ -24,8 +24,8 @@ CASES = [
 ]
 
 
-def channel(folder):
-    with (folder / 'wire.jsonl').open(encoding='utf8') as wire:
+def channel(folder, filename='wire.jsonl'):
+    with (folder / filename).open(encoding='utf8') as wire:
         for line in wire:
             frame = json.loads(line)
             packet = base64.b64decode(frame.pop('frame'))

@@ -62,6 +62,7 @@ class Motion:
         data = {k: getattr(self, k) for k in keys}
         record = dict(
             schema=1,
+            reach_limit=self.reach_limit,
             inventory=self.rack.snapshot() if self.rack else None,
             identity=self.identity,
             maps=self.maps,
@@ -90,6 +91,8 @@ class Motion:
                 raise ValueError('丢历史重启需要原控制器状态')
             return
         state = json.loads(self.state_file.read_text(encoding='utf8'))
+        if state.get('reach_limit', 0.0) != self.reach_limit:
+            raise ValueError('恢复时不得更换前移机构或行程')
         if bool(state.get('inventory')) != bool(self.rack):
             raise ValueError('恢复时不得切换虚拟库位模式')
         if self.rack:
@@ -185,12 +188,15 @@ class Motion:
             source=s.get('source_id'),
             target=s.get('id'),
             operation=s.get('operation'),
+            recognition_file=s.get('recfile'),
             phase=(self.phase or {}).get('name'),
             status=self.history.get(s.get('task_id')),
             position=[round(self.x, 5), round(self.y, 5), round(self.angle, 6)],
             station=self.station,
             vx=round(self.linear_speed, 5),
             height=round(self.fork['fork_height'], 5),
+            reach=self.fork.get('forward_val'),
+            reach_done=self.fork.get('forward_in_place'),
             kg=self.fork.get('fork_pressure_actual'),
             cargo=self.cargo,
             soc=round(self.soc, 6),
@@ -233,7 +239,7 @@ class Motion:
         self.finished = segment['task_id']
         self.history[self.finished] = 4
         self.soc = max(0.0, self.soc - self.drain)
-        self.attached = self.types[segment['id']] == 'ChargePoint'
+        self.attached = self.types[self.station] == 'ChargePoint'
         self.trace_motion('completed', segment)
         self.phase = None
         if self.queue and 'lose-suffix' in self.faults:
@@ -313,13 +319,16 @@ class Motion:
             if self.phase is None:
                 self.stage('prepare')
             if self.phase['name'] == 'prepare':
-                if 'start_height' in segment or 'fork_mid_height' in segment:
-                    height = segment.get('fork_mid_height', segment.get('start_height'))
+                if 'start_height' in segment or op != 'ForkHeight' and 'fork_mid_height' in segment:
+                    height = segment.get('start_height', segment.get('fork_mid_height'))
                     self.linear_speed = 0.0
                     dt = self.lift_step(height, dt, self.load)
                     if dt is None:
                         break
-                if segment.get('recognize'):
+                if segment['id'] == 'SELF_POSITION':
+                    self.linear_speed = 0.0
+                    self.stage('settling', 0.15)
+                elif segment.get('recognize'):
                     self.stage('recognizing', 0.25)
                 else:
                     self.stage('drive')
@@ -336,7 +345,10 @@ class Motion:
                 self.trace_motion('recognized', segment)
                 self.stage('drive')
             if self.phase['name'] == 'drive':
+                available = dt
                 dt = self.drive(segment, dt)
+                if op == 'ForkHeight' and 'fork_mid_height' in segment:
+                    self.lift_step(segment['fork_mid_height'], available - (dt or 0.0), False)
                 if dt is None:
                     break
                 if len(self.queue) > 1 and not op:
@@ -347,7 +359,15 @@ class Motion:
                 dwell = 0.15 if op or self.types[segment['id']] == 'ChargePoint' else 0.025
                 if segment['id'] in self.docks and op in ('ForkLoad', 'ForkUnload'):
                     dwell = max(dwell, self.docks[segment['id']].get('service_s', 8.0))
-                self.stage('settling', dwell)
+                if op == 'ForkHeight' and 'fork_mid_height' in segment:
+                    self.stage('finish-mid-height', dwell)
+                else:
+                    self.stage('settling', dwell)
+            if self.phase['name'] == 'finish-mid-height':
+                dt = self.lift_step(segment['fork_mid_height'], dt, False)
+                if dt is None:
+                    break
+                self.stage('settling', self.phase['remaining'])
             if self.phase['name'] == 'settling':
                 length = min(dt, self.phase['remaining'])
                 self.phase['remaining'] -= length
@@ -360,9 +380,34 @@ class Motion:
                         self.fail_segment('missing-pallet')
                         break
                     self.stage('lifting' if op == 'ForkLoad' else 'lowering')
+                elif op == 'ForkHeight' and 'end_height' in segment:
+                    self.stage('arrival-height')
+                elif op == 'ForkForward':
+                    self.fork['forward_in_place'] = False
+                    self.stage('extending' if segment['fork_dist'] else 'retracting')
                 else:
                     self.complete_segment()
                     continue
+            if self.phase['name'] == 'arrival-height':
+                dt = self.lift_step(segment['end_height'], dt, False)
+                if dt is None:
+                    break
+                self.trace_motion('height-stable')
+                self.complete_segment()
+                continue
+            if self.phase['name'] in ('extending', 'retracting'):
+                # Configurable reach is a local fixture, 0.1 m/s is an experiment parameter.
+                target = segment['fork_dist']
+                delta = target - self.fork['forward_val']
+                duration = abs(delta) / 0.1
+                if dt < duration:
+                    self.fork['forward_val'] += math.copysign(0.1 * dt, delta)
+                    break
+                dt -= duration
+                self.fork.update(forward_val=target, forward_in_place='reach-stuck' not in self.faults)
+                self.trace_motion('reach-feedback')
+                self.complete_segment()
+                continue
             if self.phase['name'] in ('lifting', 'lowering'):
                 dt = self.lift_step(segment['end_height'], dt, True)
                 if dt is None:

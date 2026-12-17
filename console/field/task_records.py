@@ -72,7 +72,8 @@ def _chain(body):
         raise FieldError('任务链 JSON 必须是包含 1 至 100 项的数组', 400)
     steps = []
     for number, step in enumerate(raw, start=1):
-        allowed = {'source_id', 'id', 'operation', 'fork_mid_height', 'method', 'maxSpeed'}
+        allowed = {'source_id', 'id', 'operation', 'fork_mid_height', 'method', 'maxSpeed',
+                   'start_height', 'end_height', 'fork_dist'}
         if not isinstance(step, dict) or step.keys() - allowed:
             raise FieldError(f'子任务 {number} 必须为对象且只使用支持的字段', 400)
         entry = {key: _text(step.get(key), f'子任务 {number} 的 {key}', 120, required=True)
@@ -80,11 +81,17 @@ def _chain(body):
         for key in ('operation', 'method'):
             if key in step:
                 entry[key] = _text(step[key], f'子任务 {number} 的 {key}', 48, required=True)
-        if 'fork_mid_height' in step:
-            height = _height(step['fork_mid_height'])
-            if height is None:
-                raise FieldError(f'子任务 {number} 的货叉高度不能为空', 400)
-            entry['fork_mid_height'] = height
+        for field in ('start_height','fork_mid_height','end_height'):
+            if field in step:
+                height = _height(step[field])
+                if height is None:
+                    raise FieldError(f'子任务 {number} 的货叉高度不能为空', 400)
+                entry[field] = height
+        if 'fork_dist' in step:
+            distance=step['fork_dist']
+            if type(distance) not in (int,float) or not 0<=distance<=.3:
+                raise FieldError(f'子任务 {number} 前移目标必须在 0–0.30 m',400)
+            entry['fork_dist']=distance
         if 'maxSpeed' in step:
             speed = step['maxSpeed']
             if type(speed) not in (int, float) or not (0 < speed < math.inf):

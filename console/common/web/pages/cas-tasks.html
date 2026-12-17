@@ -98,7 +98,7 @@
           <label><span><span class="cas-task-required" aria-hidden="true">*</span>名称</span><input name="chainName" maxlength="100" required></label>
           <label>备注<textarea name="chainDesc" rows="2" maxlength="2000"></textarea></label>
           <label><span><span class="cas-task-required" aria-hidden="true">*</span>任务链 JSON</span><textarea name="chainJson" rows="9" spellcheck="false" maxlength="65536" required aria-describedby="cas-task-chain-help"></textarea></label>
-          <p id="cas-task-chain-help">子任务填写起点 source_id 和目标 id。可填写 operation、fork_mid_height、method、maxSpeed。</p>
+          <p id="cas-task-chain-help">子任务填写起点 source_id 和目标 id。可填 method、maxSpeed 和 operation。ForkHeight 用 fork_mid_height 指定途中高度或 end_height 指定到站高度（米）。前移叉另需核准，前移后必须原地收回。</p>
         </div>
         <p id="cas-task-form-status" class="cas-task-notice" role="status"></p>
       </div>

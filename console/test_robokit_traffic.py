@@ -11,6 +11,36 @@ from field.robokit_policy import checked_policy, business_rank
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_uncached_reach_keeps_the_extended_disc_until_retracted(self):
+        from field.robokit_fleet import sweep, zone
+        from field.robokit_roads import Roads
+
+        geo = dict(
+            stations={'A': (-10, 0), 'B': (0, 0)},
+            edges=[{'from': 'A', 'to': 'B', 'points': [(-10, 0), (0, 0)]}],
+        )
+        roads = Roads(geo, dict(advancedPointList=[]), sweep)
+        extension = dict(operation='ForkForward', fork_dist=0.16)
+        home = dict(operation='ForkForward', fork_dist=0.0)
+        job = dict(
+            start='A',
+            kind='chain',
+            leg=0,
+            goals=['B', 'B'],
+            legs=[[('A', 'B')], [('SELF_POSITION', 'SELF_POSITION')]],
+            segments=[dict(source_id='A', id='B', **extension)],
+            spec=dict(work=dict(options=[extension, home])),
+        )
+        other = zone([(1.5, 5.0)])
+        self.assertTrue(roads.cells('A', 'B').isdisjoint(other))
+        roads.MAX_HELD_CELLS = 0
+        self.assertFalse(roads.held(job).isdisjoint(other))
+        self.assertFalse(roads.remaining)
+        job.update(leg=1, segments=[dict(source_id='SELF_POSITION', id='SELF_POSITION', **home)])
+        self.assertFalse(roads.held(job).isdisjoint(other))
+        with self.assertRaisesRegex(ValueError, '收回授权'):
+            roads.held(dict(job, legs=[job['legs'][0], [('A', 'B')]], segments=[dict(source_id='A', id='B')]))
+
     def test_cached_sweep_identical_on_negative_turning_and_half_cells(self):
         from field.robokit_fleet import sweep, zone
 

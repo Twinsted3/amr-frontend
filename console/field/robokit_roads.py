@@ -2,6 +2,7 @@
 import heapq
 import math
 from field.robokit_evidence import require
+from field import robokit_forks as forks
 
 
 class CellMask(frozenset):
@@ -42,6 +43,8 @@ class CellMask(frozenset):
 
 
 class Roads:
+    MAX_HELD_CELLS = 450_000
+
     def __init__(self, geo, doc, raster):
         self.raster = raster
         self.stations = geo['stations']
@@ -99,6 +102,13 @@ class Roads:
         previous = job['start'] if job['leg'] == 0 else job['goals'][job['leg'] - 1]
         for index in range(job['leg'], len(legs)):
             require(legs[index], '空授权段')
+            if forks.retract_at(job, index):
+                require(
+                    [tuple(edge) for edge in legs[index]] == [(forks.SELF, forks.SELF)]
+                    and job['goals'][index] == previous,
+                    '原地收回授权不一致',
+                )
+                continue
             for a, b in legs[index]:
                 require(a == previous, '持久授权不连续')
                 path.append((a, b))
@@ -107,16 +117,18 @@ class Roads:
         # The cache is local to an immutable map and closure revision.
         # Always check the active task, continuity and targets above before using it.
         key = tuple(path)
-        if key not in self.remaining:
-            result = CellMask.combine(self.cells(a, b) for a, b in key)
-            if self.held_cells + len(result) > 450000 or len(self.remaining) >= 512:
+        base = self.remaining.get(key)
+        if base is None:
+            base = CellMask.combine(self.cells(a, b) for a, b in key)
+            if self.held_cells + len(base) > self.MAX_HELD_CELLS or len(self.remaining) >= 512:
                 self.remaining.clear()
                 self.held_cells = 0
-            if len(result) > 450000:
-                return result
-            self.held_cells += len(result)
-            self.remaining[key] = result
-        return self.remaining[key]
+            if len(base) <= self.MAX_HELD_CELLS:
+                self.held_cells += len(base)
+                self.remaining[key] = base
+        if forks.options(job):
+            return CellMask.combine([base, *forks.margins(job, job['leg'], self.stations)])
+        return base
 
     def approach(self, edges, stops, areas, vehicle):
         # Only an explicitly declared stop before the first blocked edge is executable.

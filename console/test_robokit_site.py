@@ -1108,7 +1108,7 @@ class SiteTests(unittest.TestCase):
     def test_chain_attributes_validate_and_execute(self):
         from field.task_records import TaskRecords
 
-        self.start(speed=14, drop=True)
+        self.start(speed=3, drop=True)
         self.provision()
         records = TaskRecords(self.db)
 
@@ -1134,16 +1134,21 @@ class SiteTests(unittest.TestCase):
         key = execute(dict(method='forward', operation='ForkHeight', fork_mid_height=0.34, maxSpeed=1.5))
         live = self.task('executing', key)
 
-        # The fixture now lifts before driving. Check every sampled value and
-        # require the configured cruise limit to actually be reached.
+        # §3.2.3 raises the fork during travel. Measure a partial lift followed
+        # by stable height while moving and keep the independent speed ceiling.
         def cruise():
             status = self.site.units['V1'].wire.call(1005)
             self.assertTrue(0 <= status['vx'] <= 1.5)
             if status['vx'] > 0:
-                self.assertAlmostEqual(self.site.units['V1'].wire.call(1028)['fork_height'], 0.34)
-                return status['vx']
+                height = self.site.units['V1'].wire.call(1028)['fork_height']
+                self.assertGreater(height, 0.085)
+                self.assertLessEqual(height, 0.34)
+                return status['vx'], height
 
-        self.assertEqual(wait(cruise, 2), 1.5)
+        speed, partial = wait(cruise, 2)
+        self.assertEqual(speed, 1.5)
+        self.assertLess(partial, 0.34)
+        wait(lambda: cruise() == (1.5, 0.34), 2)
         self.assertNotIn('maxSpeed', live['segments'][0])
         with self.assertRaisesRegex(ValueError, '定高段'):
             self.site.request(dict(id=key, operation='cancel'), time.perf_counter_ns())
