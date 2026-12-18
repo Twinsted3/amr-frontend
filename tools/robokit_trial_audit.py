@@ -136,6 +136,107 @@ def audit(folder, *, expand=False):
         return _audit(folder, db, options)
 
 
+def _crossing_commit(job, leg, keys, accepted):
+    """Match the server's grant to the independent receiver. sendall can return after acceptance."""
+    key = job['id']
+    sends = job.get('wire_sends') or []
+    require(len(sends) == len(job['legs']), key + ' missing crossing send')
+    send = sends[leg]
+    require(
+        (send['grant'], send['leg'], send['vehicle'], send['task_id'])
+        == (job['grant'], leg, job['vehicle'], keys[0])
+        and job['commit_ns'] <= send['commit_ns'] <= accepted <= job['complete_ns']
+        and send['commit_ns'] <= send['output_ns'] <= job['complete_ns'],
+        key + ' invalid crossing send',
+    )
+    if leg == 0:
+        require(
+            (send['commit_ns'], send['output_ns']) == (job['commit_ns'], job['output_ns']),
+            key + ' inconsistent first send',
+        )
+    if job.get('gate') and leg == 1:
+        require(
+            job['stopped_ns'] <= job['crossing_ns'] <= send['commit_ns'],
+            key + ' unconfirmed approach',
+        )
+    return send['commit_ns']
+
+
+def _prove_stops(folder, stops):
+    """Only terminal controller records for the requested segments can prove an exit."""
+    pending = set(stops)
+    for path in sorted(folder.glob('motion-*.jsonl')):
+        with path.open(encoding='utf8') as source:
+            for line in source:
+                event = json.loads(line)
+                segment = event.get('task_id')
+                if segment not in stops or event.get('event') != 'completed':
+                    continue
+                key, vehicle, start, end, accepted, cleared = stops[segment]
+                require(
+                    segment in pending
+                    and event.get('vehicle') == vehicle
+                    and event.get('source') == start
+                    and event.get('target') == end == event.get('station')
+                    and type(event.get('status')) is int and event['status'] == 4
+                    and type(event.get('queue')) is int and event['queue'] == 0
+                    and all(type(event.get(k)) in (int, float) and event[k] == 0 for k in ('vx', 'kg'))
+                    and event.get('contact') is False
+                    and 'cargo' in event and event['cargo'] is None
+                    and type(event.get('ns')) is int
+                    and accepted <= event['ns'] <= cleared,
+                    key + ' invalid clearance stop',
+                )
+                pending.remove(segment)
+    require(not pending, 'missing controller evidence for clearance')
+
+
+def verify_crossings(folder, options, crossings, jobs, intents, received):
+    # A whole-order interval is conservative except when the route has an explicit
+    # downstream stop. Never shorten the interval at a merge node (M/N) itself.
+    split = options.get('traffic') in ('throat', 'cross', 'junction', 'network', 'linked') and (
+        options.get('clearance')
+        or any(jobs[key].get('clearance') for rows in crossings.values() for _, _, key, _ in rows)
+    )
+    stops = {}
+    if split:
+        require(options.get('motion_audit') is True, 'split crossings require independent motion records')
+        cfg = json.loads((folder / 'config.json').read_text(encoding='utf8'))
+        allowed = set(cfg.get('holding_stations', [])) & set(cfg.get('clearance_stations', []))
+        require(allowed, 'missing configured clearance stations')
+    for rows in crossings.values():
+        spans = []
+        for accepted, end, key, leg in rows:
+            start = accepted
+            if split:
+                job = jobs[key]
+                vehicle, keys = intents[key, leg]
+                start = _crossing_commit(job, leg, keys, accepted)
+                point = job.get('clearance')
+                if leg == 0 and point:
+                    source, target = job['legs'][0][-1]
+                    require(
+                        job['kind'] == 'move' and len(job['legs']) == 2
+                        and point == target == job['legs'][1][0][0]
+                        and point in allowed and point.startswith(('H', 'J'))
+                        and vehicle == job['vehicle'] and keys[-1] not in stops,
+                        key + ' invalid clearance station',
+                    )
+                    _, following = intents[key, 1]
+                    following_commit = _crossing_commit(
+                        job, 1, following, received[following[0]]['accepted_ns']
+                    )
+                    end = job['cleared_ns']
+                    require(accepted <= end <= following_commit, key + ' invalid release time')
+                    stops[keys[-1]] = (key, vehicle, source, target, accepted, end)
+            spans.append((start, end, key))
+        spans.sort()
+        for first, second in zip(spans, spans[1:]):
+            require(first[1] <= second[0], f'overlap {first[2]} and {second[2]}')
+    if stops:
+        _prove_stops(folder, stops)
+
+
 def _audit(folder, db, options):
     def read(filename):
         return json.loads((folder / filename).read_text(encoding='utf8'))
@@ -251,7 +352,7 @@ def _audit(folder, db, options):
                 or (a.startswith('N') and b.startswith('M'))
                 for a, b in j['legs'][leg]
             ):
-                crossings[(int(name[1:]) - 1) // 4].append((last, finished, key))
+                crossings[(int(name[1:]) - 1) // 4].append((last, finished, key, leg))
         if j.get('clearance'):
             require(
                 j['goals'][0] == j['clearance']
@@ -293,10 +394,7 @@ def _audit(folder, db, options):
             if incident['action'] == 'detour':
                 require(j['legs'][0] != incident['via'], key + ' unchanged detour')
             conflicts[incident['action']].append(j['output_ns'] - incident['detected_ns'])
-    for rows in crossings.values():
-        rows.sort()
-        for first, second in zip(rows, rows[1:]):
-            require(first[1] <= second[0], f'overlap {first[2]} and {second[2]}')
+    verify_crossings(folder, options, crossings, jobs, intents, received)
     segment_count = len(ids)
     del ids, intents, expected, requested
     geometry = None

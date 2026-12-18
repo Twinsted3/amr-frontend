@@ -99,6 +99,8 @@ testroot=$(mktemp -d "$PWD/runtime/accept-XXXXXX")
 | 故障、急停和时钟 | 顺序运行 `python3 -B tools/robokit_fault_trial.py "$testroot/fault"`、`python3 -B tools/robokit_safety_trial.py "$testroot/safety"`、`python3 -B tools/robokit_clock_trial.py "$testroot/clock"` | 明确 NotFound、已拒绝、无应答分开处理。仅改变控制器样例时间，不改计算机时钟 |
 | 升级 | `python3 -B tools/robokit_upgrade_trial.py "$testroot/upgrade"` | 依赖本地 Git 的 ee7cdcc。创建独立旧库、在线备份后升级。旧取货历史缺失时仍暂停属于预期，其他组核实旧单和新单。Windows 可加 `--browser` |
 
+**并行试验的端口。** 同一主机的批量回归和浏览器场景使用各自的 HTTP 和车辆端口。给第 1 辆指定 `--base` 后，后续每辆车的基端口增加 100。按上表完整运行交通试验时，最后一个 checkpoint 场景的 3 台车会使用 30404、30504、30604 等端口。若另有工艺场景使用 30604，应先正常结束那组服务或错开完整的控制器端口范围。遇到 `cannot listen`，保留首次 `process.log`，核对占用者和试验配置，用新目录重跑。此时不能把未就绪的车辆算入业务。
+
 每项通过还需核对预期分支。故意丢失应答时，检查锁、原段号和终态，不把无响应自动视为失败或可重发。未知状态久留时先查 `process.log`、`http.jsonl`、`wire.jsonl`、`motion*.jsonl` 或对应摘要。日志文件按场景开启，压测默认不保存全部状态帧。控制器记录由试验端读取，服务器不读取它们。
 
 Windows 在干净 Git 工作树运行 `python -B tools/robokit_cas_suite.py runtime/ui-all --complete`。如另有获准且含 LM1、LM2 的参考 SMAP，在命令末加 `--reference "本地文件路径"`。该项只在独立场景使用原始参考文件，结果不影响默认开机地图。核对 summary.json 的源码版本、clean_version、每项 exit_code 及子目录，保留失败的首次输出。轻量编辑器使用 `python -B tools/sim_editor_browser.py runtime/editor`，仅该位图测试固定 Edge 2D 画布渲染路径。
@@ -122,6 +124,8 @@ python3 -B tools/robokit_spare_trial.py "$testroot/alternates" --count 100
 ~~~
 
 - 在 `--mixed` 原图上分别去掉 `--bypass`、换用 `--handoff`，或保留 `--bypass` 再加 `--shortest-only`。另测 `--traffic throat --auto --whole-route`、`--traffic network --auto`、`--traffic linked --auto --start-low`、`--traffic linked --auto --forecast --stream`、`--traffic junction --auto`，这些替换原先的 `--mixed --bypass --auto`，每次使用新目录。拓扑、可选等待站和到单方式均会影响结果。
+- 窄道分段复验使用 `python3 -B tools/robokit_trial.py "$testroot/aisle-split" --traffic throat --count 100 --rounds 2 --auto --drop --motion-audit --clearance`。停止后执行 `python3 -B tools/robokit_trial_audit.py "$testroot/aisle-split"`。另用新目录将 `--clearance` 换为 `--whole-route` 或去掉，依次对照整段互斥、仅允许到等待线。去掉 `--auto` 时按原车派单，三组均应同步去掉。使用独立目录逐组运行。
+- `--clearance` 只为隔离试验设置已有的 H/J 停车点。车到入口等待线只是首批完成。前车越过共享段到出口停稳后，调度服务核实车况并授权驶往终站。复核时用控制器最后一段的完成记录核对车号、段号、来源、停点、空载、速度和空队列，核对服务清场时刻不晚于后车过道授权的提交。无证据不能缩短占用。原图的 M/N 汇合节点不能当作远端 H/J 清场点。仍需对所有车辆的位置插值检查间距。
 - 补能矩阵按同图、同初始电量、同速度与充电速率，2 秒时给每台车一笔普通任务。nearest 把每辆车固定给最近桩，classic 由原策略分配，adaptive 允许按可用桩数打破同电量平局。第二轮反序。主等待从统一触发时刻到首次实际电量增加。每车的接触、供电、增量、停供、物理脱离和驶离点都在 per-car.json。普通单可能因指定低电车全部超过 1 s，也须报告。
 - 补充矩阵单列，避免改变原四组权重。每两台车中电量 16% 的车可用两桩，19% 的车仅有一桩。`unequal` 备用桩往返多 4 m，`mirrored` 把备用桩换至对侧并增加 2–8 m，`remote` 多 16 m。前两组检查两桩同时供电和低电优先，后一组在默认代价下仍串行。查看两车各自的等待和下一笔移动的真实输出。
 - 可替代车辆对照中，每两辆有一辆初始低电。pinned 指定原车，available 不指定，under-rated 让备选车额定载重低于订单声明值。查每单计划、承诺、实际发送、接收和完成时间。额定不足的车即使空闲也不能接该单。

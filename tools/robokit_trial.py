@@ -574,6 +574,7 @@ if __name__ == '__main__':
     p.add_argument('--forecast', action='store_true', help='每四车第三辆初始电量 21%%，按来单行程预测补能')
     p.add_argument('--start-low', action='store_true', help='每四车第三辆初始电量 18%%，立即触发低电策略')
     p.add_argument('--whole-route', action='store_true', help='同图全程互斥对照')
+    p.add_argument('--clearance', action='store_true', help='在车道远端 H/J 停稳核实后分段清场，须保留运动记录')
     p.add_argument('--handoff', action='store_true', help='原始无旁路混合图在 M/N 停稳交接')
     p.add_argument('--bypass', action='store_true', help='混合场景为每组增加可选绕行路线')
     p.add_argument('--stream', action='store_true', help='混合场景分区滚动到单，不等待全场清空')
@@ -589,6 +590,8 @@ if __name__ == '__main__':
         and args.start_low
     ):
         p.error('补能试验在四车分组 network 或 linked 进行，启用自动选车并选择一种初始电量')
+    if args.clearance and (not args.traffic or args.whole_route or not args.motion_audit):
+        p.error('--clearance 需同时启用 --traffic 和 --motion-audit，不能使用 --whole-route')
     if args.handoff and (not args.mixed or args.bypass or args.whole_route):
         p.error('交接仅用于原始 --mixed 无旁路布局')
     if args.traffic and (args.mixed or args.shared or args.bypass):
@@ -619,6 +622,8 @@ if __name__ == '__main__':
         settings.update(holding_stations=lines, clearance_stations=lines)
     if args.traffic and not args.whole_route:
         settings['holding_stations'] = holding_stations(args.count, args.traffic)
+        if args.clearance:
+            settings['clearance_stations'] = list(settings['holding_stations'])
     trial.config.write_text(json.dumps(settings), encoding='utf8')
     (trial.folder / 'options.json').write_text(json.dumps(vars(args)), encoding='utf8')
     run(
