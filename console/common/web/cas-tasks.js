@@ -36,11 +36,13 @@
   let records = {path: [], chain: []}, live = {}, nativeMap = {};
   let recordErrors = {path: '', chain: ''}, liveError = '', readWarning = '';
   const stateUnavailable = '调度状态暂不可用，列表仅供查看。请等待自动更新或点击刷新。';
+  const draftUnavailable = '草稿列表未更新，请刷新后再操作。';
+  const readTimeout = '读取超时，请点击刷新。';
   let page = 1, editing = null, editRequest = 0, mapSelection = null, stations = [];
   let filtersApplied = {}, busy = false, refreshPending = false, refreshStored = false, loaded = false;
 
-  async function get(path, body) {
-    const response = await fetch(path, body === undefined ? {} : {
+  async function get(path, body, signal) {
+    const response = await fetch(path, body === undefined ? {signal} : {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
     });
     const value = await response.json();
@@ -50,11 +52,23 @@
     return value;
   }
 
+  // Bound each field list read, including its response body. Never retry or abort a submitted action.
+  async function readList(path) {
+    if (sim) return get(path);
+    const signal = AbortSignal.timeout(2200);
+    try {
+      return await get(path, undefined, signal);
+    } catch (error) {
+      if (signal.aborted) throw new Error(readTimeout);
+      throw error;
+    }
+  }
+
   async function readStored(kind) {
     const items = [];
     let count;
     for (let part = 1; count === undefined || items.length < count; part++) {
-      const result = await get(api + kind + '?state=draft&size=50&page=' + part);
+      const result = await readList(api + kind + '?state=draft&size=50&page=' + part);
       items.push(...result.items);
       count = result.total;
       if (result.items.length < 50) break;
@@ -63,7 +77,7 @@
   }
 
   async function readLive() {
-    const next = await get(sim ? '/api/fleet/state' : '/api/field/state');
+    const next = await readList(sim ? '/api/fleet/state' : '/api/field/state');
     if (!sim && (!Array.isArray(next.tasks) || (live.profile === 'rk' && next.profile !== 'rk')
       || (next.profile === 'rk' && (!next.vehicles || typeof next.vehicles !== 'object'
         || Array.isArray(next.vehicles) || typeof next.motion !== 'boolean')))) {
@@ -94,14 +108,6 @@
             if(missing.size&&Object.values(records).some(group=>group.some(r=>missing.has(r.id))))refreshStored=true;
           }
           live = next;
-          if(live.profile==='rk' && !el('fleet-link')){
-            const link=document.createElement('a');
-            link.id='cas-task-fleet-link';
-            link.className='button';
-            link.href='/tasks/fleet';
-            link.textContent='到站与车队调度';
-            el('heading-actions').prepend(link);
-          }
         } else if (next.fresh) {
           if (nativeMap.session !== next.session || nativeMap.connection !== next.connection) {
             nativeMap = {};
@@ -237,6 +243,7 @@
   function unavailable(row, operation) {
     if (operation === 'view') return '';
     if (!sim && liveError) return stateUnavailable;
+    if (!sim && recordErrors[row.bucket] && row.state === 'draft' && !row.submitted) return draftUnavailable;
     if (busy) return '正在提交操作';
     if(live.profile==='rk'){
       if(row.state==='draft'&&!row.submitted){
@@ -339,6 +346,8 @@
 
   function draw() {
     const listed = rows();
+    const incomplete = !sim && Boolean(recordErrors[mode] || liveError);
+    const countsReady = loaded && !incomplete;
     el('table').setAttribute('aria-busy', String(!loaded));
     for (const button of root.querySelectorAll('[data-cas-kind]')) {
       button.setAttribute('aria-pressed', String(button.dataset.casKind === mode));
@@ -353,7 +362,7 @@
       if (Object.hasOwn(stats, group)) stats[group]++;
     }
     for (const card of el('stats').querySelectorAll('[data-cas-stat]')) {
-      card.textContent = loaded ? String(stats[card.dataset.casStat]) : '—';
+      card.textContent = countsReady ? String(stats[card.dataset.casStat]) : '—';
       card.closest('button')?.setAttribute('aria-pressed',String((filtersApplied.state||'total')===card.dataset.casStat));
     }
     const found = listed.filter(matches);
@@ -364,7 +373,7 @@
         '是否循环', '状态', '优先级'];
     const rowsMarkup = found.slice((page - 1) * size, page * size).map(row=>tableRow(row,header)).join('');
     const empty = rowsMarkup ? '' : '<p class="cas-task-empty">' +
-      (loaded ? '暂无匹配任务' : '正在读取任务') + '</p>';
+      (!loaded ? '正在读取任务' : incomplete ? '任务列表未完整读取，请刷新。' : '暂无匹配任务') + '</p>';
     const focus = document.activeElement;
     setMarkup(el('table'), '<table data-kind="' + mode + '"><thead><tr>' +
       header.map(label => '<th scope="col">' + label + '</th>').join('') +
@@ -374,16 +383,20 @@
       Array.from(el('table').querySelectorAll('[data-task-token]')).find(button =>
         button.dataset.taskToken === focus.dataset.taskToken && button.dataset.casAction === focus.dataset.casAction)?.focus();
     }
-    el('count').textContent = '共 ' + found.length + ' 条';
+    el('count').textContent = countsReady ? '共 ' + found.length + ' 条' : incomplete ? '条数待核实' : '';
     el('current').textContent = page;
-    el('current').setAttribute('aria-label', '第 ' + page + ' / ' + pages + ' 页');
+    el('current').setAttribute('aria-label', countsReady ? '第 ' + page + ' / ' + pages + ' 页'
+      : '当前第 ' + page + ' 页，总页数待核实');
     const jump = el('jump');
     jump.max = pages;
     if (document.activeElement !== jump) jump.value = page;
     el('previous').disabled = page === 1;
     el('next').disabled = page >= pages;
-    const errors = [recordErrors[mode], !sim && liveError ? stateUnavailable + ' ' + liveError
-      : mode === 'path' ? liveError : ''].filter(Boolean);
+    const listIssue = recordErrors[mode] === readTimeout ? '草稿列表读取超时，旧草稿仅供查看。请点击刷新。' : recordErrors[mode];
+    const stateIssue = !sim && liveError ? (liveError === readTimeout
+      ? '调度状态暂不可用，列表仅供查看。' + readTimeout : stateUnavailable + ' ' + liveError)
+      : mode === 'path' ? liveError : '';
+    const errors = [listIssue, stateIssue].filter(Boolean);
     if (errors.length) {
       readWarning = errors.join(' · ');
       notice(readWarning, true);
@@ -610,6 +623,7 @@
     if (['delete', 'cancel'].includes(operation)) {
       if (!(await confirmTask(row, operation))) return;
       if (!sim && liveError) return notice(stateUnavailable, true);
+      if (!sim && operation === 'delete' && recordErrors[row.bucket]) return notice(draftUnavailable, true);
     }
     if (live.profile==='rk' && operation!=='delete'){
       if(operation==='execute'&&!window.confirm('确认在地图 #'+live.active_map_id+' 执行 '+row.taskName+'？'))return;
@@ -748,6 +762,7 @@
     event.preventDefault();
     if (el('save').disabled) return;
     if (editing && !sim && liveError) return notice(stateUnavailable, true, 'form-status');
+    if (editing && !sim && recordErrors[mode]) return notice(draftUnavailable, true, 'form-status');
     el('save').disabled = true;
     try {
       const data = formBody();
@@ -805,6 +820,11 @@
     }
   });
   document.getElementById('page-heading-actions')?.append(el('heading-actions'));
+  // Leave server-rendered links usable even if this script fails to load.
+  for (const section of root.querySelectorAll('[data-cas-init]')) section.inert = false;
+  el('new').disabled = el('refresh').disabled = false;
+  const loading = el('table').querySelector('.cas-task-empty');
+  if (loading) loading.textContent = '正在读取任务。';
   window.setInterval(() => {
     if (!busy && !document.hidden && !el('confirm-dialog').open) void refresh();
   }, 1800);

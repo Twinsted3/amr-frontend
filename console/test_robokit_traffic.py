@@ -11,6 +11,52 @@ from field.robokit_policy import checked_policy, business_rank
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_stop_prefix_uses_exact_immutable_mask_only_to_the_last_safe_stop(self):
+        from field.robokit_roads import CellMask, Roads
+
+        nodes = 'AHJKLMZ'
+        edges = list(zip(nodes, nodes[1:]))
+        zones = [CellMask({(0, 0), (2, 2)}), CellMask({(1, 2)}),
+                 CellMask({(2, 3)}), CellMask({(5, 4)}), CellMask({(8, 5)}), CellMask({(9, 0)})]
+        roads = Roads(dict(stations=dict.fromkeys(nodes), edges=[]), dict(advancedPointList=[]), None)
+        roads.zones = dict(zip(edges, zones))
+        roads.transit = set(nodes) - {'L'}
+        mask = {('obstacles', 0): CellMask({(1, 1)}), 'V1': zones[0], ('capacity', 0): {(8, 5)}}
+        legs, claim = roads.approach(edges, 'HLJMZ', mask, 'V1')
+        self.assertEqual(legs, [edges[:2]])
+        self.assertEqual(claim, set().union(*zones[:2]))
+        self.assertIsInstance(claim, CellMask)
+        self.assertEqual(claim.bounds, (0, 2, 0, 2))
+        self.assertIsNone(roads.approach(edges, 'LMZ', mask, 'V1'))
+        self.assertIsNone(roads.approach(edges, nodes, dict(mask, V2={(2, 2)}), 'V1'))
+        self.assertIsNone(roads.approach(edges, 'Z', {}, 'V1'))
+        self.assertIsNone(roads.approach(edges[:1], nodes, {}, 'V1'))
+        self.assertEqual(roads.zones, dict(zip(edges, zones)))
+
+    def test_waiting_line_matches_full_prefix_scan_with_mixed_occupancies(self):
+        from field.robokit_roads import CellMask, Roads
+
+        rng = random.Random(694)
+        for _ in range(300):
+            nodes = list(range(rng.randrange(2, 13)))
+            edges = list(zip(nodes, nodes[1:]))
+            roads = Roads(dict(stations=dict.fromkeys(nodes), edges=[]), dict(advancedPointList=[]), None)
+            roads.transit = {k for k in nodes if rng.randrange(5)}
+            stops = {k for k in nodes if rng.randrange(2)}
+            roads.zones = {e: CellMask((rng.randrange(-6, 7), rng.randrange(-6, 7))
+                                      for _ in range(rng.randrange(1, 6))) for e in edges}
+            occupied = {'V1': roads.zones[edges[0]]}
+            for name, cls in [('V2', set), (('case', 0), CellMask), (('capacity', 1), frozenset)]:
+                occupied[name] = cls((rng.randrange(-6, 7), rng.randrange(-6, 7)) for _ in range(5))
+            expected = None
+            for i in range(1, len(edges)):
+                zone = set().union(*[set(roads.zones[e]) for e in edges[:i]])
+                if any(zone & set(claim) for name, claim in occupied.items() if name != 'V1'):
+                    break
+                if nodes[i] in stops and nodes[i] in roads.transit:
+                    expected = ([edges[:i]], zone)
+            self.assertEqual(roads.approach(edges, stops, occupied, 'V1'), expected)
+
     def test_uncached_reach_keeps_the_extended_disc_until_retracted(self):
         from field.robokit_fleet import sweep, zone
         from field.robokit_roads import Roads

@@ -25,6 +25,153 @@ class Records(Check):
         self.goto('/tasks')
         expect(self.box('table')).to_have_attribute('aria-busy', 'false')
         expect(self.box('fleet-link')).to_be_visible()
+        expect(self.box('new')).to_be_enabled()
+        expect(self.box('refresh')).to_be_enabled()
+        expect(self.page.locator('[data-cas-init][inert]')).to_have_count(0)
+
+    def _counts(self, total, *, chain=False):
+        # An unread list cannot prove either zero tasks or the size of a preserved draft list.
+        expect(self.box('count')).to_have_text('条数待核实' if total is None else f'共 {total} 条')
+        if not chain:
+            values = ['—'] * 4 if total is None else [str(total), '0', '0', str(total)]
+            expect(self.box('stats').locator('[data-cas-stat]')).to_have_text(values)
+
+    def _repeat_entry(self, case, path, *, query='', script=False):
+        """Repeat the same entry with only the browser-side resource unavailable."""
+        p, t = self.page, self.t
+        self.ready()
+        self.box('fleet-link').click()
+        expect(self.item('rk-cars')).to_contain_text('V1')
+        self.item('rk-link').click()
+        expect(self.item('managed-vehicle-add')).to_be_visible()
+        held = []
+        target = t.url + path
+
+        def isolate(route):
+            assert route.request.method == 'GET'
+            held.append(route)
+            if script:
+                route.abort('failed')
+
+        p.route(target, isolate)
+        try:
+            with p.expect_request(target):
+                self.goto('/tasks' + query)
+            link = p.locator('a[href="/tasks/fleet"]')
+            expect(link).to_have_count(1)
+            expect(link).to_be_visible()
+            if script:
+                expect(self.box('new')).to_be_disabled()
+                expect(self.box('refresh')).to_be_disabled()
+                expect(p.locator('[data-cas-init][inert]')).to_have_count(4)
+                expect(self.box('table')).to_contain_text('F5 重新加载本页')
+                expect(self.box('stats').locator('[data-cas-stat]')).to_have_text(['—'] * 4)
+                expect(self.box('count')).to_be_empty()
+            else:
+                expect(self.box('notice')).to_contain_text('读取超时')
+                expect(self.box('table')).to_have_attribute('aria-busy', 'false')
+                expect(self.box('table')).not_to_contain_text('暂无匹配任务')
+                self._counts(None, chain=case == 'chain')
+            self.shot('isolated')
+        finally:
+            # Finish pending requests before removing the last route. Edge can
+            # release them immediately when the interception pattern is removed.
+            if not script:
+                for route in held:
+                    route.abort('aborted')
+            p.unroute(target, isolate)
+        assert held
+        if not script:
+            with p.expect_response(lambda r: r.url.startswith(target.rstrip('*')) and r.status == 200):
+                self.box('refresh').click()
+            expect(self.box('notice')).to_be_empty()
+            expect(self.box('table')).to_contain_text('暂无匹配任务')
+            self._counts(0, chain=case == 'chain')
+        expect(link).to_have_count(1)
+        link.click()
+        expect(self.item('rk-cars')).to_contain_text('V1')
+        p.locator('.rk-head a[href="/maps"]').click()
+        expect(self.item('map-import-open')).to_be_visible()
+        if script:
+            self.ready()
+            expect(self.box('table')).to_contain_text('暂无匹配任务')
+            self._counts(0)
+        assert not self.calls and not self.dialogs and not self.failures
+        assert not t.state()['tasks'] and not t.state()['vehicles']['V1']['owned']
+        assert not (t.folder / 'accepted-0.jsonl').stat().st_size
+        self.record(['T-reentry-' + case], '从车辆页再次进入，保留唯一车队调度入口，复验地图库跳转，无写请求')
+
+    def entry_script(self):
+        self._repeat_entry('script', '/cas-tasks.js', script=True)
+
+    def entry_state(self):
+        self._repeat_entry('state', '/api/field/state')
+
+    def entry_path(self):
+        self._repeat_entry('path', '/api/task-management/path?*')
+
+    def entry_chain(self):
+        self._repeat_entry('chain', '/api/task-management/chain?*', query='?tab=chain')
+
+    def entry_draft(self):
+        """A late draft read freezes the old draft. A delayed POST must retain a single revision."""
+        t, p = self.t, self.page
+        t.provision()
+        name = 'reentry-preserved'
+        record = t.api('task-management/path', dict(taskName=name, taskType='inspection', map_id=t.mid))
+        key = 'task-management/path/' + record['id']
+        self.ready()
+        expect(self.action(name, 'edit')).to_be_enabled()
+        self._counts(1)
+        held = []
+        target = t.url + '/api/task-management/path?*'
+
+        def pause(route):
+            held.append(route)
+
+        p.route(target, pause)
+        try:
+            with p.expect_request(target):
+                self.box('refresh').click()
+            expect(self.box('notice')).to_contain_text('读取超时')
+            expect(self.action(name, 'view')).to_be_enabled()
+            for keyname in ('edit', 'execute', 'delete'):
+                expect(self.action(name, keyname)).to_be_disabled()
+            self._counts(None)
+            self.shot('preserved')
+        finally:
+            for route in held:
+                assert route.request.method == 'GET'
+                route.abort('aborted')
+            p.unroute(target, pause)
+        assert held and not self.calls and t.api(key) == record
+        self.box('refresh').click()
+        expect(self.box('notice')).to_be_empty()
+        self._counts(1)
+        self.action(name, 'edit').click()
+        self.opened()
+        self.field('pathName').fill('reentry-checked')
+        held.clear()
+        target = t.url + '/api/' + key
+        p.route(target, pause)
+        try:
+            with p.expect_request(target):
+                self.box('save').click()
+            # Keep the write pending beyond the read deadline. The browser must not retry it.
+            p.wait_for_timeout(2600)
+            assert len(held) == 1 and held[0].request.method == 'POST'
+            assert not self.calls and t.api(key) == record
+            expect(self.box('save')).to_be_disabled()
+            with p.expect_response(lambda r: r.url == target and r.status == 200):
+                held[0].continue_()
+        finally:
+            p.unroute(target, pause)
+        expect(self.row('reentry-checked')).to_be_visible()
+        updated = t.api(key)
+        assert updated['id'] == record['id'] and updated['revision'] == record['revision'] + 1
+        assert updated['taskName'] == 'reentry-checked' and len(self.calls) == 1
+        assert self.calls[0]['method'] == 'POST' and not (t.folder / 'accepted-0.jsonl').stat().st_size
+        self.record(['T-reentry-draft'], '草稿读取超时后仅可查看，刷新后恢复。写入延迟超过读取时限，只提交一次')
 
     def tab(self, key):
         b = self.page.locator('[data-cas-kind=' + key + ']')
@@ -444,6 +591,7 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('folder', type=Path)
     names = ['draft', 'chain', 'reach', 'withdraw']
-    p.add_argument('--cases', nargs='+', choices=names, default=names)
+    entry_cases = ['entry_script', 'entry_state', 'entry_path', 'entry_chain', 'entry_draft']
+    p.add_argument('--cases', nargs='+', choices=names + entry_cases, default=names)
     args = p.parse_args()
     run_suite(Records, args.cases, args.folder, 37104, 18771, fixture)

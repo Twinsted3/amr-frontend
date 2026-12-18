@@ -75,6 +75,13 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False, robokit=
     content = web_file(mode, f'pages/{name}.html').read_text(encoding='utf-8')
     if name == 'vehicle-debug':
         content = content.replace('{vehicle_url}', f'/vehicles/{record_id}' if record_id else '/vehicles')
+    if name == 'cas-tasks':
+        # Navigation depends on the server configuration, not on the first successful status poll.
+        fleet_link = (
+            '<a id="cas-task-fleet-link" class="button" href="/tasks/fleet">到站与车队调度</a>'
+            if mode == 'field' and rk_config else ''
+        )
+        content = content.replace('<!-- RK_FLEET_LINK -->', fleet_link)
     for marker, filename in (('CONNECTION', 'fleet-connection'), ('TASK_FORM', 'task-form'),
                              ('TASK_LIST', 'task-list')):
         if f'<!-- {marker} -->' in content:

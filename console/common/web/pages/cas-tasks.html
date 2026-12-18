@@ -1,13 +1,15 @@
 <section class="cas-workspace" aria-label="任务管理">
   <div class="cas-task-toolbar">
-    <div class="cas-task-tabs" role="group" aria-label="任务分组">
+    <div class="cas-task-tabs" role="group" aria-label="任务分组" inert data-cas-init>
       <button type="button" data-cas-kind="path" aria-pressed="true">路径任务</button>
       <button type="button" data-cas-kind="chain" aria-pressed="false">自定义任务</button>
     </div>
-    <div class="actions" id="cas-task-heading-actions"><button type="button" id="cas-task-new" class="primary">新建任务</button>
-      <button type="button" id="cas-task-refresh">刷新</button></div>
+    <div class="actions" id="cas-task-heading-actions">
+      <!-- RK_FLEET_LINK -->
+      <button type="button" id="cas-task-new" class="primary" disabled>新建任务</button>
+      <button type="button" id="cas-task-refresh" disabled>刷新</button></div>
   </div>
-  <div class="cas-task-stats" id="cas-task-stats" aria-label="路径任务统计">
+  <div class="cas-task-stats" id="cas-task-stats" aria-label="路径任务统计" inert data-cas-init>
     <button type="button" data-cas-filter="total" aria-pressed="false">
       <span class="cas-task-stat-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/></svg>
@@ -33,7 +35,7 @@
       <span class="cas-task-stat-value"><strong data-cas-stat="pending">—</strong>待分配</span>
     </button>
   </div>
-  <form class="cas-task-filters" id="cas-task-filters" aria-label="筛选任务">
+  <form class="cas-task-filters" id="cas-task-filters" aria-label="筛选任务" inert data-cas-init>
     <label><span class="cas-task-visually-hidden">任务搜索</span><input name="search" type="search" maxlength="100" placeholder="搜索任务编号、名称或类型"></label>
     <label><span class="cas-task-visually-hidden">任务状态</span><select name="state">
       <option value="">全部状态</option><option value="pending">待执行</option><option value="running">进行中</option>
@@ -50,8 +52,8 @@
     <div class="actions"><button type="submit" class="primary">查询</button><button type="reset">重置</button></div>
   </form>
   <p class="cas-task-notice" id="cas-task-notice" role="status" aria-live="polite"></p>
-  <div class="cas-task-table" id="cas-task-table" aria-label="任务列表" role="region" tabindex="0" aria-busy="true"><p>正在读取任务。</p></div>
-  <div class="cas-task-pagination">
+  <div class="cas-task-table" id="cas-task-table" aria-label="任务列表" role="region" tabindex="0" aria-busy="true"><p class="cas-task-empty">正在读取任务。若操作按钮一直不可用，请按 F5 重新加载本页。</p></div>
+  <div class="cas-task-pagination" inert data-cas-init>
     <span id="cas-task-count" role="status"></span>
     <label><span class="cas-task-visually-hidden">每页条数</span><select id="cas-task-size">
       <option value="10">10 条 / 页</option><option value="20">20 条 / 页</option><option value="50">50 条 / 页</option>

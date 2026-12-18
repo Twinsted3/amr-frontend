@@ -172,16 +172,19 @@ class Roads:
         return [tuple(inbound[-1]), *(tuple(edge) for edge in departure)]
 
     def approach(self, edges, stops, areas, vehicle):
-        # Only an explicitly declared stop before the first blocked edge is executable.
-        cells = set()
-        best = None
-        for i, (a, b) in enumerate(edges[:-1], 1):
-            cells.update(self.cells(a, b))
-            if any(n != vehicle and not cells.isdisjoint(zone) for n, zone in areas.items()):
+        # Occupancy is fixed for this search. A prefix is clear iff every edge is clear.
+        parts = []
+        stop = 0
+        for a, b in edges[:-1]:
+            claim = self.cells(a, b)
+            if any(n != vehicle and not claim.isdisjoint(zone) for n, zone in areas.items()):
                 break
+            parts.append(claim)
             if b in stops and b in self.transit:
-                best = ([edges[:i]], cells.copy())
-        return best
+                stop = len(parts)
+        if not stop:
+            return None
+        return [edges[:stop]], CellMask.combine(parts[:stop])
 
     def alternative(self, start, end, areas, vehicle):
         """Search only free directed edges. Never truncate or replace an in-flight list."""

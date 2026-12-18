@@ -122,6 +122,16 @@ Windows 在干净 Git 工作树运行 `python -B tools/robokit_cas_suite.py runt
 
 对照实时扫图时，`observations.json` 的 `first_sample` 是首次达到预览条件的反馈。`samples` 是 6101 结束、取回结果后再次查询的会话统计。默认在预览后至少再等 3 帧。用新目录加 `--extra-frames 0` 可取消额外等待，结束前仍可能到达新帧。核实时前者只和控制器对应的前几帧比较，后者必须和完整流的帧数、数据字节数及合成的束数或点数一致。仅离线的 3D 试验不应收到实时数据。两次读数及 `wire.jsonl` 都保留，离线复核不建立连接。
 
+在 Windows 复查页面加载失败和恢复时，使用空闲的 18771–18775 端口及五组隔离的本机控制器。先结束使用同组端口的其他测试。在完整源码根目录执行下列命令，使用未存在的目录。
+
+~~~powershell
+python -B tools/robokit_records_browser.py runtime/recheck-entry --cases entry_script entry_state entry_path entry_chain entry_draft
+~~~
+
+前四项从车辆管理返回任务管理，依次在当前浏览器中中断任务脚本、挂起状态查询、挂起路径草稿或挂起自定义任务草稿。检查每项的 `isolated.png`、`browser.json` 和 `accepted-0.jsonl`。车队链接应只有一个，仍能打开车队和地图库。脚本缺失时依赖脚本的按钮应停用，重新加载可恢复。读取超时显示“条数待核实”，路径统计卡显示“—”。无任务的用例在恢复后才显示“共 0 条”。四项均无页面写请求或车端接单。
+
+最后一项预置路径草稿，暂停刷新后核实 `preserved.png` 中的旧草稿只能查看。恢复后再保存，延迟 2.6 s 才放行写请求。预期只有一次保存，修订号只增加 1，车端不执行。五项结论见 `summary.json`。不加 `--cases` 时仍运行原有草稿、任务链、到站和撤销四组。
+
 只复查任务状态中断时，在 Windows 完整工程根执行 `python -B tools/robokit_records_browser.py runtime/recheck-queue --cases withdraw`。V1 在 A1 待命，任务链已提交并排队。脚本先验证后端拒绝修改或删除已提交记录，再仅对这一个浏览器页面中断状态读取，并另外模拟模式变化。查 `withdraw/state-interruption.json` 与两张中断截图。恢复后确认取消一次，原库重启后仍为已取消，车端接单为零。
 
 ## 负载与补能复验
