@@ -533,11 +533,79 @@ def shape_profiles(root, base, http):
     (root / 'results.json').write_text(json.dumps(results, indent=2), encoding='utf8')
 
 
+def relay_profiles(root, base, http):
+    """One write per ticket. A missing 1012 field can never establish a de-energised relay."""
+    results = {}
+    for case, flags, expected in [
+        ('reported', ['--relay-feedback', 'reported'], 'verified'),
+        ('query-only', ['--relay-feedback', 'reported', '--omit', 'electric'], 'verified'),
+        ('omitted', [], 'acknowledged'),
+        ('stuck', ['--relay-feedback', 'stuck'], 'mismatch'),
+        ('number', ['--relay-feedback', 'number'], 'mismatch'),
+        ('conflict', ['--relay-feedback', 'conflict'], 'mismatch'),
+    ]:
+        folder = root / case
+        trial = Scenario(folder, base, http)
+        trial.controller_args += flags
+        records = []
+        with trial:
+            trial.provision()
+            for target in (True, False) if expected != 'mismatch' else (True,):
+                ticket = 'relay-on' if target else 'relay-off'
+                offer = dict(
+                    action='relay', parameters=dict(status=target), confirm=True, ticket=ticket,
+                    map_id=trial.mid, revision=1,
+                )
+                start = time.perf_counter_ns()
+                response = trial.command('device', **offer)
+                end = time.perf_counter_ns()
+                trial.record(dict(request=offer, response=response, start_ns=start, end_ns=end))
+                assert response['state'] == expected
+                assert response['confirmed'] is {'verified': True, 'mismatch': False, 'acknowledged': None}[expected]
+                proof = response['feedback']
+                assert proof['api'] == 1012 and proof['reported'] is (case != 'omitted')
+                if expected == 'verified':
+                    assert proof['electric'] is target and proof['push_reported'] is (case == 'reported')
+                if case == 'stuck':
+                    assert proof['electric'] is False
+                if case == 'number':
+                    assert type(proof['electric']) is int and proof['electric'] == 1
+                if case == 'conflict':
+                    assert proof['electric'] is True and proof['push_electric'] is False
+                records.append((ticket, expected))
+                reject(lambda: trial.command('device', **offer))
+            trial.command('release')
+        with closing(sqlite3.connect(trial.db.as_uri() + '?mode=ro', uri=True)) as db:
+            entries = db.execute('SELECT ticket, state FROM rk_device_ops WHERE api=6003 ORDER BY rowid').fetchall()
+            assert records == entries and not db.execute('SELECT 1 FROM rk_jobs').fetchone()
+        effects = list(map(json.loads, (folder / 'effects.jsonl').read_text().splitlines()))
+        assert all(row['op'] == 6003 for row in effects)
+        assert [row['relay'] for row in effects] == ([case != 'stuck', False] if len(records) == 2 else [case != 'stuck'])
+        frames = []
+        for line in (folder / 'packets.jsonl').read_text().splitlines():
+            row = json.loads(line)
+            packet = base64.b64decode(row['frame'], validate=True)
+            assert len(packet) == int.from_bytes(packet[4:8], 'big') + 16
+            op = int.from_bytes(packet[8:10], 'big')
+            if op in (6003, 16003, 1012, 11012):
+                frames.append((row['time_ns'], op))
+        assert sum(op == 6003 for _, op in frames) == len(records)
+        for line in (folder / 'http.jsonl').read_text(encoding='utf8').splitlines():
+            row = json.loads(line)
+            seen = [op for ns, op in frames if row['start_ns'] <= ns <= row['end_ns']]
+            assert seen[seen.index(6003):] == [6003, 16003, 1012, 11012]
+        results[case] = dict(tickets=records, effects=[r['relay'] for r in effects])
+    (root / 'results.json').write_text(json.dumps(results, indent=2), encoding='utf8')
+
+
 def run(folder, base, http):
     folder.mkdir(parents=True)
     results = {}
     for index, key in enumerate(('current', 'legacy')):
-        with Scenario(folder / key, base + index * 100, http + index, legacy=bool(index)) as trial:
+        site = Scenario(folder / key, base + index * 100, http + index, legacy=bool(index))
+        if not index:
+            site.controller_args += ['--relay-feedback', 'reported']
+        with site as trial:
             trial.exercise()
         examples, pushes, count = wire_frames(folder / key)
         (folder / key / 'vectors.json').write_text(json.dumps(examples, indent=2), encoding='utf8')
@@ -548,6 +616,7 @@ def run(folder, base, http):
         unavailable(folder / (key + '-unsupported'), examples, 1 if index else 2, base + 200 + index * 100)
         results[key]['unavailable'] = sorted(examples)
     shape_profiles(folder / 'shape-profiles', base, http)
+    relay_profiles(folder / 'relay-profiles', base, http)
     ids = set(results['current']['supported']) | set(results['legacy']['supported'])
     results['rpc_ids'] = sorted(ids)
     (folder / 'summary.json').write_text(json.dumps(results, indent=2), encoding='utf8')

@@ -350,6 +350,38 @@ def calibration_status(op, result):
     return dict(field=field, status=value['status'], desc=value.get('desc'))
 
 
+def relay_feedback(unit, target):
+    """Check the general relay after 6003. Never use a charging or emergency flag in its place."""
+    active = unit.wire.call(1012)
+    proof = dict(api=1012, reported='electric' in active)
+    if not proof['reported']:
+        # This is an optional signal. Absence cannot confirm even a request to turn it off.
+        return None, proof
+    proof['electric'] = active['electric']
+    if active['electric'] is not target:
+        return False, dict(proof, reason='1012 继电器状态类型或取值不符')
+
+    # A pre-write push can still be in flight at acknowledgement time.
+    unit.identify()
+    if not unit.owned(unit.wire.call(1060)):
+        return False, dict(proof, reason='继电器回读期间控制权变化')
+    stamp = unit.observe()['create_on']
+    deadline = time.monotonic() + 0.75
+    while time.monotonic() < deadline:
+        current = unit.observe()
+        if current['create_on'] != stamp:
+            if not unit.owned(current.get('current_lock')):
+                return False, dict(proof, reason='继电器回读期间推送控制权不符')
+            proof['push_reported'] = 'electric' in current
+            if proof['push_reported']:
+                proof['push_electric'] = current['electric']
+                if current['electric'] is not target:
+                    return False, dict(proof, reason='继电器主动回查与新推送不符')
+            return True, proof
+        time.sleep(0.025)
+    return None, dict(proof, reason='尚无新推送用于复核继电器状态')
+
+
 def expected_feedback(op, d, unit):
     """Only compare channels that actually provide a matching device observation."""
     call = unit.wire.call
@@ -366,6 +398,8 @@ def expected_feedback(op, d, unit):
             return cleared, alarms
         code = '54900' if key == 'warnings' else '52900'
         return any(code in a for a in alarms) == (op in (4800, 4802)), alarms
+    if op == 6003:
+        return relay_feedback(unit, d['status'])
     if op in (6001, 6002, 6020):
         rows = d if op == 6002 else [d]
         ports = call(1013)['DI' if op == 6020 else 'DO']

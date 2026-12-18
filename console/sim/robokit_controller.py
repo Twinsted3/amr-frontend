@@ -88,6 +88,7 @@ class Controller(Motion, Vehicle):
         self.stations = []
         self.audit = None
         self.equipment = Equipment()
+        self.relay_feedback = None
         self.edge_names = {}
         self.stock = set()
         self.unsupported = set(DRAFT)
@@ -176,6 +177,10 @@ class Controller(Motion, Vehicle):
 
     def status(self):
         s = super().status()
+        if self.relay_feedback and 6003 not in self.unsupported:
+            # 1012.electric is optional. The relay is not an emergency input.
+            value = self.equipment.relay
+            s[1012] = dict(s[1012], electric=int(value) if self.relay_feedback == 'number' else value)
         if self.queue:
             velocity = self.linear_speed if self.moving() else 0.0
             s[1005].update(vx=velocity, is_stop=abs(velocity) < 1e-6)
@@ -203,6 +208,8 @@ class Controller(Motion, Vehicle):
     def push(self):
         with self.lock:
             data = super().push()
+            if self.relay_feedback == 'conflict' and 'electric' in data:
+                data['electric'] = not data['electric']
             data.update(
                 slam_status=self.scan_type if self.scanning else 0,
                 task_type=7 if self.nav else 0,
@@ -547,6 +554,9 @@ class Controller(Motion, Vehicle):
                     or self.jog_until > time.monotonic()
                 ) and op != 3068:
                     return {'ret_code': 40102}
+                if op == 6003 and self.relay_feedback == 'stuck':
+                    check(type(data.get('status')) is bool)
+                    return {'ret_code': 0}  # Simulate an ACK without switching the relay.
                 return self.equipment.write(self, op, data)
             if op in (4005, 4006):
                 if op == 4005 and (set(data) != {'nick_name'} or not isinstance(data['nick_name'], str)):
@@ -874,6 +884,11 @@ if __name__ == '__main__':
     parser.add_argument('--initial-soc', action='append', default=[], metavar='V1=0.35', help='首次启动时按车设置电量')
     parser.add_argument('--without', type=int, nargs='+', default=[], help='模拟未安装的接口编号')
     parser.add_argument('--omit', nargs='+', default=[], help='19301 省略字段，主动查询仍保留')
+    parser.add_argument(
+        '--relay-feedback',
+        choices=('reported', 'stuck', 'number', 'conflict'),
+        help='隔离试验中为普通继电器提供 electric 状态，或注入卡滞、类型错误、推送相反。默认省略该字段',
+    )
     parser.add_argument('--push-id', type=int, choices=(19301, 9301), default=19301)
     parser.add_argument('--draft', choices=('goods', 'shelf'), help='显式选取争议页候选，并指定 4356 的清除对象')
     parser.add_argument('--legacy-location', action='store_true', help='旧版定位等待 2003 确认')
@@ -986,6 +1001,7 @@ if __name__ == '__main__':
         peer.faults.update(args.fault)
         peer.trace_output = trace
         peer.effects = effects
+        peer.relay_feedback = args.relay_feedback
         if args.draft:
             # A local fixture module in the optional 1000 features list. Both frame versions support
             # either profile, and neither profile changes the empty 4356 request or its reply.

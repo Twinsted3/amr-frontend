@@ -13,6 +13,79 @@ from sim.robokit_wire import CHANNELS
 
 
 class OptionsTest(unittest.TestCase):
+    def test_relay_feedback_requires_boolean_readback_and_matching_fresh_push(self):
+        from unittest.mock import Mock
+        from field.robokit_devices import expected_feedback
+
+        for target in (True, False):
+            for active, push, expected in [
+                ({}, dict(electric=target), None),
+                (dict(electric=target), {}, True),
+                (dict(electric=target), dict(electric=target), True),
+                (dict(electric=not target), dict(electric=target), False),
+                (dict(electric=target), dict(electric=not target), False),
+                (dict(electric=int(target)), {}, False),
+                (dict(electric=target), dict(electric=int(target)), False),
+                (dict(electric=None), {}, False),
+                (dict(electric=str(target)), {}, False),
+            ]:
+                with self.subTest(target=target, active=active, push=push):
+                    query = Mock(side_effect=lambda code: {1012: active, 1060: 'local'}[code])
+                    unit = SimpleNamespace(
+                        wire=SimpleNamespace(call=query),
+                        identify=Mock(),
+                        owned=lambda lock: lock == 'local',
+                        observe=Mock(side_effect=[
+                            dict(create_on='before', electric=not target, current_lock='local'),
+                            dict(create_on='after', current_lock='local', **push),
+                        ]),
+                    )
+                    confirmed, proof = expected_feedback(6003, dict(status=target), unit)
+                    self.assertIs(confirmed, expected)
+                    self.assertIs(proof['reported'], 'electric' in active)
+                    self.assertEqual(proof['api'], 1012)
+                    self.assertEqual(sum(c.args == (1012,) for c in query.call_args_list), 1)
+                    if expected:
+                        unit.identify.assert_called_once_with()
+                        self.assertEqual(unit.observe.call_count, 2)
+
+    def test_relay_old_sample_or_lost_ownership_is_not_confirmation(self):
+        from unittest.mock import Mock, patch
+        from field.robokit_devices import expected_feedback
+
+        for fresh, owner in [(False, 'local'), (True, 'other')]:
+            sample = dict(create_on='before', electric=True, current_lock='local')
+            unit = SimpleNamespace(
+                wire=SimpleNamespace(call=lambda code: {1012: dict(electric=True), 1060: 'local'}[code]),
+                identify=Mock(),
+                owned=lambda lock: lock == 'local',
+                observe=Mock(side_effect=[sample, dict(sample, create_on='after', current_lock=owner) if fresh else sample]),
+            )
+            with patch('field.robokit_devices.time.monotonic', side_effect=[0, 0, 3]), patch(
+                'field.robokit_devices.time.sleep'
+            ):
+                confirmed, proof = expected_feedback(6003, dict(status=True), unit)
+                self.assertIsNot(confirmed, True)
+                self.assertIn('reason', proof)
+
+    def test_general_relay_is_not_an_emergency_or_charging_relay(self):
+        from sim.robokit_controller import Controller
+
+        peer = Controller(1, 2, 1.0)
+        self.assertNotIn('electric', peer.status()[1012])
+        peer.relay_feedback = 'reported'
+        for target in (True, False):
+            peer.equipment.write(peer, 6003, dict(status=target))
+            self.assertIs(peer.status()[1012]['electric'], target)
+            self.assertIs(peer.push()['electric'], target)
+            self.assertNotIn('electric', peer.emergency)
+            self.assertFalse(any(peer.emergency.values()))
+            self.assertFalse(peer.charging)
+            self.assertFalse(peer.attached)
+        peer.unsupported.add(6003)
+        self.assertNotIn('electric', peer.status()[1012])
+        self.assertNotIn('electric', peer.push())
+
     def test_shape_profiles_require_exclusive_current_loopback_evidence(self):
         from field.robokit_devices import require_shape_profile
 
