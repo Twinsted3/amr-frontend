@@ -96,6 +96,7 @@ testroot=$(mktemp -d "$PWD/runtime/accept-XXXXXX")
 | 道路与多车 | `python3 -B tools/robokit_traffic_trial.py "$testroot/traffic"` 及 `python3 -B tools/robokit_incident_trial.py "$testroot/incident"` | 有解让行、无解停车、人工处理分列。checkpoint 核实首车在 K 中停后才提交 K 至 Y0。检查叠加故障与旧连接反馈 |
 | 选车与策略 | `python3 -B tools/robokit_selection_trial.py "$testroot/selection"` | 比对四种策略、改策略、等待提级和车型能力 |
 | 暂停与恢复 | `python3 -B tools/robokit_recovery_trial.py "$testroot/recovery"`，另用新目录并加 `--holding` | 同一授权对账，等待线后段只有重审通过才可发送 |
+| 逐车取权与离桩 | `python3 -B -m unittest discover -s console -p test_robokit_site.py -v` | 另用进程内的独立 TCP 端点检验部分取权、重启时出口被占、在桩停供、原意图核对和错误历史。检查首批段号、实际 3066 和 6005 次数、货物凭证及中止终态。与独立进程的联合试验分开记录 |
 | 故障、急停和时钟 | 顺序运行 `python3 -B tools/robokit_fault_trial.py "$testroot/fault"`、`python3 -B tools/robokit_safety_trial.py "$testroot/safety"`、`python3 -B tools/robokit_clock_trial.py "$testroot/clock"` | 明确 NotFound、已拒绝、无应答分开处理。仅改变控制器样例时间，不改计算机时钟 |
 | 升级 | `python3 -B tools/robokit_upgrade_trial.py "$testroot/upgrade"` | 依赖本地 Git 的 ee7cdcc。创建独立旧库、在线备份后升级。旧取货历史缺失时仍暂停属于预期，其他组核实旧单和新单。Windows 可加 `--browser` |
 

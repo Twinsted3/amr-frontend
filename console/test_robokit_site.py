@@ -20,6 +20,23 @@ from robokit_trial import roster, layout, wait
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_peer_body_check_matches_direct_raster_near_rounding_boundaries(self):
+        from field.robokit_fleet import body_clear, zone, sweep
+        from field.robokit_roads import CellMask
+
+        route = sweep([{'points': [(-3.25, -5.0), (7.75, 3.25), (10, -2.50)]}])
+        with self.assertRaises(ValueError):
+            body_clear(CellMask(), 0.0, 0.0)
+        rng = random.Random(41928)
+        centers = [(rng.uniform(-11, 18), rng.uniform(-14, 12)) for _ in range(350)]
+        for x in [-7.75, -7.25, -3.25, -0.25, 0.25, 8.25, 14.75, 15.25]:
+            for y in [-10.25, -9.75, -5.25, -0.25, 0.25, 3.75, 8.25]:
+                for step in (-1e-8, 0.0, 1e-8):
+                    centers.append((x + step, y - step))
+        for claim in (route, CellMask(route)):
+            for x, y in centers:
+                self.assertEqual(body_clear(claim, x, y), route.isdisjoint(zone([(x, y)])), (x, y))
+
     def test_unknown_foreign_status_does_not_mean_idle(self):
         segments = [dict(task_id='ours', source_id='A', id='B')]
         for code in (0, 7, 404):
@@ -1475,6 +1492,282 @@ class SiteTests(unittest.TestCase):
         self.start(n=n, speed=speed, drop=True, auto=auto)
         self.cfg['holding_stations'] = holding_stations(n, scene)
         self.provision(n, scene)
+
+    def wait_for_fleet_restart(self, size):
+        self.site.close()
+        self.site = RoboKitFleet(self.db, self.cfg, True)
+        wait(lambda: self.site.health()['online'] == size and all(not s.peer.owner for s in self.peers))
+
+    def test_recovery_with_partial_ownership_preserves_both_original_legs(self):
+        self.traffic(4, speed=8)
+        pickup = self.peers[2].peer
+        dock = self.peers[3].peer
+        self.submit(
+            dict(id='test', type='transport', robot='V3', pickup='P3', target='D3', exit='B3'),
+            dict(id='dock', type='charge', robot='V4', target='CP4', exit='B4'),
+        )
+        carrying = wait(lambda: next((j for j in self.site.snapshot()['tasks'] if j['id'] == 'test'
+                                         and j['state'] == 'executing' and j['leg'] == 1), None))
+        approaching = self.task('executing', 'dock')
+        self.assertEqual(carrying['custody']['holder'], 'V3')
+        self.assertEqual(approaching['leg'], 0)
+        self.wait_for_fleet_restart(4)
+        wait(lambda: pickup.station == 'D3' and not pickup.queue and dock.attached and not dock.queue)
+        for name in ('V4', 'V3', 'V2'):
+            self.op('acquire', name)
+        wait(lambda: all(self.site.snapshot()['vehicles'][k]['owned'] for k in ('V4', 'V3', 'V2')))
+        # With V1 missing, repeatedly checking a stopped vehicle must not create a departure intent.
+        wait(lambda: all(j['state'] == 'unknown' and '控制权' in j['detail'] and 'V1' in j['detail']
+                         for j in self.site.snapshot()['tasks']), 3)
+        for key, original in [('test', carrying), ('dock', approaching)]:
+            stopped = self.task('unknown', key)
+            self.assertNotIn('blocked_send', stopped)
+            for field in ('grant', 'leg', 'segments', 'map_id', 'command'):
+                self.assertEqual(stopped[field], original[field])
+        self.assertEqual([pickup.calls[3066], dock.calls[3066], dock.calls[6005]], [2, 1, 0])
+        with self.db.lock:
+            self.assertEqual(self.db.db.execute('SELECT count(*) FROM rk_intents').fetchone(), (3,))
+        # Restart once more while the service is fenced, then reacquire every vehicle.
+        self.wait_for_fleet_restart(4)
+        self.acquire()
+        for key, original in [('test', carrying), ('dock', approaching)]:
+            done = self.task('succeeded', key)
+            self.assertEqual(done['grant'], original['grant'])
+            self.assertEqual(done['command'], original['command'])
+            self.assertEqual(done['completed_legs'][original['leg']], original['segments'])
+            self.assertNotIn('blocked_send', done)
+        self.assertEqual([pickup.calls[3066], dock.calls[3066], dock.calls[6005]], [3, 2, 2])
+        self.assertFalse(dock.attached or dock.charging or pickup.load)
+        with self.db.lock:
+            self.assertEqual(self.db.db.execute('SELECT count(*) FROM rk_intents').fetchone(), (5,))
+            self.assertEqual(self.db.db.execute('SELECT count(*) FROM rk_cargo').fetchone(), (3,))
+
+    def test_partial_control_does_not_delay_cutoff_or_release_a_docked_vehicle(self):
+        self.upstream_site()
+        self.submit(dict(id='test', type='charge', robot='V1', target='CP', exit='E'))
+        charging = self.task('charging')
+        self.wait_for_fleet_restart(2)
+        self.op('acquire', 'V1')
+        self.task('charging')
+        self.site.request(dict(id='test', operation='stop_charge', robot='V1'), time.perf_counter_ns())
+        wait(lambda: not self.peer.charging)
+        def waiting():
+            row = self.site.snapshot()['tasks'][0]
+            return row if '控制权' in row['detail'] and row['state'] == 'unknown' else None
+        held = wait(waiting, 4)
+        self.assertEqual(held['power'], 'stopping')
+        self.assertEqual(held['leg'], 0)
+        self.assertNotIn('blocked_send', held)
+        self.assertTrue(self.peer.attached)
+        self.assertEqual(self.peer.calls[3066], 1)
+        self.assertEqual(self.peer.calls[6005], 2)
+        self.assertEqual(held['grant'], charging['grant'])
+        self.op('acquire', 'V2')
+        done = self.task('cancelled')
+        self.assertNotIn('complete_ns', done)
+        self.assertFalse(self.peer.charging or self.peer.attached)
+        self.assertEqual(self.peer.calls[3066], 2)
+        self.assertEqual(self.peer.calls[6005], 2)
+        self.assertEqual(self.peer.station, 'E')
+
+    def block_departures(self):
+        self.traffic(4, speed=16)
+        final_check = self.site.preflight
+
+        def intercept(job, unit, claim):
+            final_check(job, unit, claim)
+            if job['leg'] == len(job['legs']) - 1:
+                raise ValueError('试验拦截末段，未进入导航调用')
+
+        self.site.preflight = intercept
+        self.submit(
+            dict(id='test', type='transport', robot='V3', pickup='P3', target='D3', exit='B3'),
+            dict(id='dock', type='charge', robot='V4', target='CP4', exit='B4'),
+        )
+
+        def read_pair():
+            jobs = self.site.snapshot()['tasks']
+            if len(jobs) == 2 and all(j.get('blocked_send') and '原段尚未发出' in j['detail'] for j in jobs):
+                return {j['id']: j for j in jobs}
+
+        prior = wait(read_pair)
+        self.assertEqual(prior['test']['custody']['holder'], 'D3')
+        self.assertEqual(prior['dock']['leg'], 1)
+        self.assertFalse(self.peers[3].peer.charging)
+        self.assertTrue(self.peers[3].peer.attached)
+        self.wait_for_fleet_restart(4)
+        self.acquire()
+        rows = wait(read_pair)
+        result = {}
+        for k, j in rows.items():
+            self.assertEqual(j['blocked_send'], prior[k]['blocked_send'])
+            result[k] = dict(operation='retry_leg', id=k, grant=j['grant'], task_id=j['blocked_send']['task_id'],
+                             map_id=self.mid, revision=j['revision'], robot=j['vehicle'], confirm=True)
+        return result
+
+    def test_stopped_unsent_departures_recover_individually_from_original_ledger(self):
+        bodies = self.block_departures()
+        a = self.peers[2].peer
+        b = self.peers[3].peer
+        for key in ('dock', 'test'):
+            request = bodies[key]
+            current = self.task('unknown', key)
+            for bad in (dict(revision=-1), dict(robot='V2'), dict(task_id='unrelated'),
+                        dict(grant='stale'), dict(map_id=-1), dict(confirm=False)):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    self.site.request(dict(request, **bad), time.perf_counter_ns())
+            answer = self.site.request(request, time.perf_counter_ns())
+            self.assertEqual(answer['task_id'], request['task_id'])
+            with self.assertRaises(ValueError):
+                self.site.request(request, time.perf_counter_ns())
+            done = self.task('succeeded', key)
+            self.assertEqual(done['grant'], request['grant'])
+            self.assertEqual(done['segments'], current['segments'])
+            self.assertEqual(done['preflight_history'], [current['blocked_send']])
+            self.assertNotIn('blocked_send', done)
+            self.assertEqual(done['wire_sends'][-1]['task_id'], request['task_id'])
+            if key == 'dock':
+                self.assertEqual(a.calls[3066], 2)
+                self.assertEqual(self.task('unknown')['custody']['holder'], 'D3')
+        self.assertEqual([a.calls[3066], b.calls[3066], b.calls[6005]], [3, 2, 2])
+        self.assertFalse(b.charging or b.attached or a.load)
+        with self.db.lock:
+            self.assertEqual(self.db.db.execute('SELECT count(*) FROM rk_intents').fetchone(), (5,))
+            self.assertEqual(self.db.db.execute('SELECT count(*) FROM rk_cargo').fetchone(), (3,))
+
+    def test_unsent_exit_rejects_missing_or_conflicting_peer_evidence(self):
+        bodies = self.block_departures()
+        departure = bodies['dock']
+        wire = self.site.units['V4'].wire
+        original = wire.call
+        observed = self.task('unknown', 'dock')
+        prior = observed['completed_legs'][0][-1]['task_id']
+        claimed = observed['segments'][0]['task_id']
+
+        def apply_bad(kind, *args, **kwargs):
+            result = original(kind, *args, **kwargs)
+            if fault == 'powered' and kind == 1007:
+                return dict(result, charging=True)
+            if fault == 'contact' and kind == 1007:
+                return dict(result, auto_charge=False)
+            if kind == 1110 and args:
+                for row in result['task_status_package']['task_status_list']:
+                    if row['task_id'] == prior and fault == 'history':
+                        row['status'] = 404
+                    if row['task_id'] == claimed and fault == 'accepted':
+                        row['status'] = 4
+                if fault == 'empty':
+                    return dict(task_status_package=dict(task_status_list=[]))
+            return result
+
+        wire.call = apply_bad
+        for fault in ('history', 'empty', 'accepted', 'powered', 'contact'):
+            for key in ('dock', 'test'):
+                with self.subTest(fault=fault, order=key), self.assertRaises(ValueError):
+                    self.site.request(bodies[key], time.perf_counter_ns())
+        wire.call = original
+        self.assertEqual(self.task('unknown', 'dock')['blocked_send'], observed['blocked_send'])
+        self.assertEqual([s.peer.calls[3066] for s in self.peers], [0, 0, 2, 1])
+        self.assertEqual(self.peers[3].peer.calls[6005], 2)
+        self.assertTrue(self.peers[3].peer.attached)
+        self.site.request(departure, time.perf_counter_ns())
+        self.task('succeeded', 'dock')
+        self.assertEqual(self.peers[3].peer.calls[3066], 2)
+
+    def test_undock_after_reboot_still_waits_for_an_occupied_exit(self):
+        self.upstream_site()
+        self.submit(dict(id='test', type='charge', robot='V1', target='CP', exit='E'))
+        original = self.task('charging')
+        self.site.close()
+        # During the outage an independent, unassigned peer moved to the planned exit.
+        peer = self.peers[1].peer
+        with peer.lock:
+            peer.station = 'E'
+            peer.x, peer.y = peer.points['E']
+        self.site = RoboKitFleet(self.db, self.cfg, True)
+        wait(lambda: self.site.health()['online'] == 2 and all(not s.peer.owner for s in self.peers))
+        self.acquire()
+        self.task('charging')
+        self.assertEqual(self.site.snapshot()['vehicles']['V2']['station'], 'E')
+        self.site.request(dict(id='test', operation='stop_charge', robot='V1'), time.perf_counter_ns())
+        wait(lambda: not self.peer.charging)
+
+        def checked():
+            j = self.site.snapshot()['tasks'][0]
+            return j if self.peer.calls[3066] != 1 or '占用重叠' in j.get('detail', '') else None
+
+        held = wait(checked, 5)
+        self.assertEqual(self.peer.calls[3066], 1, 'dispatched into the occupied exit')
+        self.assertEqual(held['leg'], 0)
+        self.assertEqual(held['power'], 'stopping')
+        self.assertEqual(held['grant'], original['grant'])
+        self.assertTrue(self.peer.attached)
+        self.assertNotIn('blocked_send', held)
+        with peer.lock:
+            peer.station = 'A2'
+            peer.x, peer.y = peer.points['A2']
+        wait(lambda: self.site.snapshot()['vehicles']['V2']['station'] == 'A2')
+        done = self.task('cancelled')
+        self.assertEqual(done['grant'], original['grant'])
+        self.assertEqual(self.peer.calls[6005], 2)
+        self.assertEqual(self.peer.calls[3066], 2)
+        self.assertEqual(self.peer.station, 'E')
+
+    def test_exit_occupied_between_commit_and_send_must_be_reviewed_after_clearance(self):
+        self.upstream_site()
+        self.submit(dict(id='test', type='charge', robot='V1', target='CP', exit='E'))
+        charging = self.task('charging')
+        peer = self.peers[1].peer
+        initial = self.site.preflight
+        at_commit = []
+
+        def move_other_to(station):
+            with peer.lock:
+                peer.station = station
+                peer.x, peer.y = peer.points[station]
+            wait(lambda: self.site.units['V2'].observe()['current_station'] == station, 3)
+
+        def newly_occupied(job, unit, claim):
+            if job['leg'] == 1 and not at_commit:
+                at_commit.append(job['segments'][0]['task_id'])
+                move_other_to('E')
+            initial(job, unit, claim)
+
+        self.site.preflight = newly_occupied
+        self.site.request(dict(id='test', operation='stop_charge', robot='V1'), time.perf_counter_ns())
+
+        def blocked():
+            row = self.site.snapshot()['tasks'][0]
+            return row if row.get('blocked_send') and '原段尚未发出' in row['detail'] else None
+
+        job = wait(blocked, 6)
+        self.assertEqual(job['grant'], charging['grant'])
+        self.assertEqual(at_commit, [job['blocked_send']['task_id']])
+        self.assertIn('占用重叠', job['blocked_send']['detail'])
+        self.assertTrue(job['interrupted'] and self.peer.attached and not self.peer.charging)
+        request = dict(operation='retry_leg', id='test', robot='V1', task_id=at_commit[0],
+                       map_id=self.mid, grant=job['grant'], revision=job['revision'], confirm=True)
+        with self.assertRaisesRegex(ValueError, '占用重叠'):
+            self.site.request(request, time.perf_counter_ns())
+        move_other_to('A2')
+        for item in (
+            dict(interrupted=False), dict(interrupted_soc=None), dict(power_off_ns=0),
+            dict(contact_ns=job['power_stop_ns'] + 1), dict(leg=0), dict(power='starting'),
+            dict(wire_sends=job['wire_sends'] + [dict(task_id=at_commit[0])]),
+        ):
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                self.site.check_unsent(dict(job, **item))
+        self.assertEqual(self.peer.calls[3066], 1)
+        self.assertEqual(self.peer.calls[6005], 2)
+        self.assertEqual(self.task('unknown')['revision'], job['revision'])
+        self.site.request(request, time.perf_counter_ns())
+        done = self.task('cancelled')
+        self.assertNotIn('complete_ns', done)
+        self.assertFalse(self.peer.attached or self.peer.charging)
+        self.assertEqual(self.peer.calls[3066], 2)
+        self.assertEqual(self.peer.calls[6005], 2)
+        self.assertEqual(done['wire_sends'][-1]['task_id'], at_commit[0])
+        self.assertEqual(done['preflight_history'], [job['blocked_send']])
 
     def test_gate_restart_preserves_unsent_suffix(self):
         self.traffic(2)

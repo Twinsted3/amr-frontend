@@ -50,7 +50,8 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(j.state==='charging'&&j.power==='starting')op.push('stop_charge');
     if(j.state==='unknown'&&allows('redispatch')){
       if(j.missing&&j.kind==='move'&&!j.replayed&&!j.rejected_api&&canChange&&!j.cancel)op.push('resend');
-      if(j.blocked_send&&j.kind==='transport')op.push('retry_leg');
+      if(j.blocked_send&&allows(j.kind)&&(j.kind==='transport'||
+         (j.kind==='charge'&&j.leg===1&&!j.power&&j.power_off_ns)))op.push('retry_leg');
     }
     if(!held&&['failed','cancelled'].includes(j.state)&&j.grant&&j.kind==='move'&&canChange&&allows('redispatch'))op.push('redo');
     if(j.spec.work?.repeats>1&&!j.finish_cycle&&['paused','executing','checking'].includes(j.state))op.push('finish_cycle');
@@ -206,7 +207,8 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     const descriptions={
       receipt:'仅记录本机模拟人工工序。核实实际工作后填写结果，随后车辆将驶离。',
       resend:'核实 1110 返回的连续缺失后段，保留原授权和段号。只可重发一次。',
-      retry_leg:'仅用于确认未发出的搬运段，服务器将重新核对载荷、工位和车辆。',
+      retry_leg:j.kind==='charge'?'仅核实原桩已断电且从未发出的离桩段。核实原车与桩位后，确认将驶离。':
+        '仅核实从未发出的搬运段。服务器将复查原车、货物、工位及路权。',
       review_dock:'核对超时工位、实际停车位置、货叉与实物归属，填写复核说明。服务器仍会复查原段终态。',
       review_legacy_load:'请核对旧单取货点 '+(j.spec.pickup||'')+'、原段 '+(j.legacy_pickup||'')+
         ' 和实物当前归属 '+(j.legacy_holder||'')+'。填写核对依据。复核仅记录归属，暂不发车。',
@@ -220,6 +222,10 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     $('rk-change-caption').textContent=(j.vehicle||j.spec.robot||'自动选车')+' · 图版 #'+j.map_id+' · '+
       (cut?'选择要停靠的中间站。后段取消经确认后，须在任务列表点继续，核实停车后才能变更。':
        descriptions[op]||'变更会保留原始请求、原授权和历史时间记录。');
+    if(op==='retry_leg'&&j.segments?.length){
+      $('rk-change-caption').textContent+=' 本批 '+j.segments[0].source_id+' → '+j.segments.at(-1).id+
+        '，原首段号 '+j.blocked_send.task_id+'。';
+    }
     $('rk-change-cut').hidden=!cut&&op!=='confirm_clear';
     $('rk-change-cut').firstChild.textContent=op==='confirm_clear'?'实停站 ':'截停点 ';
     $('rk-change-target').hidden=op!=='replace';

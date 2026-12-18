@@ -56,6 +56,22 @@ def zone(points):
     return occupied_cells(points, radius=2.4)
 
 
+BODY = CellMask(zone([(0.0, 0.0)]))
+
+
+def body_clear(claim, x, y):
+    """Use the same half-metre grid and body as arbitration. Cull only disjoint bounds."""
+    require(claim, '空授权区域')
+    if not isinstance(claim, CellMask):
+        return claim.isdisjoint(zone([(x, y)]))
+    left, right, bottom, top = claim.bounds
+    dx0, dx1, dy0, dy1 = BODY.bounds
+    cx, cy = round(x * 2), round(y * 2)
+    if cx + dx1 < left or right < cx + dx0 or cy + dy1 < bottom or top < cy + dy0:
+        return True
+    return claim.isdisjoint(zone([(x, y)]))
+
+
 def sweep(edges):
     # occupied_cells uses the identical half-metre quantisation for circular envelopes.
     # Each repeated centre has exactly the same set of offsets.
@@ -235,7 +251,7 @@ class RoboKitFleet(
             if not j['leg'] and not j.get('commit_ns'):
                 j.update(commit_ns=stamp, command=j['segments'][0]['task_id'])
             self.busy.add(u.name)
-            self.pool.submit(self.transmit, j, u)
+            self.pool.submit(self.transmit, j, u, self.roads().held(j))
         batch.clear()
 
     def can_acquire(self, u, data):
@@ -884,7 +900,20 @@ class RoboKitFleet(
         if not initial or j.get('conflict') or len(batch) >= 6:
             self.flush_grants(batch)
 
-    def preflight(self, j, u):
+    def verify_fleet_control(self, vehicle, claim):
+        require(self.units.keys() == self.roster.keys(), '车辆连接不完整，原占用保留')
+        if len(self.units) > 1:
+            for other in self.units.values():
+                observed = other.observe()
+                self.verify_map(other, observed)
+                require(other.owned(observed.get('current_lock')), other.name + ' 控制权未确认，保留原授权')
+                if other.name != vehicle:
+                    require(
+                        body_clear(claim, observed['x'], observed['y']),
+                        other.name + ' 实际位置与原授权占用重叠，等待清场',
+                    )
+
+    def preflight(self, j, u, claim):
         # Do not reuse a prior check after waiting for a different controller's fresh frame.
         require(
             not self.stop.is_set()
@@ -937,11 +966,7 @@ class RoboKitFleet(
         require(not self.stop.is_set() and not self.error, '服务已冻结')
         if not j.get('output_ns'):
             j['checked_ns'] = time.perf_counter_ns()
-        if len(self.units) > 1:
-            for other in self.units.values():
-                observed = other.observe()
-                self.verify_map(other, observed)
-                require(other.owned(observed.get('current_lock')), '其他车控制权变化')
+        self.verify_fleet_control(u.name, claim)
         latest = u.observe()
         self.verify_map(u, latest)
         require(
@@ -975,7 +1000,7 @@ class RoboKitFleet(
                 problem = updated
         raise problem
 
-    def transmit(self, j, u):
+    def transmit(self, j, u, claim):
         sent = False
         reply_ns = None
         if not j.get('output_ns'):
@@ -985,7 +1010,7 @@ class RoboKitFleet(
             while True:
                 try:
                     with u.serial:
-                        self.preflight(j, u)
+                        self.preflight(j, u, claim)
                         u.wire.last_motion_ns = None
                         sent = True
                         u.wire.call(3066, {'move_task_list': j['segments']})
@@ -1226,6 +1251,9 @@ class RoboKitFleet(
                 u.wire.call(6005, {'status': False})
                 return
             require(p.get('charging') is False and u.wire.call(1007).get('charging') is False, '等待停供确认')
+            # Never delay cutting power. Keep the contact and the original arrival leg
+            # until the whole fleet can be verified, before committing a departure.
+            self.verify_fleet_control(u.name, area)
             j.setdefault('completed_legs', []).append(j['segments'])
             j.update(leg=1, power=None, power_off_ns=time.perf_counter_ns())
             self.dispatch_leg(j, u)
@@ -1351,6 +1379,11 @@ class RoboKitFleet(
         point = next(a for a in self.doc['advancedPointList'] if a['instanceName'] == end)
         if not point.get('ignoreDir') and 'dir' in point:
             require(abs(math.remainder(point['dir'] - p['angle'], math.tau)) < 0.1, '终点朝向不符')
+        # A reconnect may restore individual locks minutes apart. An unchanged grant
+        # does not justify retiring this leg or generating a new intent during that gap.
+        # Do this before recording fork/cargo side effects. The sender checks again.
+        if k + 1 < len(j['legs']):
+            self.verify_fleet_control(u.name, area)
         forks.feedback(j, u, p)
         if j['kind'] == 'transport':
             check_permits(p)
