@@ -1,6 +1,7 @@
 """Sidecar sampler for the PID of our own Linux loopback workload, including its child processes."""
 import argparse
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -10,25 +11,52 @@ import sys
 import time
 
 
+def _stat(base):
+    # The command name inside parentheses can itself contain a closing parenthesis.
+    return (base / 'stat').read_text().rsplit(') ', 1)[1].split()
+
+
+@contextmanager
+def _proc_access(base, started=None):
+    """A process can lose access to io and fd before its stat record disappears."""
+    try:
+        yield
+    except PermissionError as denied:
+        # Only retry the identity check. A live process with restricted access must
+        # still fail the measurement. Never turn an unreadable counter into zero.
+        for attempt in range(4):
+            if attempt:
+                time.sleep(0.005)
+            try:
+                current = _stat(base)
+            except (FileNotFoundError, ProcessLookupError):
+                raise ProcessLookupError(base.name) from denied
+            if current[0] in ('Z', 'X', 'x') or (started is not None and current[19] != started):
+                raise ProcessLookupError(base.name) from denied
+        raise
+
+
 def process(pid):
     base = Path('/proc') / str(pid)
-    fields = (base / 'stat').read_text().split(') ', 1)[1].split()
+    fields = _stat(base)
+    if fields[0] in ('Z', 'X', 'x'):
+        raise ProcessLookupError(pid)
     role = 'client'
     # Read only our own workload, and store neither paths nor process arguments.
-    args = (base / 'cmdline').read_bytes().split(b'\0')
-    if any(a.endswith(b'console/app.py') for a in args):
-        role = 'server'
-    if any(a.endswith(b'robokit_controller.py') for a in args):
-        role = 'controllers'
-    if fields[0] == 'Z':
-        raise ProcessLookupError()
-    io = {k: int(v) for k, v in (line.split(':') for line in (base / 'io').read_text().splitlines())}
+    with _proc_access(base, fields[19]):
+        args = (base / 'cmdline').read_bytes().split(b'\0')
+        if any(a.endswith(b'console/app.py') for a in args):
+            role = 'server'
+        if any(a.endswith(b'robokit_controller.py') for a in args):
+            role = 'controllers'
+        io = {k: int(v) for k, v in (line.split(':') for line in (base / 'io').read_text().splitlines())}
+        fd_count = len(list((base / 'fd').iterdir()))
     return role, dict(
         pid=pid,
         cpu_s=(int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK'),
         rss_bytes=int(fields[21]) * os.sysconf('SC_PAGE_SIZE'),
         threads=int(fields[17]),
-        fd=len(list((base / 'fd').iterdir())),
+        fd=fd_count,
         written_bytes=io.get('write_bytes', 0),
     )
 
@@ -39,16 +67,20 @@ def connection_counts(groups, proc=Path('/proc')):
     result = {role: dict(established=0, listening=0, other=0) for role in groups}
     for role, ids in groups.items():
         for pid in ids:
+            base = proc / str(pid)
+            sockets = []
             try:
-                for fd in (proc / str(pid) / 'fd').iterdir():
-                    try:
-                        link = os.readlink(fd)
-                    except FileNotFoundError:
-                        continue
-                    if link.startswith('socket:['):
-                        owners[link[8:-1]] = role
-            except FileNotFoundError:
+                with _proc_access(base):
+                    for fd in (base / 'fd').iterdir():
+                        try:
+                            link = os.readlink(fd)
+                        except FileNotFoundError:
+                            continue
+                        if link.startswith('socket:['):
+                            sockets.append(link[8:-1])
+            except (FileNotFoundError, ProcessLookupError):
                 continue
+            owners.update(dict.fromkeys(sockets, role))
     with (proc / 'net/tcp').open(encoding='ascii') as table:
         for line in table:
             data = line.split()
@@ -68,7 +100,9 @@ def sample(root, folder, *, connections=False):
     }
     nic = next(line for line in (proc / 'net/dev').read_text().splitlines() if line.strip().startswith('lo:'))
     link = list(map(int, nic.split(':')[1].split()))
-    children = (proc / str(root) / 'task' / str(root) / 'children').read_text().split()
+    base = proc / str(root)
+    with _proc_access(base):
+        children = (base / 'task' / str(root) / 'children').read_text().split()
     groups = defaultdict(Counter)
     pids = defaultdict(list)
     for pid in [root, *map(int, children)]:
@@ -79,7 +113,15 @@ def sample(root, folder, *, connections=False):
         except (FileNotFoundError, ProcessLookupError):
             if pid == root:
                 raise
-    files = {p.name: p.stat().st_size for p in folder.glob('runtime.db*') if p.is_file()}
+    files = {}
+    for path in folder.glob('runtime.db*'):
+        try:
+            if path.is_file():
+                files[path.name] = path.stat().st_size
+        except FileNotFoundError:
+            # SQLite can remove WAL and shared-memory files between directory reads.
+            if path.name not in ('runtime.db-wal', 'runtime.db-shm', 'runtime.db-journal'):
+                raise
     sockets = connection_counts(pids) if connections else None
     wall = time.time_ns()
     end = time.monotonic_ns()
@@ -105,30 +147,38 @@ def sample(root, folder, *, connections=False):
 
 
 def observe(pid, folder, output, period):
-    record = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
+    base = Path('/proc') / str(pid)
+    identity = _stat(base)[19]
+
+    def running():
+        try:
+            fields = _stat(base)
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        return fields[19] == identity and fields[0] not in ('Z', 'X', 'x')
+
+    record = (base / 'cmdline').read_bytes().split(b'\0')
     if not any(
         a.endswith((b'robokit_trial.py', b'robokit_endurance.py', b'robokit_load.py', b'robokit_shift.py'))
         for a in record
     ):
         raise RuntimeError('expected an isolated RoboKit workload driver')
-    identity = (Path('/proc') / str(pid) / 'stat').read_text().split(') ', 1)[1].split()[19]
     with output.open('x', encoding='utf8') as stream:
         next_sockets = 0
-        while True:
+        while running():
+            now = time.monotonic()
+            connections = now >= next_sockets
             try:
-                if (Path('/proc') / str(pid) / 'stat').read_text().split(') ', 1)[1].split()[19] != identity:
-                    break
-                now = time.monotonic()
-                connections = now >= next_sockets
-                print(
-                    json.dumps(sample(pid, folder, connections=connections), separators=(',', ':')),
-                    file=stream,
-                    flush=True,
-                )
-                if connections:
-                    next_sockets = now + 10
+                row = sample(pid, folder, connections=connections)
             except (FileNotFoundError, ProcessLookupError):
+                if running():
+                    raise
                 break
+            if not running():
+                break
+            print(json.dumps(row, separators=(',', ':')), file=stream, flush=True)
+            if connections:
+                next_sockets = now + 10
             time.sleep(period)
 
 

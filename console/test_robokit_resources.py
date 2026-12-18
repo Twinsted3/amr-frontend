@@ -8,7 +8,7 @@ from unittest.mock import patch
 import os
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from robokit_resources import clock_report, connection_counts
+from robokit_resources import clock_report, connection_counts, observe, process, sample
 
 
 class SamplerTests(unittest.TestCase):
@@ -25,6 +25,146 @@ class SamplerTests(unittest.TestCase):
         self.assertEqual((report['backward'], report['forward']), (1, 1))
         self.assertEqual([e['wall_minus_monotonic_ms'] for e in report['steps']], [-500, 700])
         self.assertEqual(report['steps'][0]['begin_ns'], 2_400_000_000)
+
+    def test_child_exits_while_reading_io(self):
+        # The first stat succeeds. Access to io may then be denied before /proc drops the PID.
+        for final in ('missing', 'zombie', 'changed', 'delayed'):
+            with self.subTest(final=final), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                base = root / '14'
+                base.mkdir()
+                stat = base / 'stat'
+                live = '14 (python) S ' + '0 ' * 18 + '81 0 0\n'
+                stat.write_text(live)
+                (base / 'cmdline').write_bytes(b'python\0console/sim/robokit_controller.py\0')
+                original = Path.read_text
+
+                def read(path, *args, **kwargs):
+                    if path == base / 'io':
+                        if final == 'missing':
+                            stat.unlink()
+                        if final == 'zombie':
+                            stat.write_text(live.replace(') S', ') Z'))
+                        if final == 'changed':
+                            stat.write_text(live.replace('81 ', '82 '))
+                        raise PermissionError('io')
+                    return original(path, *args, **kwargs)
+
+                with (
+                    patch('robokit_resources.Path', return_value=root),
+                    patch.object(Path, 'read_text', read),
+                    patch('robokit_resources.time.sleep', side_effect=lambda _: stat.unlink()),
+                    self.assertRaises(ProcessLookupError),
+                ):
+                    process(14)
+
+    def test_live_denial_is_not_a_disappearing_process(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            base = root / '14'
+            base.mkdir()
+            (base / 'stat').write_text('14 (python) S ' + '0 ' * 18 + '81 0 0\n')
+            (base / 'cmdline').write_bytes(b'python\0console/app.py\0')
+            original = Path.read_text
+
+            def read(path, *args, **kwargs):
+                if path == base / 'io':
+                    raise PermissionError('io denied')
+                return original(path, *args, **kwargs)
+
+            with (
+                patch('robokit_resources.Path', return_value=root),
+                patch.object(Path, 'read_text', read),
+                patch('robokit_resources.time.sleep'),
+                self.assertRaisesRegex(PermissionError, 'io denied'),
+            ):
+                process(14)
+
+    def test_socket_scan_denied_during_exit_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            base = root / '14'
+            stat = base / 'stat'
+            (base / 'fd').mkdir(parents=True)
+            (base / 'fd/8').touch()
+            (root / 'net').mkdir()
+            (root / 'net/tcp').write_text('')
+            with patch('robokit_resources.os.readlink', side_effect=PermissionError('readlink denied')):
+                stat.write_text('14 (python) Z ' + '0 ' * 18 + '81 0 0\n')
+                self.assertEqual(connection_counts({'server': [14]}, root)['server']['listening'], 0)
+                stat.write_text('14 (python) S ' + '0 ' * 18 + '81 0 0\n')
+                with patch('robokit_resources.time.sleep'), self.assertRaisesRegex(PermissionError, 'readlink denied'):
+                    connection_counts({'server': [14]}, root)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc lifecycle')
+    def test_exiting_linux_child_and_surviving_parent(self):
+        import subprocess
+
+        # Force the exit between stat and io using the real child PID, without changing user permissions.
+        original = Path.read_text
+        with subprocess.Popen([sys.executable, '-I', '-S', '-c', 'input()'], stdin=subprocess.PIPE) as child:
+            child_io = Path('/proc') / str(child.pid) / 'io'
+
+            def read(path, *args, **kwargs):
+                if path == child_io:
+                    child.communicate(b'\n', timeout=5)
+                    self.assertEqual(child.returncode, 0)
+                    raise PermissionError('exiting io')
+                return original(path, *args, **kwargs)
+
+            with tempfile.TemporaryDirectory() as folder, patch.object(Path, 'read_text', read):
+                row = sample(os.getpid(), Path(folder))
+            self.assertIn(os.getpid(), row['pids']['client'])
+            self.assertFalse(any(child.pid in group for group in row['pids'].values()))
+            self.assertEqual(child.returncode, 0)
+
+    def test_missing_counter_does_not_end_a_live_observation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            base = root / '12'
+            base.mkdir()
+            stat = base / 'stat'
+            stat.write_text('12 (python) S ' + '0 ' * 18 + '70 0 0\n')
+            (base / 'cmdline').write_bytes(b'python\0tools/robokit_shift.py\0')
+            with (
+                patch('robokit_resources.Path', return_value=root),
+                patch('robokit_resources.sample', side_effect=FileNotFoundError('host statistic')),
+                self.assertRaisesRegex(FileNotFoundError, 'host statistic'),
+            ):
+                observe(12, root, root / 'missing.jsonl', 0.1)
+
+            def exit_during_sample(*args, **kwargs):
+                stat.unlink()
+                raise ProcessLookupError('exited')
+
+            with (
+                patch('robokit_resources.Path', return_value=root),
+                patch('robokit_resources.sample', exit_during_sample),
+            ):
+                observe(12, root, root / 'exiting.jsonl', 0.1)
+            self.assertEqual((root / 'exiting.jsonl').read_bytes(), b'')
+
+    def test_new_driver_pid_is_never_written_to_the_old_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            base = root / '12'
+            base.mkdir()
+            stat = base / 'stat'
+            start = '12 (test) driver) S ' + '0 ' * 18 + '70 0 0\n'
+            stat.write_text(start)
+            (base / 'cmdline').write_bytes(b'python\0tools/robokit_shift.py\0')
+
+            def reuse(*args, **kwargs):
+                stat.write_text(start.replace('70 ', '71 '))
+                return dict(pid=12)
+
+            with (
+                patch('robokit_resources.Path', return_value=root),
+                patch('robokit_resources.sample', reuse),
+                patch('robokit_resources.time.sleep', side_effect=AssertionError('PID was reused')),
+            ):
+                observe(12, root, root / 'changed.jsonl', 0.1)
+            self.assertEqual((root / 'changed.jsonl').read_bytes(), b'')
 
     def test_counts_only_owned_loopback_and_handles_deleted_fd(self):
         with tempfile.TemporaryDirectory() as area:

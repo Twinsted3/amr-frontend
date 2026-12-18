@@ -150,18 +150,21 @@ python3 -B -u tools/robokit_shift.py "$out" --count 100 --speed 1.5 --drain 0.00
 driver=$!
 python3 -B tools/robokit_resources.py "$out-host.jsonl" --pid "$driver" --folder "$out" &
 sampler=$!
-wait "$driver"
-driver_status=$?
-wait "$sampler"
-sampler_status=$?
+driver_status=0
+sampler_status=0
+wait "$driver" || driver_status=$?
+wait "$sampler" || sampler_status=$?
 echo "driver=$driver_status sampler=$sampler_status"
-python3 -B tools/robokit_resources.py "$out-host.jsonl" --folder "$out" > "$out-host.json"
+if [ "$driver_status" = 0 ] && [ "$sampler_status" = 0 ]; then
+  python3 -B tools/robokit_resources.py "$out-host.jsonl" --folder "$out" > "$out-host.json"
+fi
 ~~~
 
 1. 先检查两个退出码都是 0。另一个终端用 `tail -n 2 运行目录/samples.jsonl` 看在线数、最老未结单、保护原因和等待。正常结束后查 window.json、arrivals.json、census.json、independent.json 与同级资源文件。运行失败先保留 failure.json、原库、进程日志、未结授权和实际到单，未跑完的样本单列。
 2. 同版本 1 h 完整核查后再以 28,800 秒做 8 h。后续 24 h、72 h 分档使用真实经过时间。固定计划按 4 车分组，首批齐发，后续错峰。速度和电池耗用均为测试设定，禁止用运动加速倍数换算长稳时长。
 3. 业务、自动补能和让行分账。对每笔单先查原始到达至实际 3066 成功写出，再看控制器接单和最终清场。客户端写完后才取时间，另一进程可能先入队，负差保留。跨机时间不可直接相减。到达等待线、另选车、有效绕行和清场分列。未结束、无输出和无冲突样本均须说明。
 4. 采样进程从 Linux 的 /proc 读取本次服务、控制器和驱动的 PID、CPU、驻留内存、线程和文件描述符，默认约 2 秒一次，约 10 秒统计本轮所属回环 TCP 套接字。CPU 统一除以可见逻辑核数，内存除以整机内存。网络速率取回环口，可能含本机其他通信。按角色和整机分别报告。几何审计使用采样位置、线性插值和给定圆盘，在直线试验图核对授权与运动。该模型不能标定实际货叉尺寸、制动、路面或现场载荷。
+5. 驱动会先停止服务器，随后等待各控制器写完记录。采样器在读取进程 I/O 或文件描述符时遇到拒绝访问，会复查进程状态。只跳过已退出或已更换身份的进程。仍在运行且权限不足、主机计数缺失均按采样失败处理。保留原始记录和两个退出码，换新目录复跑。不要提权或用零补齐计数。只比较同一组 PID 的连续采样，按业务窗口核实覆盖时间和缺失样本。
 
 ### 多日记录和离线核对
 
