@@ -10,11 +10,11 @@ from datetime import datetime, timezone
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from std_msgs.msg import String
 from ament_index_python.packages import get_package_share_directory
+from warehouse_sim.ros_process import run_node
 from warehouse_sim.gazebo_map_switch import GazeboMapSwitch
 from warehouse_sim.layout import obstacle_rectangles
 from warehouse_sim.web_requests import validate_request
@@ -176,17 +176,12 @@ class Dashboard(Node):
         with self.lock:
             self.scenario = json.loads(msg.data)
 
+    def stop(self):
+        try:
+            self.server.shutdown()
+        finally:
+            self.server.server_close()
+
 
 def main():
-    rclpy.init()
-    n = Dashboard()
-    try:
-        rclpy.spin(n)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        n.server.shutdown()
-        n.server.server_close()
-        n.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+    run_node(Dashboard)

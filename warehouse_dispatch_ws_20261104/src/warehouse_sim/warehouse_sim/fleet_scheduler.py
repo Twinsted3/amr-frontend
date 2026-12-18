@@ -14,6 +14,7 @@ from sensor_msgs.msg import BatteryState, LaserScan
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from ament_index_python.packages import get_package_share_directory
+from warehouse_sim.ros_process import run_node
 from warehouse_sim.pose_tracker import PoseTracker
 from warehouse_sim.route_graph import occupied_cells
 from warehouse_sim.fleet_core import Fleet
@@ -397,19 +398,18 @@ class FleetScheduler(Node):
             snapshot['durability']['regional_holds'] = self.durable.regional_holds
         self.state.publish(String(data=json.dumps(snapshot, ensure_ascii=False)))
 
+    def stop(self):
+        try:
+            (self.run / 'final_state.json').write_text(
+                json.dumps(self.fleet.snapshot(), indent=2), encoding='utf8'
+            )
+        finally:
+            try:
+                self.log.close()
+            finally:
+                if self.durable:
+                    self.durable.close()
+
 
 def main():
-    rclpy.init()
-    node = FleetScheduler()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        (node.run/'final_state.json').write_text(json.dumps(node.fleet.snapshot(), indent=2), encoding='utf8')
-        node.log.close()
-        if node.durable:node.durable.close()
-        if node.owner:node.owner.close()
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+    run_node(FleetScheduler)
