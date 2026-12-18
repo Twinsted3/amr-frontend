@@ -129,6 +129,7 @@ class Controller(Motion, Vehicle):
 
     def tick(self):
         now = time.monotonic()
+        manual_complete = False
         if self.height_target is not None and not any(self.emergency.values()):
             diff = self.height_target - self.fork['fork_height']
             done = (
@@ -143,6 +144,7 @@ class Controller(Motion, Vehicle):
                     done = 0.0
             if done is not None:
                 self.height_target = None
+                manual_complete = True
                 self.trace_motion('height-stable')
         if self.debug and not any(self.emergency.values()):
             duration = min(now - self.last, self.debug['left'])
@@ -154,6 +156,8 @@ class Controller(Motion, Vehicle):
             if self.debug['left'] <= 0:
                 self.nav = 4
                 self.debug = None
+                manual_complete = True
+                self.trace_motion('debug-stop')
         if self.charging:
             self.soc = min(1.0, self.soc + (now - self.last) * self.charge_rate)
         if self.last < self.jog_until:
@@ -162,12 +166,18 @@ class Controller(Motion, Vehicle):
             self.x += self.velocity * dt * math.cos(self.angle)
             self.y += self.velocity * dt * math.sin(self.angle)
             self.station = ''
+            if now >= self.jog_until:
+                manual_complete = True
+                self.trace_motion('jog-stop')
         elapsed = max(0.0, now - self.last)
         self.last = now
         self.advance(elapsed)
         if self.incident:
             self.incident.observe(self)
-        if self.charging or self.debug or self.height_target is not None or self.jog_until > now:
+        if manual_complete:
+            # The last step cannot rely on another request or a graceful process exit.
+            self.checkpoint(True)
+        elif self.charging or self.debug or self.height_target is not None or self.jog_until > now:
             self.trace_motion('sample')
             self.checkpoint()
 
@@ -823,8 +833,33 @@ class Station:
 
     def serve(self):
         while not self.stop.is_set():
-            for server in select.select(self.servers, [], [], 0.15)[0]:
+            for server in select.select(self.servers, [], [], 0.1)[0]:
                 server.handle_request()
+            # Accepted controller work outlives a TCP connection. Advance the same
+            # monotonic clock even with no subscribers, without generating new requests.
+            peer = self.peer
+            with peer.lock:
+                if self.stop.is_set() or time.monotonic() - peer.last < 0.075:
+                    continue
+                if (
+                    peer.queue
+                    or peer.charging
+                    or peer.debug
+                    or peer.height_target is not None
+                    or peer.last < peer.jog_until
+                    or peer.incident
+                ):
+                    peer.tick()
+                if (
+                    peer.motion_log
+                    and peer.station
+                    and peer.finished
+                    and not peer.queue
+                    and not any(getattr(peer, 'clients', {}).values())
+                ):
+                    # An arrived vehicle can be waiting at a gate without a queued
+                    # segment. Record its actual position during a service outage.
+                    peer.trace_motion('sample')
 
     def close(self):
         self.stop.set()

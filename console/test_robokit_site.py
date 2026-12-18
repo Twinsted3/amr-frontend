@@ -601,6 +601,169 @@ class SiteTests(unittest.TestCase):
         self.site.apply(self.mid)
         self.assertEqual(self.site.map_state()['active_map_id'], self.mid)
 
+    def disconnect_all(self):
+        """Close the service, then observe the simulator without polling any TCP endpoint."""
+        self.site.close()
+        self.site = None
+
+        def disconnected():
+            with self.peer.lock:
+                return self.peer.owner is None and not any(self.peer.clients.values())
+
+        wait(disconnected, 4)
+        with self.peer.lock:
+            return self.peer.calls.copy()
+
+    def test_motion_and_completion_without_any_tcp_client(self):
+        from io import StringIO
+
+        self.start(speed=3, drop=True)
+        self.provision()
+        with self.peer.lock:
+            self.peer.motion_log = StringIO()
+        self.submit(dict(id='test', target='B1'))
+        original = self.task('executing')
+        calls = self.disconnect_all()
+        start = time.perf_counter_ns()
+        with self.peer.lock:
+            task = self.peer.queue[0]['task_id']
+        wait(lambda: self.peer.finished == task, 5)
+        with self.peer.lock:
+            self.assertFalse(any(self.peer.clients.values()))
+            self.assertEqual(self.peer.calls, calls)
+            self.assertEqual(self.peer.history[task], 4)
+            self.assertEqual(self.peer.station, 'B1')
+            events = list(map(json.loads, self.peer.motion_log.getvalue().splitlines()))
+        offline = [e for e in events if e['ns'] > start and e['task_id'] == task]
+        self.assertGreaterEqual(len({e['position'][0] for e in offline if e['event'] == 'sample'}), 3)
+        self.assertEqual([e['task_id'] for e in offline if e['event'] == 'completed'], [task])
+        self.site = RoboKitFleet(self.db, self.cfg, True)
+        wait(lambda: self.site.health()['online'] == 1)
+        self.acquire()
+        self.assertEqual(self.task('succeeded')['grant'], original['grant'])
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_disconnected_controller_charges_without_issuing_an_exit(self):
+        self.start()
+        with self.peer.lock:
+            self.peer.soc = 0.55
+            self.peer.charge_rate = 0.03
+        self.provision()
+        self.submit(dict(id='test', type='charge', robot='V1', target='CP', exit='B1'))
+        self.task('charging')
+        calls = self.disconnect_all()
+        level = self.peer.soc
+        wait(lambda: self.peer.soc >= level + 0.012, 2)
+        with self.peer.lock:
+            self.assertTrue(self.peer.attached and self.peer.charging)
+            self.assertEqual(self.peer.station, 'CP')
+            self.assertFalse(self.peer.queue)
+            self.assertEqual(self.peer.calls, calls)
+            self.assertEqual(calls[6005], 1)
+            self.assertEqual(calls[3066], 1)
+
+    def test_paused_controller_stays_stopped_without_any_tcp_client(self):
+        self.check_disconnected_stop('paused')
+
+    def test_emergency_stop_holds_without_any_tcp_client(self):
+        self.check_disconnected_stop('emergency')
+
+    def check_disconnected_stop(self, reason):
+        self.start(speed=2)
+        self.provision()
+        self.submit(dict(id='test', target='B1'))
+        self.task('executing')
+        if reason == 'paused':
+            self.control('pause')
+            self.task('paused')
+        else:
+            with self.peer.lock:
+                self.peer.emergency['emergency'] = True
+        calls = self.disconnect_all()
+        with self.peer.lock:
+            first = self.peer.last
+            at = self.peer.x, self.peer.y
+            segment = self.peer.queue[0]['task_id']
+        wait(lambda: self.peer.last >= first + 0.3, 2)
+        with self.peer.lock:
+            self.assertEqual((self.peer.x, self.peer.y), at)
+            self.assertEqual(self.peer.linear_speed, 0)
+            self.assertEqual(self.peer.history[segment], 3 if reason == 'paused' else 2)
+            self.assertEqual(self.peer.calls, calls)
+            self.assertEqual(self.peer.calls[3002], 0)
+
+    def test_stationary_offline_samples_survive_the_end_of_a_batch(self):
+        from io import StringIO
+
+        self.start()
+        self.provision()
+        self.submit(dict(id='test', target='B1'))
+        self.task('succeeded')
+        calls = self.disconnect_all()
+        with self.peer.lock:
+            self.peer.motion_log = StringIO()
+
+        def samples():
+            with self.peer.lock:
+                return list(map(json.loads, self.peer.motion_log.getvalue().splitlines()))
+
+        wait(lambda: len(samples()) >= 3, 2)
+        rows = samples()
+        self.assertTrue(all(s['event'] == 'sample' and s['station'] == 'B1' for s in rows))
+        self.assertTrue(all(s['queue'] == 0 and s['vx'] == 0 and not s['task_id'] for s in rows))
+        self.assertEqual(len({tuple(s['position']) for s in rows}), 1)
+        self.assertEqual(self.peer.calls, calls)
+
+    def enable_controller_checkpoint(self):
+        with self.peer.lock:
+            self.peer.restore(Path(self.temp.name) / 'controller', False)
+            self.peer.checkpoint(True)
+
+    def restored_controller(self):
+        from sim.robokit_controller import Controller
+
+        peer = Controller(1, 2, self.peer.speed)
+        peer.restore(self.peer.state_file.parent, False)
+        self.assertFalse(peer.owner or peer.queue or peer.debug or peer.jog_until)
+        self.assertIsNone(peer.height_target)
+        return peer
+
+    def test_disconnected_lift_persists_terminal_height_before_shutdown(self):
+        self.start()
+        self.enable_controller_checkpoint()
+        self.assertFalse(self.op('fork', height=1.5)['confirmed'])
+        calls = self.disconnect_all()
+        wait(lambda: self.peer.height_target is None, 4)
+        with self.peer.lock:
+            self.assertEqual(self.peer.calls, calls)
+            self.assertAlmostEqual(self.peer.fork['fork_height'], 1.5)
+            self.assertAlmostEqual(self.restored_controller().fork['fork_height'], 1.5)
+
+    def check_disconnected_manual_stop(self, op, distance):
+        import math
+
+        self.start()
+        self.provision()
+        self.enable_controller_checkpoint()
+        start = self.peer.x, self.peer.y
+        if op == 'jog':
+            self.op('jog', direction='forward')
+        else:
+            self.op('translate', amount=distance, speed=0.1)
+        calls = self.disconnect_all()
+        wait(lambda: not self.peer.debug and self.peer.last >= self.peer.jog_until, 4)
+        with self.peer.lock:
+            self.assertEqual(self.peer.calls, calls)
+            self.assertAlmostEqual(math.dist(start, (self.peer.x, self.peer.y)), distance, delta=0.002)
+            copy = self.restored_controller()
+            self.assertEqual((copy.x, copy.y, copy.station), (self.peer.x, self.peer.y, ''))
+
+    def test_timed_jog_persists_stop_position_with_no_network(self):
+        self.check_disconnected_manual_stop('jog', 0.025)
+
+    def test_manual_translation_persists_stop_position_with_no_network(self):
+        self.check_disconnected_manual_stop('translate', 0.15)
+
     def test_restart_paused_lost_reply(self):
         self.start(drop=True, speed=2.5)
         self.provision()
