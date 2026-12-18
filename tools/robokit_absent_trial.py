@@ -9,7 +9,7 @@ import json
 import sqlite3
 import time
 import traceback
-from robokit_protocol_trial import Scenario
+from robokit_protocol_trial import Scenario, frame_start
 from robokit_permission_trial import inputs, save
 
 
@@ -54,7 +54,7 @@ def inspect(root, expected):
             and r['port'] == request['port']
             and p[:4] == body[:4]
             and int.from_bytes(p[10:12], 'big') == api
-            and request['time_ns'] <= r['time_ns'] <= item['returned_ns']
+            and request['time_ns'] <= frame_start(r) <= item['returned_ns']
         ]
         assert len(replies) == 1, (sample, api, len(replies))
         resp_line, reply, data = replies[0]
@@ -76,6 +76,9 @@ def inspect(root, expected):
                 reply=int.from_bytes(data[8:10], 'big'),
                 status=item['status'],
                 code=code,
+                tx_begin_ns=reply.get('tx_begin_ns'),
+                tx_logged_ns=reply['time_ns'],
+                http_returned_ns=item['returned_ns'],
             )
         )
     assert not ops and [v['sample'] for v in seen] == expected

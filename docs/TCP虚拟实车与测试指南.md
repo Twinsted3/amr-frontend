@@ -85,7 +85,7 @@ testroot=$(mktemp -d "$PWD/runtime/accept-XXXXXX")
 | 普通继电器 | 同上，核对 `relay-profiles/results.json`、各组的 `http.jsonl`、`packets.jsonl`、`effects.jsonl` 及库中原票据 | 虚拟控制器默认省略可选的 `electric`。`--relay-feedback reported` 与额外加 `--omit electric` 两组都能用 1012 核实开关。仅应答、卡滞、数字冒充布尔和推送冲突四组均不得报已核实。一个票据只有一次 6003 写入。充电继电器和急停分开验证 |
 | 具名动态障碍物 | `python3 -B tools/robokit_obstacle_trial.py "$testroot/obstacles"` | 7 组独立库，含车体坐标变换、地图矩形、双端重启、跨车改道、外部新增及具名解除，Windows 可加 `--edge` |
 | 服务器未授权或只读 | `python3 -B tools/robokit_permission_trial.py "$testroot/permissions"` | 对比 no-capability 和 read-only。配置拒绝，目标请求未发送，无写入记录或执行动作 |
-| 服务器允许但设备未安装 | `python3 -B tools/robokit_absent_trial.py "$testroot/absent"` | 观察 read、write、legacy 的 checks.json，核对控制器明确拒绝和服务存储状态 |
+| 服务器允许但设备未安装 | `python3 -B tools/robokit_absent_trial.py "$testroot/absent"` | 观察 read、write、legacy 的 checks.json，核对控制器明确拒绝和服务存储状态。控制器仅在 TCP 写入成功后记录该帧。用写入前的 `tx_begin_ns` 核对所属请求窗口，保留写完后记日志的 `time_ns`，后者可晚于 HTTP 返回。旧记录仅有后者。两者均不替代服务器派单的实际输出时间 |
 | 辅助通道 | `python3 -B tools/robokit_maplog_trial.py "$testroot/maplog"` | 17002、旧版 UDP、三维附件、错误应答及拒绝路径。1780 应答号仍是样例。结束后在原命令末尾加 `--review` 只读核对扫图流量和报文 |
 | 地图切换 | `python3 -B tools/robokit_cutover_trial.py "$testroot/cutover"` | 四车和五车在途拒绝，部分拒载和重启后冻结，退回旧图后再上新版本 |
 | 任务变更 | `python3 -B tools/robokit_order_trial.py "$testroot/order"` | 排队、停稳、截停、替换、改派和带货拒绝 |

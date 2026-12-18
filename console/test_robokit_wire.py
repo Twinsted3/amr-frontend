@@ -14,6 +14,46 @@ from field.robokit_tcp import Connection, Rejected, check_reply, frame, receive
 from sim.robokit_controller import Station
 
 
+class ControllerTraceTests(unittest.TestCase):
+    @staticmethod
+    def stream():
+        from io import StringIO
+        from types import SimpleNamespace
+        from sim.robokit_wire import Handler
+
+        handler = Handler.__new__(Handler)
+        peer = SimpleNamespace(identity={'vehicle_id': 'V1'}, trace_output=StringIO())
+        handler.server = SimpleNamespace(peer=peer, channel=19204, version=2)
+        handler.client_address = ('127.0.0.1', 48123)
+        return handler, peer.trace_output
+
+    def test_response_trace_brackets_successful_write(self):
+        import base64
+        from unittest.mock import Mock, patch
+
+        handler, log = self.stream()
+        with patch('sim.robokit_wire.time.perf_counter_ns', side_effect=[100, 130, 280]):
+            handler.wfile = Mock()
+            handler.wfile.write.side_effect = lambda data: self.assertEqual(time.perf_counter_ns(), 130)
+            handler.send(128, 11061, {'ret_code': 40000}, request=1061)
+        row = json.loads(log.getvalue())
+        self.assertEqual((row['tx_begin_ns'], row['time_ns']), (100, 280))
+        self.assertEqual(base64.b64decode(row['frame']), handler.wfile.write.call_args.args[0])
+        self.assertEqual((row['client'], row['port'], row['direction']), (48123, 19204, 'tx'))
+
+    def test_failed_response_write_never_yields_a_transmit_record(self):
+        from unittest.mock import Mock
+
+        handler, log = self.stream()
+        handler.wfile = Mock()
+        handler.wfile.write.side_effect = BrokenPipeError()
+        with self.assertRaises(BrokenPipeError):
+            handler.send(128, 11061, {'ret_code': 40000}, request=1061)
+        self.assertEqual(log.getvalue(), '')
+        handler.trace('rx', b'request')
+        self.assertNotIn('tx_begin_ns', json.loads(log.getvalue()))
+
+
 class WireRig(unittest.TestCase):
     def connect(self, *, version=2, write=True, groups=GROUPS, push_id=19301):
         for attempt in range(15):

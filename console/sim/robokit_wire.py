@@ -208,7 +208,7 @@ def push_options(data):
 
 
 class Handler(socketserver.StreamRequestHandler):
-    def trace(self, direction, packet):
+    def trace(self, direction, packet, *, tx_begin_ns=None):
         peer = self.server.peer
         output = getattr(peer, 'trace_output', None)
         if output:
@@ -220,6 +220,8 @@ class Handler(socketserver.StreamRequestHandler):
                 'direction': direction,
                 'frame': base64.b64encode(packet).decode('ascii'),
             }
+            if tx_begin_ns is not None:
+                row['tx_begin_ns'] = tx_begin_ns
             with TRACE_LOCK:
                 print(json.dumps(row), file=output, flush=True)
 
@@ -249,8 +251,13 @@ class Handler(socketserver.StreamRequestHandler):
             struct.pack('>BBHIHHHBB', 90, self.server.version, seq, len(body), op, request, 0, codec, 0)
             + body
         )
+        # A client may process a reply before this thread runs again. Publish the
+        # interval only after write succeeds, retaining time_ns as the log timestamp.
+        tracing = getattr(self.server.peer, 'trace_output', None) is not None
+        begin = time.perf_counter_ns() if tracing else None
         self.wfile.write(packet)
-        self.trace('tx', packet)
+        if tracing:
+            self.trace('tx', packet, tx_begin_ns=begin)
 
     def read_request(self):
         header = self.read_bytes(16)

@@ -326,6 +326,16 @@ class Scenario(Trial):
         return failures
 
 
+def frame_start(row):
+    """RX observation or start of a successful TX. Old recordings only have the later timestamp."""
+    at = row['time_ns']
+    if row['direction'] == 'tx':
+        begin = row.get('tx_begin_ns', at)
+        assert type(begin) is int and 0 <= begin <= at
+        return begin
+    return at
+
+
 def wire_frames(folder):
     # Deliberately parse the header with offsets (not HEADER, struct, or the simulator's parser).
     requests, examples, pushes = {}, {}, Counter()
@@ -350,7 +360,7 @@ def wire_frames(folder):
                 assert port == 19210 and size
         else:
             op, request, ns = requests.pop(key)
-            assert ns <= row['time_ns']
+            assert ns <= frame_start(row)
             assert int.from_bytes(packet[10:12], 'big') == op
             if op in (1510, 1023):
                 assert port == 19204 and len(request) == 16 and request[10:] == bytes(6)
@@ -588,7 +598,7 @@ def relay_profiles(root, base, http):
             assert len(packet) == int.from_bytes(packet[4:8], 'big') + 16
             op = int.from_bytes(packet[8:10], 'big')
             if op in (6003, 16003, 1012, 11012):
-                frames.append((row['time_ns'], op))
+                frames.append((frame_start(row), op))
         assert sum(op == 6003 for _, op in frames) == len(records)
         for line in (folder / 'http.jsonl').read_text(encoding='utf8').splitlines():
             row = json.loads(line)
