@@ -13,6 +13,51 @@ from sim.robokit_wire import CHANNELS
 
 
 class OptionsTest(unittest.TestCase):
+    def test_camera_read_has_three_distinct_parameter_shapes(self):
+        for params in (
+            dict(type='2D_image'),
+            dict(type='2D_recognition', tag='pallet/local.pallet'),
+            dict(type='recognize_all', tag='chargerspot/fork.chargerspot'),
+            dict(type='recognize_all', tag='shelf/standard.shelf'),
+        ):
+            self.assertEqual(encode_device(1668, params, None, None), (params, None))
+            self.assertRaises(ValueError, encode_device, 1668, params, 'AQ==', None)
+        for params in (
+            {}, dict(type='2D_image', tag='pallet/local.pallet'), dict(type='2D_image', path='X'),
+            dict(type='2D_recognition'), dict(type='recognize_all', tag=''),
+            dict(type='recognize_all', tag='../outside'), dict(type='recognize_all', tag=['a']),
+            dict(type='recognize_all', tag='shelf/unlisted.shelf'), dict(type=[]),
+        ):
+            self.assertRaises(ValueError, encode_device, 1668, params, None, None)
+        self.assertEqual(encode_device(1509, {}, None, None), (None, None))
+        self.assertRaises(ValueError, encode_device, 1509, dict(calib_type=1), None, None)
+
+    def test_inventory_and_image_do_not_supply_actuation_evidence(self):
+        from unittest.mock import Mock
+        from field.robokit_devices import DeviceOperations
+
+        query = Mock()
+        unit = SimpleNamespace(wire=SimpleNamespace(call=query, exchange=(1509, 7, 1),
+                                                   ports={1509: 19204, 1668: 19204}, writable=False))
+        read = DeviceOperations().device
+        sample = dict(calib_type=1, device_name='laser', is_calibrated=False, available=True)
+        for value in (dict(calib_list=[]), dict(calib_list=[sample]), dict(calib_list=[{'device_name': 'scan'}])):
+            query.return_value = value
+            response = read(unit, dict(action='calibration_devices'))
+            self.assertEqual(response['result'], value)
+            self.assertNotIn('confirmed', response)
+        for malformed in (
+            {}, dict(calib_list=None), dict(calib_list=['a']), dict(calib_list=[{}]),
+            dict(calib_list=[dict(sample, is_calibrated=0)]), dict(calib_list=[dict(sample, is_auto=1)]),
+            dict(calib_list=[dict(sample, calib_type=True)]), dict(calib_list=[dict(sample, available='true')]),
+            dict(calib_list=[dict(sample, priority_type='0')]), dict(calib_list=[dict(sample, device_name=7)]),
+        ):
+            query.return_value = malformed
+            self.assertRaises(ValueError, read, unit, dict(action='calibration_devices'))
+        for bad in (b'', b'{}', b' {"err_msg":"unsupported"}', {'ret_code': 0}, [], 'img'):
+            query.return_value = bad
+            self.assertRaises(ValueError, read, unit, dict(action='camera_image', parameters={'type': '2D_image'}))
+
     def test_relay_feedback_requires_boolean_readback_and_matching_fresh_push(self):
         from unittest.mock import Mock
         from field.robokit_devices import expected_feedback
@@ -189,6 +234,8 @@ class OptionsTest(unittest.TestCase):
                 dict(interfaces=['signals']),
                 dict(interfaces=['routes']),
                 dict(interfaces=['robot_calibration']),
+                dict(interfaces=['calibration_inventory']),
+                dict(interfaces=['camera_images']),
                 dict(interfaces=['draft_shape'], shape_target='shelf'),
                 dict(push_id=9301),
                 dict(max_height=9.5),

@@ -7,7 +7,7 @@ import time
 
 from field.robokit_contract import BY_NAME, RPC
 from field.robokit_evidence import require, load_matches, scan_state, statuses
-from field.robokit_tcp import Rejected
+from field.robokit_tcp import Rejected, camera_payload
 from field.robokit_obstacles import ObstacleRules, matches
 from field.site_operations import finite
 
@@ -31,6 +31,7 @@ FIELDS = {
     1507: 'type*',
     1508: 'type* relative_path*',
     1665: 'index* num*',
+    1668: 'type* tag',
     1675: 'type* fileName* points',
     1676: 'type* fileExtension filesName recoModelPath',
     1760: 'id',
@@ -238,6 +239,15 @@ def encode_device(op, args, attachment, unit):
         )
     if op == 1665:
         require(integer(d['index'], 0, 100000) and integer(d['num'], 1, 256), '标签查询范围无效')
+    if op == 1668:
+        if d['type'] == '2D_image':
+            require('tag' not in d, '原图查询不带识别文件')
+        else:
+            require(
+                d['type'] in ('2D_recognition', 'recognize_all')
+                and d.get('tag') in ('chargerspot/fork.chargerspot', 'pallet/local.pallet', 'shelf/standard.shelf'),
+                '相机查询类型或识别文件未获准',
+            )
     if op == 1675:
         require(
             d['type'] in ('getImage', 'setPoints') and d['fileName'] == 'pallet/local.pallet', '识别模板不在清单内'
@@ -333,6 +343,21 @@ def encode_device(op, args, attachment, unit):
             '限本机采集的复盘样本',
         )
     return d or None, raw
+
+
+def check_calibration_devices(result):
+    """Read the per-device list. An omitted calibration result is never treated as a passing check."""
+    entries = result.get('calib_list') if isinstance(result, dict) else None
+    require(isinstance(entries, list), '1509 未收到标定设备列表')
+    for item in entries:
+        require(
+            isinstance(item, dict)
+            and ('calib_type' in item or (isinstance(item.get('device_name'), str) and item['device_name'].strip()))
+            and all(type(item[k]) is int for k in ('calib_type', 'priority_type') if k in item)
+            and all(type(item[k]) is bool for k in ('is_auto', 'is_calibrated', 'available', 'hasPlot') if k in item)
+            and all(isinstance(item[k], str) for k in ('device_name', 'text', 'desc', 'layout') if k in item),
+            '1509 标定设备条目无效',
+        )
 
 
 def calibration_status(op, result):
@@ -542,6 +567,10 @@ class DeviceOperations(ObstacleRules):
         call = u.wire.call
         if not rpc.writes:
             result = call(op, data)
+            if op == 1509:
+                check_calibration_devices(result)
+            if op == 1668:
+                camera_payload(result)
             if op == 1008:
                 require(
                     type(result.get('brake', result.get('barke'))) is bool

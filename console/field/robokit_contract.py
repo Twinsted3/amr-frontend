@@ -116,7 +116,9 @@ _register(
         (92, 1061, 11061, 'ownership_history'),
     ),
 )
+_register(19204, 'calibration_inventory', ((52, 1509, 11509, 'calibration_devices'),))
 _register(19204, 'robot_calibration', ((53, 1510, 11510, 'robot_calibration_status'),))
+_register(19204, 'camera_images', ((57, 1668, 11668, 'camera_image'),))
 _register(
     19204,
     'sensors',
@@ -277,7 +279,7 @@ RPC = MappingProxyType(_registry)
 GROUPS = frozenset(item.group for item in RPC.values()) - {'core'}
 BY_NAME = {item.name: op for op, item in RPC.items()}
 PUSH_PAGES = {19301: 222, 9301: 238}
-BINARY_REPLIES = frozenset({11105, 11513, 11800, 16031})
+BINARY_REPLIES = frozenset({11105, 11513, 11668, 11800, 16031})
 LARGE = frozenset(
-    {1009, 1025, 1100, 1101, 1105, 1500, 1513, 1675, 1676, 1799, 1800, 2025, 4010, 4011, 6030, 6031, 6034}
+    {1009, 1025, 1100, 1101, 1105, 1500, 1513, 1668, 1675, 1676, 1799, 1800, 2025, 4010, 4011, 6030, 6031, 6034}
 )

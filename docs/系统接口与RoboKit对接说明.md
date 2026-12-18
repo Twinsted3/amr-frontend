@@ -182,6 +182,15 @@ service_s 为预计服务时间，独立虚拟车按该值模拟停靠作业等�
 
 具名操作使用 `POST /api/field/controller`。例如在已配置 diagnostics 的本机虚拟车上查询 `{"vehicle":"V1","op":"device","action":"runtime","parameters":{}}`。响应包含 api、sequence 和 result。写入还须传本次唯一 ticket、confirm=true、map_id、清单 revision，清错须附 reason。二进制附件使用 attachment 的 Base64。按[字段校验](../console/field/robokit_devices.py)限制路径、大小、类型和操作范围。状态 acknowledged 只证明收到应答，verified 表示完成规定的本机回读，mismatch 表示回读冲突。设备未决时保留原 ticket，不换号盲发。试验使用合成素材、站点、传感器和无位移的 station_check 预存链，不能推断现场设备实际安装了这些模块。
 
+**隔离设备的两项只读查询。** 单独选择所需接口组。两项均使用 19204，不写控制器、不产生写入票据，不据此取得行驶、取货或补能许可。只在本机回环配置启用，原 `robot_calibration`、`recognition` 组不会自动获得新查询权。
+
+| 具名操作与接口组 | 请求与应答 | 参数及结果 |
+|---|---|---|
+| `calibration_devices`，`calibration_inventory` | 1509 → 11509 | 第 52 页。请求无数据区。`result.calib_list` 按设备列出可用字段，`is_calibrated` 是是否已标定，`available` 是能否标定。空列表和缺报保留原值，不据此推测传感器状态 |
+| `camera_image`，`camera_images` | 1668 → 11668 | 第 57 页。`type=2D_image` 只取原图，不能附带 tag。`2D_recognition` 和 `recognize_all` 须传 `tag`。成功数据为图像字节，HTTP 的 `result` 返回 `bytes` 和 `base64`。错误 JSON、空数据和不匹配的应答不能作为图像 |
+
+例如 `{"vehicle":"V1","op":"device","action":"camera_image","parameters":{"type":"recognize_all","tag":"chargerspot/fork.chargerspot"}}`。本机还接受 `pallet/local.pallet`、`shelf/standard.shelf` 两个指定样例。不接受其他路径或附件。独立控制器用合成 PNG 区分原图、裁剪图、带框图。协议未限定图片编码。识别图不证明已接桩或取货，也不表示修改了标定。
+
 两种标定状态查询均使用 19204 和空数据区。只查诊断状态，不启动或写入标定，不产生调度许可。原始应答保留在 `result`，本次选用的字段名、状态及可选描述放在 `calibration`。响应号不符、选用的状态无效或控制器拒绝时返回错误，不改用另一编号。
 
 | 操作与能力 | 请求与应答 | 解释 |

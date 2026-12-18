@@ -81,6 +81,64 @@ class WireRig(unittest.TestCase):
 
 
 class ChannelTests(WireRig):
+    def test_camera_and_sensor_inventory_are_explicit_read_only_features(self):
+        call = self.connect(write=False, groups={'calibration_inventory', 'camera_images'})
+        self.assertRaises(ValueError, call, 1510)
+        self.assertRaises(ValueError, call, 1675)
+        rows = call(1509)['calib_list']
+        self.assertEqual({item['is_calibrated'] for item in rows}, {True, False})
+        self.assertRaises(Rejected, call, 1509, {'set': True})
+        images = [
+            call(1668, dict(type='2D_image')),
+            call(1668, dict(type='2D_recognition', tag='pallet/local.pallet'), compression=1),
+            call(1668, dict(type='recognize_all', tag='chargerspot/fork.chargerspot'), compression=2),
+        ]
+        self.assertEqual(len(set(images)), 3)
+        self.assertTrue(all(data.startswith(b'\x89PNG\r\n\x1a\n') for data in images))
+        for bad in ({}, {'type': '2D_image', 'tag': 'extra'}, {'type': '2D_recognition'},
+                    {'type': 'recognize_all', 'tag': '../file'}):
+            with self.assertRaises(Rejected) as denied:
+                call(1668, bad)
+            self.assertIn('40003', str(denied.exception))
+        for op in (1509, 1668):
+            self.peer.unsupported.add(op)
+            self.assertRaises(Rejected, call, op, None if op == 1509 else dict(type='2D_image'))
+        self.assertFalse(self.peer.calls[6110])
+        self.assertFalse(self.peer.calls[1675])
+        self.assertFalse(self.peer.owner)
+
+    def test_camera_and_inventory_header_examples(self):
+        self.connect(write=False, groups={'robot_calibration', 'recognition'})
+        self.assertRaises(ValueError, self.wire.call, 1509)
+        self.assertRaises(ValueError, self.wire.call, 1668, dict(type='2D_image'))
+        with socket.create_connection(('127.0.0.1', self.base), 1) as sock:
+            # Pages 52 and 57, port 19204. Use literal requests and a separate reply parser.
+            def read(n):
+                data = bytearray()
+                while len(data) < n:
+                    chunk = sock.recv(n - len(data))
+                    self.assertTrue(chunk)
+                    data.extend(chunk)
+                return bytes(data)
+
+            def transact(packet, seq, expected):
+                sock.sendall(packet)
+                header = read(16)
+                self.assertEqual(header[:4], b'\x5a\x02' + seq.to_bytes(2, 'big'))
+                self.assertEqual(int.from_bytes(header[8:10], 'big'), expected)
+                return read(int.from_bytes(header[4:8], 'big'))
+
+            info = transact(bytes.fromhex('5A0212340000000005E5000000000000'), 0x1234, 11509)
+            self.assertTrue(json.loads(info)['calib_list'])
+            bare = bytes.fromhex('5A021235000000130684000000000000') + b'{"type":"2D_image"}'
+            image = transact(bare, 0x1235, 11668)
+            self.assertTrue(image.startswith(b'\x89PNG\r\n\x1a\n'))
+        self.assertRaises(ValueError, check_reply, (11, 11510, {}), 11, 1509)
+        self.assertRaises(ValueError, check_reply, (11, 11675, b'image'), 11, 1668)
+        self.assertRaises(Rejected, check_reply, (11, 11668, {'ret_code': 40003}), 11, 1668)
+        for value in (b'', b' ', b'{}', b' {"err_msg": "unsupported"}', {'ret_code': 0}, {'create_on': 'now'}):
+            self.assertRaises(ValueError, check_reply, (11, 11668, value), 11, 1668)
+
     def test_robot_calibration_is_a_distinct_empty_read_on_status_port(self):
         call = self.connect(write=False, groups={'robot_calibration'})
         self.assertEqual(call(1510)['calib_status'], {'status': 0, 'desc': ''})

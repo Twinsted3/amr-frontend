@@ -8,7 +8,6 @@ import sys
 import re
 from http.server import BaseHTTPRequestHandler
 import struct
-import zlib
 import select
 import socketserver
 import threading
@@ -21,14 +20,14 @@ if __package__:
     from .robokit_peer import Handler, Vehicle
     from .robokit_motion import Motion
     from .robokit_floor import PalletRack
-    from .robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token
+    from .robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token, grayscale_png
 else:
     from robokit_incidents import incidents
     from robokit_laser import recordings, inspect_archive
     from robokit_peer import Handler, Vehicle
     from robokit_motion import Motion
     from robokit_floor import PalletRack
-    from robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token
+    from robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token, grayscale_png
 
 
 def scan_map():
@@ -771,16 +770,7 @@ def scan_png(peer):
     for p in pts[: int(len(pts) * progress)]:
         plot(p['x'], p['y'], 216, 1)
     plot(x, y, 255, 4)
-
-    def chunk(key, payload):
-        return struct.pack('>I', len(payload)) + key + payload + struct.pack('>I', zlib.crc32(key + payload))
-
-    return (
-        bytes.fromhex('89504e470d0a1a0a')
-        + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 0, 0, 0, 0))
-        + chunk(b'IDAT', zlib.compress(b''.join(bytes(1) + bytes(row) for row in rows)))
-        + chunk(b'IEND', b'')
-    )
+    return grayscale_png(rows)
 
 
 class ScanHandler(BaseHTTPRequestHandler):

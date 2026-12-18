@@ -207,12 +207,21 @@ def receive(
     return seq, kind, unpack_body(body, kind)
 
 
+def camera_payload(data):
+    # Page 57 defines opaque image bytes or a JSON error. Even ret_code is optional in that error.
+    if not isinstance(data, bytes) or not data.strip() or data.lstrip().startswith((b'{', b'[')):
+        raise ValueError('1668 未收到有效的图像数据')
+    return data
+
+
 def check_reply(reply, seq, kind, *, raw_index_reply=None):
     number, message, data = reply
     expected = RPC[kind].reply if kind in RPC else raw_index_reply if kind == 1780 else None
     if expected is None or (number, message) != (seq, expected):
         raise ValueError(f'{kind} 响应序号或类型不匹配')
     if not isinstance(data, dict):
+        if kind == 1668:
+            return camera_payload(data)
         if kind == 3059 or (message in BINARY_REPLIES and isinstance(data, bytes)):
             return data
         raise ValueError(f'{kind} 响应类型无效')
@@ -221,6 +230,8 @@ def check_reply(reply, seq, kind, *, raw_index_reply=None):
         raise ValueError(f'{kind} 返回码类型无效')
     if code:
         raise Rejected(kind, code, data.get('err_msg'))
+    if kind == 1668:
+        raise ValueError('1668 返回了 JSON，未收到图像')
     if data.get('err_msg'):
         raise ValueError(f'{kind} 成功码与错误描述冲突')
     return data

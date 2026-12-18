@@ -5,7 +5,9 @@ import hashlib
 import json
 import math
 import re
+import struct
 import time
+import zlib
 
 if __package__:
     from .robokit_wire import push_options
@@ -35,6 +37,42 @@ def resource_key(data):
     check(data['type'] == 'users' and isinstance(name, str) and '..' not in name)
     check(re.fullmatch(r'(?:maps|shelf|pallet|rawmaps)/[A-Za-z0-9_-]{1,64}\.(?:smap|shelf|pallet|zip)', name))
     return name
+
+
+def grayscale_png(rows):
+    """The scanner preview and camera fixture use different sources and the same PNG format."""
+    w, h = len(rows[0]), len(rows)
+
+    def chunk(key, payload):
+        return struct.pack('>I', len(payload)) + key + payload + struct.pack('>I', zlib.crc32(key + payload))
+
+    return (
+        bytes.fromhex('89504e470d0a1a0a')
+        + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 0, 0, 0, 0))
+        + chunk(b'IDAT', zlib.compress(b''.join(bytes(1) + bytes(row) for row in rows)))
+        + chunk(b'IEND', b'')
+    )
+
+
+def camera_sample(request):
+    # No filesystem or real camera. Distinguish a raw exposure, a tagged crop and a full overlay.
+    mode = request['type']
+    if mode == '2D_image':
+        check(set(request) == {'type'})
+    else:
+        check(mode in ('2D_recognition', 'recognize_all') and set(request) == {'type', 'tag'})
+        check(request['tag'] in ('pallet/local.pallet', 'chargerspot/fork.chargerspot', 'shelf/standard.shelf'))
+    rows = [bytearray([36 + y] * 80) for y in range(48)]
+    for y in range(16, 32):
+        rows[y][24:56] = bytes([182]) * 32
+        rows[y][30:36] = rows[y][44:50] = bytes([60]) * 6
+    if mode == '2D_recognition':
+        rows = [row[20:60] for row in rows[12:36]]
+    elif mode == 'recognize_all':
+        for y in range(13, 35):
+            rows[y][21] = rows[y][58] = 255
+        rows[13][21:59] = rows[34][21:59] = bytes([255]) * 38
+    return grayscale_png(rows)
 
 
 def device_alarm(code, message):
@@ -81,9 +119,11 @@ READS = frozenset(
         1506,
         1507,
         1508,
+        1509,
         1510,
         1513,
         1665,
+        1668,
         1676,
         1760,
         1761,
@@ -313,6 +353,13 @@ class Equipment:
             return dict(user_objects=[dict(name=k, objects=v) for k, v in self.obstacles.items()])
         if op == 1023:
             return dict(calib_status={'status': 0, 'desc': ''}, calib2_status={'status': 0, 'desc': ''})
+        if op == 1509:
+            return dict(
+                calib_list=[
+                    dict(calib_type=1, device_name='laser1', is_auto=True, is_calibrated=True, available=True),
+                    dict(calib_type=3, device_name='locCamera', is_auto=False, is_calibrated=False, available=True),
+                ]
+            )
         if op == 1510:
             return dict(calib_status={'status': 0, 'desc': ''})
         if op == 1024:
@@ -394,6 +441,8 @@ class Equipment:
         if op == 1665:
             check(type(d['index']) is int and type(d['num']) is int and d['index'] >= 0 and d['num'] > 0)
             return dict(header={'mapName': p.identity['current_map']}, advancedPointList=[])
+        if op == 1668:
+            return camera_sample(d)
         if op == 1676:
             if d['type'] == 'getRecoFilesName':
                 check(d['fileExtension'] in ('pcd', 'jpg'))
