@@ -2,6 +2,7 @@
 import argparse
 import base64
 from collections import Counter
+from contextlib import closing
 import io
 import json
 from pathlib import Path
@@ -467,6 +468,71 @@ def verify_effects(folder, legacy):
     return len(rows)
 
 
+def shape_profiles(root, base, http):
+    """Check both interpretations of the empty 4356 request, including mismatched configurations."""
+    root.mkdir()
+    results = {}
+    for declared in ('goods', 'shelf'):
+        for actual in ('goods', 'shelf', None):
+            case = declared + '-' + (actual or 'absent')
+            folder = root / case
+            trial = Scenario(folder, base, http, legacy=declared == 'goods')
+            pos = trial.controller_args.index('--draft')
+            trial.controller_args[pos : pos + 2] = ['--draft', actual] if actual else []
+            expected = declared == actual
+            with trial:
+                trial.provision()
+                trial.operation(4357, 'shelf', dict(object_path='shelf/standard.shelf'))
+                # A separate observation before and after the operation, without adding a wire field.
+                projection = dict(type='getImage', fileName='pallet/local.pallet')
+                trial.operation(1675, 'projection', projection)
+                other = 'shelf' if declared == 'goods' else 'goods'
+                wrong_object = reject(lambda: trial.operation(4356, 'clear_shape', dict(object=other)))
+                assert '4356' in wrong_object
+                if expected:
+                    trial.operation(4356, 'clear_shape', dict(object=declared))
+                else:
+                    error = reject(lambda: trial.operation(4356, 'clear_shape', dict(object=declared)))
+                    assert '4356' in error and '未发送' in error
+                trial.operation(1675, 'projection', projection)
+                trial.command('release')
+
+            frames = []
+            identities = []
+            for n, row in enumerate(map(json.loads, (folder / 'packets.jsonl').read_text().splitlines()), 1):
+                packet = base64.b64decode(row['frame'], validate=True)
+                assert len(packet) == 16 + int.from_bytes(packet[4:8], 'big')
+                api = int.from_bytes(packet[8:10], 'big')
+                if api == 11000:
+                    identities.append(json.loads(packet[16:]).get('features'))
+                if api in (4356, 14356):
+                    assert row['port'] == 19207 and row['vehicle'] == 'V1'
+                    frames.append((n, row['direction'], packet))
+            module = [dict(name='loopback.4356.' + actual, active=True)] if actual else None
+            assert identities and all(v == module for v in identities)
+            assert len(frames) == (2 if expected else 0)
+            if expected:
+                (_, rx, request), (_, tx, reply) = frames
+                assert (rx, tx) == ('rx', 'tx') and request[:4] == reply[:4] and len(request) == 16
+                assert int.from_bytes(reply[10:12], 'big') == 4356 and json.loads(reply[16:])['ret_code'] == 0
+            records = list(map(json.loads, (folder / 'effects.jsonl').read_text().splitlines()))
+            assert [r['op'] for r in records] == [4357, 1675] + ([4356] if expected else []) + [1675]
+            before = ('fixture' if actual == 'goods' else '', 'shelf/standard.shelf')
+            after = before
+            if expected:
+                after = ('', before[1]) if declared == 'goods' else (before[0], '')
+            assert [(r['goods'], r['shelf']) for r in records] == [before, before] + [after] * (1 + expected)
+            with closing(sqlite3.connect(trial.db.as_uri() + '?mode=ro', uri=True)) as db:
+                entries = db.execute('SELECT ticket, state FROM rk_device_ops WHERE api=4356').fetchall()
+                assert entries == ([('probe-4', 'acknowledged')] if expected else [])
+                assert not db.execute('SELECT 1 FROM rk_jobs').fetchone()
+            results[case] = dict(
+                declared=declared, observed=module, clear_frame_lines=[n for n, _, _ in frames],
+                before=before, after=after, status='acknowledged' if expected else 'blocked',
+            )
+    (root / 'results.json').write_text(json.dumps(results, indent=2), encoding='utf8')
+
+
 def run(folder, base, http):
     folder.mkdir(parents=True)
     results = {}
@@ -481,6 +547,7 @@ def run(folder, base, http):
         )
         unavailable(folder / (key + '-unsupported'), examples, 1 if index else 2, base + 200 + index * 100)
         results[key]['unavailable'] = sorted(examples)
+    shape_profiles(folder / 'shape-profiles', base, http)
     ids = set(results['current']['supported']) | set(results['legacy']['supported'])
     results['rpc_ids'] = sorted(ids)
     (folder / 'summary.json').write_text(json.dumps(results, indent=2), encoding='utf8')
@@ -494,6 +561,8 @@ def run(folder, base, http):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description='隔离协议、能力和端到端字节证据')
+    if not __debug__:
+        p.error('协议复核需要开启 Python 断言')
     p.add_argument('folder', type=Path)
     p.add_argument('--base', type=int, default=32404)
     p.add_argument('--http', type=int, default=18592)

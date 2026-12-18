@@ -987,6 +987,9 @@ if __name__ == '__main__':
         peer.trace_output = trace
         peer.effects = effects
         if args.draft:
+            # A local fixture module in the optional 1000 features list. Both frame versions support
+            # either profile, and neither profile changes the empty 4356 request or its reply.
+            peer.identity['features'] = [dict(name='loopback.4356.' + args.draft, active=True)]
             if args.draft == 'goods':
                 peer.equipment.goods_shape = 'fixture'
             peer.unsupported.clear()

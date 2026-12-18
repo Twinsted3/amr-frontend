@@ -122,6 +122,25 @@ def firmware(value):
     return tuple(int(n or 0) for n in matched.groups()) if matched else ()
 
 
+def require_shape_profile(target, features):
+    """The two draft 4356 operations have identical wire bytes. Never infer a target from a frame version."""
+    reason = '4356 清除对象与控制器确认的试验配置不一致，未发送'
+    require(target in ('goods', 'shelf') and isinstance(features, list), reason)
+    profiles = []
+    for item in features:
+        require(isinstance(item, dict) and isinstance(item.get('name'), str), reason)
+        if item['name'].strip().casefold().startswith('loopback.4356.'):
+            profiles.append(item)
+    # These fixture names have no vendor-defined meaning. No expiring profiles are defined here.
+    require(
+        len(profiles) == 1
+        and set(profiles[0]) == {'name', 'active'}
+        and profiles[0]['name'] == 'loopback.4356.' + target
+        and profiles[0]['active'] is True,
+        reason,
+    )
+
+
 def columns(params, schema):
     require(isinstance(params, dict), '参数应为对象')
     fields = schema.split()
@@ -530,6 +549,10 @@ class DeviceOperations(ObstacleRules):
                 '当前授权未核实，禁止清错',
             )
         p = u.guard(permit=not clearing)
+        if op == 4356:
+            # guard() has just fetched 1000 for this vehicle. Validate before reserving a write ticket.
+            require(self.cfg['mode'] == 'loopback', '4356 候选仅允许回环试验')
+            require_shape_profile(u.row.get('shape_target'), u.info.get('features'))
         require(
             scan_state(p) == 0
             and p.get('charging') is False

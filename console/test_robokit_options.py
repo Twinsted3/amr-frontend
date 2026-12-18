@@ -13,6 +13,63 @@ from sim.robokit_wire import CHANNELS
 
 
 class OptionsTest(unittest.TestCase):
+    def test_shape_profiles_require_exclusive_current_loopback_evidence(self):
+        from field.robokit_devices import require_shape_profile
+
+        goods = dict(name='loopback.4356.goods', active=True)
+        shelf = dict(name='loopback.4356.shelf', active=True)
+        for target, feature in [('goods', goods), ('shelf', shelf)]:
+            require_shape_profile(target, [feature])
+            require_shape_profile(target, [dict(name='other', active=True), feature])
+        for target, claims in [
+            ('other', [dict(name='loopback.4356.other', active=True)]),
+            ('goods', None),
+            ('goods', {}),
+            ('goods', []),
+            ('goods', ['loopback.4356.goods']),
+            ('goods', [shelf]),
+            ('shelf', [goods]),
+            ('goods', [goods, shelf]),
+            ('goods', [goods, goods]),
+            ('goods', [goods, dict(shelf, active=False)]),
+            ('goods', [goods, dict(shelf, name='LOOPBACK.4356.SHELF')]),
+            ('goods', [dict(goods, active=1)]),
+            ('goods', [dict(goods, active=False)]),
+            ('goods', [dict(goods, expiry_date='2099-01-01')]),
+            ('goods', [dict(name=goods['name'])]),
+            ('goods', [dict(name='other', active=True)]),
+        ]:
+            with self.subTest(target=target, claims=claims), self.assertRaisesRegex(ValueError, '4356'):
+                require_shape_profile(target, claims)
+
+    def test_shape_write_rechecks_identity_after_guard_before_ticket(self):
+        from unittest.mock import Mock
+        from field.robokit_devices import DeviceOperations
+
+        service = SimpleNamespace(
+            writable=True, mid=2, revision=1, pending=None, scan=None, fork_request=None,
+            device_intent=None, fence=Mock(), cfg={'mode': 'loopback'},
+        )
+        device = SimpleNamespace(
+            name='V1', row=dict(shape_target='shelf'), caps=SimpleNamespace(enabled={'maintenance'}),
+            wire=SimpleNamespace(ports={4356}, writable=True, call=Mock()),
+            info=dict(features=[dict(name='loopback.4356.shelf', active=True)]),
+        )
+
+        def guard(**kwargs):
+            device.info = dict(features=[dict(name='loopback.4356.goods', active=True)])
+            return {}
+
+        device.guard = guard
+        request = dict(
+            action='clear_shape', parameters=dict(object='shelf'), confirm=True,
+            ticket='shape-before', map_id=2, revision=1,
+        )
+        with self.assertRaisesRegex(ValueError, '4356'):
+            DeviceOperations.device(service, device, request)
+        service.fence.assert_called_once_with()
+        device.wire.call.assert_not_called()
+
     def test_calibration_status_selection_preserves_source_and_is_never_a_permit(self):
         from field.robokit_devices import calibration_status
 
