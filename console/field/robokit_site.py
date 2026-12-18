@@ -411,7 +411,10 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 CREATE TABLE IF NOT EXISTS rk_intents(
                     grant_id TEXT NOT NULL, leg INTEGER NOT NULL, job TEXT NOT NULL, vehicle TEXT NOT NULL,
                     map_id INTEGER NOT NULL, segments TEXT NOT NULL, PRIMARY KEY(grant_id,leg));
-                CREATE INDEX IF NOT EXISTS rk_open ON rk_jobs(state,priority DESC,seq);
+                -- seq is the rowid. Equal states are already ordered by seq, so
+                -- both history pagination and forecast startup can seek backwards.
+                -- Existing databases keep their older priority-based rk_open.
+                CREATE INDEX IF NOT EXISTS rk_job_state ON rk_jobs(state);
                 CREATE INDEX IF NOT EXISTS rk_job_events ON rk_events(job,seq);
                 CREATE INDEX IF NOT EXISTS rk_final_events ON rk_events(seq DESC,job)
                     WHERE event IN ('cancelled','succeeded','failed','rejected') AND job<>'';

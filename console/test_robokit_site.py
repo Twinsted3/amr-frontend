@@ -144,6 +144,51 @@ class SiteTests(unittest.TestCase):
     def test_state_poll_backfills_missing_legacy_events_without_a_history_sort(self):
         self.recent_history(False)
 
+    def filtered_pages(self, legacy):
+        db = self.db.db
+        if legacy:
+            with db:
+                db.execute(
+                    'CREATE TABLE rk_jobs(seq INTEGER PRIMARY KEY,id TEXT UNIQUE,state TEXT,priority INTEGER,body TEXT)'
+                )
+                db.execute('CREATE INDEX rk_open ON rk_jobs(state,priority DESC,seq)')
+        else:
+            self.start(write=False)
+        with self.db.lock, db:
+            orders = [(str(i), 'succeeded' if i % 5 else 'failed') for i in range(1, 4097)]
+            db.executemany(
+                'INSERT INTO rk_jobs(id,state,priority,body) VALUES (?,?,?,?)',
+                [(key, state, int(key) % 7, json.dumps(dict(id=key, state=state))) for key, state in orders],
+            )
+        if legacy:
+            self.start(write=False)
+        blocks = 0
+
+        def progress():
+            nonlocal blocks
+            blocks += 1
+            return 0
+
+        with self.site.lock, self.db.lock:
+            db.set_progress_handler(progress, 100)
+            try:
+                page = self.site.history({'state': ['succeeded']})
+                older = self.site.history({'state': ['succeeded'], 'before': [str(page['before'])]})
+                missing = self.site.history({'state': ['rejected']})
+            finally:
+                db.set_progress_handler(None, 0)
+        expected = [key for key, state in reversed(orders) if state == 'succeeded']
+        self.assertEqual([r['id'] for r in page['jobs'] + older['jobs']], expected[:50])
+        self.assertEqual((page['before'], older['before']), (int(expected[24]), int(expected[49])))
+        self.assertEqual(missing, {'jobs': [], 'before': None})
+        self.assertLess(blocks, 100, 'filtered history sorted the full backlog under the dispatch lock')
+
+    def test_history_pages_keep_sequence_order_across_priorities(self):
+        self.filtered_pages(False)
+
+    def test_history_pages_from_a_database_with_the_older_priority_index(self):
+        self.filtered_pages(True)
+
     def op(self, op, vehicle='V1', **args):
         return self.site.operate(dict(op=op, vehicle=vehicle, **args))
 
