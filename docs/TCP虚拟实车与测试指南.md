@@ -10,6 +10,18 @@
 - 配置式车队的起点为[单车示例](../console/field/robokit-loopback.example.json)。启动器使用受控生成的隔离清单。底层服务器写操作需命令行授权、清单允许、设备配置和实时状态共同满足。每车 `features` 与 `interfaces` 分别表示业务功能和接口组，声明新协议不自动允许业务控制。控制器参数和服务器能力可有意不一致，用于拒绝试验。
 - 首次启动检查 `/api/health` 和 `/api/field/state` 的进程号、在线数、环境、锁归属、地图版本与未结单。进入页面、切换车辆或刷新本身不应取权或运动。原库用原运行目录重启，控制器保留原有检查点，不向旧库补写假终态。现场部署限制保持独立。
 
+### 设备与交接异常
+
+在工程根目录执行下列命令。设备用例检查错误回读和地址歧义。交接用例包括库位绑定损坏、检测离线、重复库位及过期序号。HTTP 用例仅使用本机临时端口，确认重复字段及短正文到不了控制入口。
+
+~~~bash
+python3 -B -m unittest discover -s console -p test_robokit_options.py
+python3 -B -m unittest discover -s console -p test_cas_mode_boundaries.py -k robokit_json
+python3 -B -m unittest discover -s console -p test_robokit_wire.py -k transient_peer_maps
+~~~
+
+同一控制器进程承载多台虚拟车且未指定 `--state-dir` 时，每车独立保存压缩后的地图文档，按需还原，运行中的路径与位姿保持独立。单车和带检查点的控制器继续使用原存储格式。此优化只作用于虚拟车进程，未改服务器地图版本检查与传输内容。
+
 ### 断开全部连接后的复验
 
 在完整工程根目录执行以下命令。测试使用回环上的虚拟车和临时库，不需要连入现有服务。用例会先令调度服务断开并确认所有测试连接已退出，再直接检查虚拟车的物理状态或日志，避免读状态的动作本身推进仿真。

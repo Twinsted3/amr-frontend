@@ -14,6 +14,51 @@ from field.site_execution import load_site_config
 
 
 class CasModeBoundaryTest(unittest.TestCase):
+    def test_robokit_json_rejects_ambiguous_fields_before_device_and_fleet_calls(self):
+        import socket
+        from unittest.mock import Mock
+
+        server = ConsoleServer(('127.0.0.1', 0), Handler)
+        server.mode, server.rk, server.fleet = 'field', True, None
+        server.dispatch = object()
+        server.field_operations = operations = Mock()
+        operations.operate.return_value = operations.request.return_value = {'ok': True}
+        self.addCleanup(server.server_close)
+        worker = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+
+        def submit(endpoint, raw, short=False):
+            with closing(HTTPConnection('127.0.0.1', server.server_port, timeout=3)) as client:
+                headers = {'Content-Type': 'application/json', 'Content-Length': str(len(raw) + int(short))}
+                client.request('POST', '/api/field/' + endpoint, raw, headers)
+                if short:
+                    client.sock.shutdown(socket.SHUT_WR)
+                response = client.getresponse()
+                return response.status, json.load(response)
+
+        for endpoint in ('controller', 'fleet/tasks'):
+            for raw in (
+                b'{"confirm":false,"confirm":true}',
+                b'{"vehicle":"V2","vehicle":"V1"}',
+                b'{"parameters":{"id":1,"\\u0069d":2}}',
+                b'{"orders":[{"robot":"V1","robot":"V2"}]}',
+                b'{"parameters":{"x":1e309}}',
+            ):
+                with self.subTest(endpoint=endpoint, raw=raw):
+                    status, result = submit(endpoint, raw)
+                    self.assertEqual(status, 400)
+                    self.assertIn('error', result)
+            self.assertEqual(submit(endpoint, b'{"confirm":true}', short=True)[0], 400)
+        operations.operate.assert_not_called()
+        operations.request.assert_not_called()
+        self.assertEqual(submit('controller', b'\xef\xbb\xbf{"confirm":true}'), (200, {'ok': True}))
+        operations.operate.assert_called_once_with({'confirm': True})
+        self.assertEqual(submit('fleet/tasks', b'{"orders":[{"id":1},{"id":2}]}'), (200, {'ok': True}))
+        operations.request.assert_called_once()
+        self.assertEqual(operations.request.call_args.args[0], {'orders': [{'id': 1}, {'id': 2}]})
+
     def test_simulation_options_rejected_in_field_before_startup(self):
         for argv in (
             ['--mode', 'field', '--field-ros', 'gazebo'],

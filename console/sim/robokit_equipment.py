@@ -1,6 +1,7 @@
 """Independent optional controller devices. All resources are synthetic and kept in memory."""
 import base64
 from collections import deque
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -648,14 +649,19 @@ class Equipment:
         elif op == 6049:
             rows = d.get('peripheral_data', [d])
             check(
-                rows
+                isinstance(rows, list)
+                and 1 <= len(rows) <= 16
                 and all(
-                    type(r['id']) is int
+                    isinstance(r, dict)
+                    and set(r) == {'id', 'data'}
+                    and type(r['id']) is int
                     and 0 <= r['id'] < 16
                     and type(r['data']) is int
                     and 0 <= r['data'] <= 65535
                     for r in rows
                 )
+                and len({r['id'] for r in rows}) == len(rows)
+                and ('peripheral_data' not in d or len(d) == 1)
             )
             for r in rows:
                 self.peripheral[r['id']] = r['data']
@@ -686,7 +692,15 @@ class Equipment:
             name = d['fileName']
             check(name == 'pallet/local.pallet' and d['type'] in ('getImage', 'setPoints'))
             if d['type'] == 'setPoints':
-                check(isinstance(d['points'], list) and len(d['points']) >= 3)
+                points = d['points']
+                check(isinstance(points, list) and 3 <= len(points) <= 256)
+                for point in points:
+                    check(isinstance(point, dict) and set(point) == {'x', 'y'})
+                    for value in point.values():
+                        check(isinstance(value, str) and value.isascii() and '_' not in value)
+                        check(value == value.strip() and math.isfinite(float(value)))
+                        coordinate = Decimal(value)
+                        check(coordinate.copy_abs() <= 10**9 and (coordinate.is_zero() or float(value) != 0))
                 self.projection[name] = d['points']
             # A valid in-memory monochrome PGM fixture, not a pallet recognition result.
             return dict(

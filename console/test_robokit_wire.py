@@ -15,6 +15,38 @@ from sim.robokit_controller import Station
 
 
 class ControllerTraceTests(unittest.TestCase):
+    def test_transient_peer_maps_are_independent_across_upload_read_and_removal(self):
+        from sim.robokit_controller import CompactMaps, Controller
+
+        a, b = Controller(1, 2, 1.0), Controller(2, 2, 1.0)
+        a.maps, b.maps = CompactMaps(), CompactMaps()
+        doc = dict(
+            header=dict(mapName='store', version='1.0.6'),
+            advancedPointList=[dict(instanceName='A', pos=dict(x=1.5, y=-2), className='LocationMark')],
+            advancedCurveList=[],
+            extension=[None, True, {'site': '甲区'}],
+        )
+        a.maps['store'] = doc
+        b.maps.update({'store': dict(doc, extension=['乙区'])})
+        a.load_map('store')
+        b.load_map('store')
+        self.assertEqual(a.points, b.points)
+        self.assertNotEqual(a.maps['store'], b.maps['store'])
+        actual = a.maps.get('store')
+        self.assertEqual(actual, doc)
+        doc['advancedPointList'].clear()
+        actual['extension'][2]['site'] = 'changed'
+        self.assertEqual(a.maps['store']['extension'][2]['site'], '甲区')
+        a.load_map('store')
+        self.assertEqual(a.points, {'A': (1.5, -2)})
+        with self.assertRaises(ValueError):
+            a.maps['store'] = {'invalid': float('nan')}
+        self.assertEqual(len(a.maps), 1)
+        self.assertEqual(a.maps.pop('store')['header']['mapName'], 'store')
+        self.assertIsNone(a.maps.get('store'))
+        self.assertEqual(list(b.maps), ['store'])
+        self.assertEqual(b.maps['store']['extension'], ['乙区'])
+
     @staticmethod
     def stream():
         from io import StringIO

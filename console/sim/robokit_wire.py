@@ -389,6 +389,8 @@ class Handler(socketserver.StreamRequestHandler):
                 if op == 6101 and not result.get('ret_code'):
                     subscription = False
                 self.send(seq, special or REPLIES[op], result, op, codec)
+                # The next read may block indefinitely on an otherwise idle channel.
+                del data, result
         except (EOFError, OSError, ValueError, TypeError, RecursionError, zlib.error):
             pass
         finally:

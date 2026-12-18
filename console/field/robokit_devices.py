@@ -1,5 +1,6 @@
 """Named, deployment-scoped device operations. Never accept a port, raw RPC number or arbitrary file path."""
 import base64
+from decimal import Decimal, InvalidOperation
 import json
 import math
 import re
@@ -161,6 +162,22 @@ def strings(value):
     )
 
 
+def projection_coordinate(value):
+    """Page 71 transmits x/y as decimal strings. Keep the checked text on the wire."""
+    if finite(value):
+        return str(value)
+    message = '投影坐标应为有效的十进制数'
+    require(isinstance(value, str), message)
+    text = value.strip()
+    require(re.fullmatch(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', text), message)
+    try:
+        exact = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError(message) from exc
+    require(exact.copy_abs() <= 10**9 and (not exact or float(text) != 0), message)
+    return text
+
+
 def validate_rectangle(p):
     columns(p, RECT)
     require(isinstance(p['name'], str) and NAME.fullmatch(p['name']), '障碍物名称不合法')
@@ -224,7 +241,10 @@ def encode_device(op, args, attachment, unit):
             )
         else:
             require(isinstance(regs, list) and regs, '需显式选取寄存器')
-        require(all(str(x).isdigit() and 110 <= int(x) <= 199 for x in regs), '仅测试 110–199 地址')
+        require(
+            all(integer(x, 110, 199) or isinstance(x, str) and re.fullmatch(r'1[1-9][0-9]', x) for x in regs),
+            '仅测试 110–199 的标准十进制地址',
+        )
     if op == 1105:
         columns(d['sensors'], 'depth_cameras*')
         require(strings(d['sensors']['depth_cameras']), '深度相机列表无效')
@@ -253,14 +273,14 @@ def encode_device(op, args, attachment, unit):
             d['type'] in ('getImage', 'setPoints') and d['fileName'] == 'pallet/local.pallet', '识别模板不在清单内'
         )
         if d['type'] == 'setPoints':
-            pts = d['points']
+            pts = d.get('points')
             require(
                 isinstance(pts, list)
                 and 3 <= len(pts) <= 256
-                and all(set(pt) == {'x', 'y'} and all(finite(float(v)) for v in pt.values()) for pt in pts),
+                and all(isinstance(pt, dict) and set(pt) == {'x', 'y'} for pt in pts),
                 '投影多边形无效',
             )
-            d['points'] = [{k: str(v) for k, v in pt.items()} for pt in pts]
+            d['points'] = [{k: projection_coordinate(v) for k, v in pt.items()} for pt in pts]
         else:
             require('points' not in d, '查询不得改模板')
     if op == 1676:
@@ -323,9 +343,13 @@ def encode_device(op, args, attachment, unit):
             isinstance(rows, list)
             and 1 <= len(rows) <= 16
             and all(
-                set(v) == {'id', 'data'} and integer(v['id'], 0, 15) and integer(v['data'], 0, 65535)
+                isinstance(v, dict)
+                and set(v) == {'id', 'data'}
+                and integer(v['id'], 0, 15)
+                and integer(v['data'], 0, 65535)
                 for v in rows
             )
+            and len({v['id'] for v in rows}) == len(rows)
             and ('peripheral_data' not in d or len(d) == 1),
             '外设参数不符',
         )
@@ -407,6 +431,42 @@ def relay_feedback(unit, target):
     return None, dict(proof, reason='尚无新推送用于复核继电器状态')
 
 
+def port_feedback(ports, expected, virtual):
+    if not isinstance(ports, list) or not all(isinstance(row, dict) for row in ports):
+        return False
+    for item in expected:
+        matches = [
+            r for r in ports
+            if type(r.get('id')) is int and r['id'] == item['id']
+            and (not virtual or r.get('source') == 'virtual')
+        ]
+        if len(matches) != 1 or matches[0].get('status') is not item['status']:
+            return False
+        if virtual and matches[0].get('valid') is not True:
+            return False
+    return True
+
+
+def bin_feedback(actual, seq):
+    header, rows = actual.get('header'), actual.get('bins')
+    return (
+        isinstance(header, dict)
+        and type(header.get('seq')) is int
+        and header['seq'] == seq
+        and isinstance(rows, list)
+        and all(
+            isinstance(row, dict)
+            and isinstance(row.get('binId'), str)
+            and row['binId'].strip()
+            and type(row.get('filled')) is bool
+            and type(row.get('status')) is int
+            and row['status'] == 0
+            for row in rows
+        )
+        and len({row['binId'] for row in rows}) == len(rows)
+    )
+
+
 def expected_feedback(op, d, unit):
     """Only compare channels that actually provide a matching device observation."""
     call = unit.wire.call
@@ -427,28 +487,28 @@ def expected_feedback(op, d, unit):
         return relay_feedback(unit, d['status'])
     if op in (6001, 6002, 6020):
         rows = d if op == 6002 else [d]
-        ports = call(1013)['DI' if op == 6020 else 'DO']
-        by_id = {
-            r['id']: r.get('status')
-            for r in ports
-            if op != 6020 or r.get('source') == 'virtual' and r.get('valid') is True
-        }
-        return all(by_id.get(v['id']) is v['status'] for v in rows), ports
+        ports = call(1013).get('DI' if op == 6020 else 'DO')
+        return port_feedback(ports, rows, op == 6020), ports
     if op == 6086:
-        actual = call(1071, {'4x': list(d['4x'])})['4x']
-        return actual == d['4x'], actual
+        actual = call(1071, {'4x': list(d['4x'])}).get('4x')
+        ok = isinstance(actual, dict) and all(type(v) is int for v in actual.values()) and actual == d['4x']
+        return ok, actual
     if op == 6049:
-        registers = call(1100, {'keys': ['peripheral_data'], 'return_laser': False})['peripheral_data']
-        return all(registers[v['id']] == v['data'] for v in d.get('peripheral_data', [d])), registers
+        registers = call(1100, {'keys': ['peripheral_data'], 'return_laser': False}).get('peripheral_data')
+        ok = isinstance(registers, list) and all(
+            v['id'] < len(registers)
+            and type(registers[v['id']]) is int
+            and registers[v['id']] == v['data']
+            for v in d.get('peripheral_data', [d])
+        )
+        return ok, registers
     if op == 6900:
         actual = call(1900)
-        return actual.get('signal') == d['signal'], actual
+        # Structural equality in Python also treats nested True and 1 as equal.
+        return json.dumps(actual.get('signal'), sort_keys=True) == json.dumps(d['signal'], sort_keys=True), actual
     if op == 6901:
         actual = call(1803)
-        return (
-            actual.get('header', {}).get('seq') == d['seq'] and isinstance(actual.get('bins'), list),
-            actual,
-        )
+        return bin_feedback(actual, d['seq']), actual
     if op in (6801, 6802, 6803, 6804):
         containers = call(1020)['containers']
         check_slots = {c['container_name']: c for c in containers}
@@ -468,10 +528,24 @@ def expected_feedback(op, d, unit):
         return d['map_name'] not in names, names
     if op in (6000, 6010, 6011, 6012):
         result = call(1850)
-        return result.get('status') == {6000: 1, 6010: 2, 6011: 1, 6012: 0}[op], result
+        status = result.get('status')
+        ok = type(status) is int and status == {6000: 1, 6010: 2, 6011: 1, 6012: 0}[op]
+        if op == 6000:
+            ok = ok and result.get('sound_name') == d['name'] and (
+                'loop' not in d or result.get('loop') is d['loop']
+            )
+        return ok, result
     if op == 4151:
-        motors = call(1040, {'motor_names': [d['motor_name']]})['motor_info']
-        return len(motors) == 1 and motors[0].get('error_code') == 0, motors
+        motors = call(1040, {'motor_names': [d['motor_name']]}).get('motor_info')
+        item = motors[0] if isinstance(motors, list) and len(motors) == 1 else None
+        ok = (
+            isinstance(item, dict)
+            and item.get('motor_name') == d['motor_name']
+            and finite(item.get('error_code'))
+            and item['error_code'] == 0
+            and ('err' not in item or item['err'] is False or finite(item['err']) and item['err'] == 0)
+        )
+        return ok, motors
     if op == 4353:
         actual = call(1100, {'keys': ['3DTAG_slam_status'], 'return_laser': False})
         return actual.get('3DTAG_slam_status') is d['start'], actual

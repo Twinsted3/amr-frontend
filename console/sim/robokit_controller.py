@@ -12,7 +12,9 @@ import select
 import socketserver
 import threading
 import time
+import zlib
 from collections import deque
+from collections.abc import MutableMapping
 
 if __package__:
     from .robokit_incidents import incidents
@@ -48,6 +50,32 @@ def trajectory(edge):
         return s**3 * start[key] + 3 * s * s * t * a[key] + 3 * s * t * t * b[key] + t**3 * end[key]
 
     return [(sample(i / 48, 'x'), sample(i / 48, 'y')) for i in range(1, 49)]
+
+
+class CompactMaps(MutableMapping):
+    """Per-controller SMAP documents. Keep the original nested JSON shape at the wire boundary."""
+
+    def __init__(self):
+        self._data = {}
+
+    def __len__(self):
+        return len(self._data)
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __contains__(self, name):
+        return name in self._data
+
+    def __getitem__(self, name):
+        return json.loads(zlib.decompress(self._data[name]))
+
+    def __setitem__(self, name, document):
+        encoded = json.dumps(document, allow_nan=False, separators=(',', ':')).encode()
+        self._data[name] = zlib.compress(encoded, 1)
+
+    def __delitem__(self, name):
+        del self._data[name]
 
 
 class Controller(Motion, Vehicle):
@@ -1009,6 +1037,9 @@ if __name__ == '__main__':
     def configure(peer):
         peer.rack = rack
         peer.incident = disturbances.get(peer.identity['vehicle_id'])
+        if args.count > 1 and not args.state_dir:
+            # Persistent controllers keep the original restart representation.
+            peer.maps = CompactMaps()
         peer.maps.update(existing.get(peer.identity['vehicle_id'], {}))
         peer.legacy_scan_udp = args.legacy_scan_udp
         peer.spatial_maps = args.spatial_maps

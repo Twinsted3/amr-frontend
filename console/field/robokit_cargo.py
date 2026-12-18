@@ -184,15 +184,33 @@ class CargoOperations(ProfiledDocks):
 
     def bin_state(self, u, station, filled):
         seq = time.perf_counter_ns() // 1000
-        info = u.wire.call(1310, {'stations': [station]})['stations'][station]['bin_locations']
-        require(len(info) == 1 and info[0]['point_name'] == station, '交接站未唯一绑定库位')
+        binding = u.wire.call(1310, {'stations': [station]}).get('stations')
+        selected = binding.get(station) if isinstance(binding, dict) else None
+        info = selected.get('bin_locations') if isinstance(selected, dict) else None
+        require(
+            isinstance(info, list)
+            and len(info) == 1
+            and isinstance(info[0], dict)
+            and info[0].get('point_name') == station
+            and isinstance(info[0].get('instance_name'), str)
+            and info[0]['instance_name'].strip(),
+            '交接站未唯一绑定库位',
+        )
         key = info[0]['instance_name']
         u.wire.call(6901, {'seq': seq})
         observed = u.wire.call(1803)
-        matches = [row for row in observed.get('bins', []) if row.get('binId') == key]
+        header, rows = observed.get('header'), observed.get('bins')
         require(
-            observed.get('header', {}).get('seq') == seq
-            and len(matches) == 1
+            isinstance(header, dict)
+            and type(header.get('seq')) is int
+            and header['seq'] == seq
+            and isinstance(rows, list)
+            and all(isinstance(r, dict) for r in rows),
+            '交接库位检测序号或列表无效',
+        )
+        matches = [row for row in rows if row.get('binId') == key]
+        require(
+            len(matches) == 1
             and matches[0].get('filled') is filled
             and type(matches[0].get('status')) is int
             and matches[0]['status'] == 0,
@@ -294,13 +312,16 @@ class CargoOperations(ProfiledDocks):
                 raise ValueError('交接货物标签不一致，禁止放行')
             if stage in ('pickup', 'dropoff'):
                 evidence['detection'] = self.bin_state(u, station, not loaded)
+        if stage == 'exit':
+            require_dropoff(j)
+        # at_ns captures the verified fork sample. RFID and the bin response may follow it.
+        evidence['verified_ns'] = time.perf_counter_ns()
         if loaded:
             j['custody'] = dict(evidence, state='aboard', holder=u.name)
         elif stage == 'dropoff':
             j['custody'] = dict(evidence, state='at_station', holder=station)
         elif stage == 'exit':
-            require_dropoff(j)
-            j['custody'] = dict(j.get('custody', {}), cleared=station, cleared_ns=evidence['at_ns'])
+            j['custody'] = dict(j.get('custody', {}), cleared=station, cleared_ns=evidence['verified_ns'])
         j['_cargo_record'] = evidence
 
     def advance_exchange(self, j, u):

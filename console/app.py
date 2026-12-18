@@ -402,7 +402,15 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.rfile.read(size)
             if debug and len(payload) != size:
                 raise ValueError('调试控制请求不完整')
-            body = json.loads(payload.decode('utf-8-sig'), parse_constant=invalid_constant)
+            if getattr(self.server, 'rk', False):
+                from field.robokit_tcp import parse_json
+
+                if len(payload) != size:
+                    raise ValueError('请求正文不完整')
+                # Match the strict vehicle JSON rules before using authorization or device fields.
+                body = parse_json(payload.removeprefix(b'\xef\xbb\xbf'))
+            else:
+                body = json.loads(payload.decode('utf-8-sig'), parse_constant=invalid_constant)
             if not isinstance(body, dict):
                 raise ValueError('请求必须是 JSON 对象')
             if getattr(self.server,'rk',False):

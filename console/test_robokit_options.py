@@ -13,6 +13,174 @@ from sim.robokit_wire import CHANNELS
 
 
 class OptionsTest(unittest.TestCase):
+    def test_cargo_confirmation_is_after_the_matching_detector_reply(self):
+        from unittest.mock import Mock, patch
+        from field.robokit_cargo import CargoOperations
+
+        sample = dict(fork_pressure_actual=250, fork_auto_flag=True, fork_height=0.22)
+        task = dict(id='handover', kind='transport', leg=0, phases=['pickup'], goals=['P'],
+                    spec={}, exchange={'tag': 1001}, grant='g', segments=[{'task_id': 'pickup'}])
+        unit = SimpleNamespace(name='V1', caps=SimpleNamespace(capacity=1000, height=lambda h: True))
+        replies = [sample, {'rfids': [1001]}]
+        service = CargoOperations()
+        timer = Mock()
+        timer.perf_counter_ns.return_value = 100
+
+        def observation(*args):
+            self.assertNotIn('custody', task)
+            timer.perf_counter_ns.return_value = 300
+            return 123
+
+        with patch('field.robokit_cargo.time', timer):
+            unit.wire = Mock()
+            unit.wire.call.side_effect = replies
+            service.bin_state = Mock(side_effect=ValueError('pending'))
+            with self.assertRaisesRegex(ValueError, 'pending'):
+                service.cargo_after(task, unit, dict(fork=sample))
+            self.assertNotIn('_cargo_record', task)
+            self.assertNotIn('custody', task)
+            unit.wire.call.side_effect = replies
+            service.bin_state = Mock(side_effect=observation)
+            service.cargo_after(task, unit, dict(fork=sample))
+            service.bin_state.assert_called_once_with(unit, 'P', False)
+        for record in (task['_cargo_record'], task['custody']):
+            self.assertEqual((record['at_ns'], record['verified_ns'], record['detection']), (100, 300, 123))
+
+    def test_projection_points_preserve_only_numeric_decimal_coordinates(self):
+        template = dict(fileName='pallet/local.pallet', type='setPoints')
+        last = [dict(x=2, y='0'), dict(x=2, y=2)]
+        for x, text in ((0, '0'), (-0.125, '-0.125'), (' .5 ', '.5'), ('1e-2', '1e-2'), ('+1.', '+1.')):
+            with self.subTest(x=x):
+                params = dict(template, points=[dict(x=x, y='1')] + last)
+                payload, attachment = encode_device(1675, params, None, None)
+                self.assertIsNone(attachment)
+                self.assertEqual(payload['points'], [
+                    dict(x=text, y='1'), dict(x='2', y='0'), dict(x='2', y='2'),
+                ])
+                self.assertEqual(params['points'][0]['x'], x)
+        self.assertRaises(ValueError, encode_device, 1675, template, None, None)
+        bad = [None, [], ['x', 'y'], 'xy', {}, {'x': 1, 'y': 2, 'z': 3}]
+        for value in (True, False, None, {}, [], 'True', '0_1', '１', '1e999', '1e-2000', 'NaN',
+                      10**360, -1_000_000_001, '1000000000.0000001', '1e-999999999999999999999999'):
+            bad.extend([dict(x=value, y=1), dict(x=1, y=value)])
+        for point in bad:
+            with self.subTest(point=point), self.assertRaises(ValueError):
+                encode_device(1675, dict(template, points=last + [point]), None, None)
+        self.assertRaises(ValueError, encode_device, 1675, dict(template, type='getImage', points=last), None, None)
+
+    def test_register_addresses_and_peripheral_batch_identifiers(self):
+        for addresses in ([110, 199], ['110', '199'], [111, '122']):
+            data = {'4x': addresses}
+            self.assertEqual(encode_device(1071, data, None, None), (data, None))
+        for address in ('0110', '１１０', ' 110', '1_10', '+110', 109, 200, 110.0, True):
+            with self.subTest(address=address):
+                self.assertRaises(ValueError, encode_device, 1071, {'4x': [address]}, None, None)
+                self.assertRaises(ValueError, encode_device, 6086, {'4x': {str(address): 1}}, None, None)
+        output = dict(peripheral_data=[dict(id=0, data=0), dict(id=15, data=65535)])
+        self.assertEqual(encode_device(6049, output, None, None), (output, None))
+        for second in (dict(id=1, data=0), dict(id=1, data=1), ['id', 'data'], None, {}):
+            with self.subTest(second=second), self.assertRaises(ValueError):
+                encode_device(6049, dict(peripheral_data=[dict(id=1, data=0), second]), None, None)
+
+    def test_output_feedback_rejects_ambiguous_or_mistyped_evidence(self):
+        from field.robokit_devices import expected_feedback
+        from unittest.mock import Mock
+
+        item = dict(id=1, status=True)
+        virtual = dict(item, valid=True, source='virtual')
+        cases = [
+            (6001, item, 1013, {'DO': [item]}, [
+                {'DO': [None]}, {'DO': [dict(item, id=True)]},
+                {'DO': [dict(item, status=False), item]}, {'DO': [dict(item, status=1)]},
+            ]),
+            (6002, [item], 1013, {'DO': [item]}, [{'DO': [dict(item, id=1.0)]}, {}]),
+            (6020, item, 1013, {'DI': [virtual]}, [
+                {'DI': [dict(virtual, id=True)]}, {'DI': [dict(virtual, valid=False)]},
+                {'DI': [dict(virtual, source='normal')]}, {'DI': [virtual, virtual]},
+            ]),
+            (6086, {'4x': {'110': 1}}, 1071, {'4x': {'110': 1}}, [
+                {'4x': {'110': True}}, {'4x': {'110': 1.0}}, {'4x': []}, {}, {'4x': {'111': 1}},
+            ]),
+            (6049, dict(id=0, data=0), 1100, {'peripheral_data': [0]}, [
+                {'peripheral_data': []}, {'peripheral_data': [False]}, {'peripheral_data': None}, {},
+            ]),
+            (6900, {'signal': {'gate': [True, {'event': 2}]}}, 1900,
+             {'signal': {'gate': [True, {'event': 2}]}}, [{'signal': {'gate': [1, {'event': 2}]}}]),
+            (4151, {'motor_name': 'drive'}, 1040, {'motor_info': [{'motor_name': 'drive', 'error_code': 0}]}, [
+                {'motor_info': [{'motor_name': 'other', 'error_code': 0}]},
+                {'motor_info': [{'motor_name': 'drive', 'error_code': 0, 'err': True}]},
+                {'motor_info': [{'motor_name': 'drive', 'error_code': False}]},
+                {'motor_info': [None]},
+            ]),
+            (6000, dict(name='a', loop=True), 1850, dict(status=1, sound_name='a', loop=True), [
+                dict(status=True, sound_name='a'), dict(status=1, sound_name='other'),
+                dict(status=1, sound_name='a', loop=False),
+            ]),
+        ]
+        for op, params, read, good, mismatches in cases:
+            for expected, rows in ((True, [good]), (False, mismatches)):
+                for reply in rows:
+                    with self.subTest(op=op, reply=reply):
+                        query = Mock(return_value=reply)
+                        unit = SimpleNamespace(wire=SimpleNamespace(call=query))
+                        confirmed, _ = expected_feedback(op, params, unit)
+                        self.assertIs(confirmed, expected)
+                        self.assertEqual(query.call_count, 1)
+                        self.assertEqual(query.call_args.args[0], read)
+
+    def test_bin_reports_require_an_unambiguous_fresh_observation(self):
+        from field.robokit_devices import expected_feedback
+        from unittest.mock import Mock
+
+        sample = dict(binId='BIN-P', status=0, filled=True)
+        matches = dict(header=dict(seq=1), bins=[sample])
+        for reply in (matches, dict(matches, header=dict(seq=True)), dict(matches, header=[]),
+                      dict(matches, bins=[sample, sample]), dict(matches, bins=[None]),
+                      dict(matches, bins=[dict(sample, status=False)]), dict(matches, bins=[dict(sample, status=1)]),
+                      dict(matches, bins=[dict(sample, filled=1)]), dict(matches, bins=[dict(sample, binId='')])):
+            with self.subTest(reply=reply):
+                call = Mock(return_value=reply)
+                unit = SimpleNamespace(wire=SimpleNamespace(call=call))
+                confirmed, _ = expected_feedback(6901, dict(seq=1), unit)
+                self.assertIs(confirmed, reply is matches)
+                call.assert_called_once_with(1803)
+
+    def test_handover_rejects_incomplete_or_ambiguous_bin_reports(self):
+        from unittest.mock import Mock, patch
+        from field.robokit_cargo import CargoOperations
+
+        station = dict(point_name='P', instance_name='BIN-P')
+        location = dict(stations={'P': dict(bin_locations=[station])})
+        row = dict(binId='BIN-P', filled=True, status=0)
+        sample = dict(header=dict(seq=100), bins=[row])
+        for bad in (
+            {}, dict(stations=[]), dict(stations={'P': None}),
+            dict(stations={'P': dict(bin_locations=[None])}),
+            dict(stations={'P': dict(bin_locations=[dict(station, instance_name='')])}),
+            dict(stations={'P': dict(bin_locations=[station, station])}),
+        ):
+            with self.subTest(location=bad):
+                client = Mock()
+                client.wire.call.return_value = bad
+                self.assertRaises(ValueError, CargoOperations.bin_state, None, client, 'P', True)
+                client.wire.call.assert_called_once_with(1310, {'stations': ['P']})
+        with patch('field.robokit_cargo.time.perf_counter_ns', return_value=100000):
+            for result in (
+                sample, {}, dict(sample, header=None), dict(sample, header=[]),
+                dict(sample, header=dict(seq=99)), dict(sample, header=dict(seq=100.0)),
+                dict(sample, bins=[None]), dict(sample, bins=[row, row]),
+                dict(sample, bins=[dict(row, filled=1)]), dict(sample, bins=[dict(row, status=False)]),
+                dict(sample, bins=[dict(row, status=1)]), dict(sample, bins=[dict(row, binId='BIN-X')]),
+            ):
+                with self.subTest(reply=result):
+                    client = Mock()
+                    client.wire.call.side_effect = [location, {}, result]
+                    if result is sample:
+                        self.assertEqual(CargoOperations.bin_state(None, client, 'P', True), 100)
+                    else:
+                        self.assertRaises(ValueError, CargoOperations.bin_state, None, client, 'P', True)
+                    self.assertEqual([call.args[0] for call in client.wire.call.call_args_list], [1310, 6901, 1803])
+
     def test_camera_read_has_three_distinct_parameter_shapes(self):
         for params in (
             dict(type='2D_image'),

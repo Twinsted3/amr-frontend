@@ -31,7 +31,7 @@ def unique_object(pairs):
     obj = {}
     for key, value in pairs:
         if key in obj:
-            raise ValueError('响应含重复字段')
+            raise ValueError('JSON 含重复字段')
         obj[key] = value
     return obj
 
