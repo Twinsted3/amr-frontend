@@ -48,6 +48,8 @@ python3 -B tools/robokit_local.py runtime/plant-01 --resume
 - 按钮不可用时先核对连接、控制权、是否纳入、载图和定位，再看功能授权及未结任务。“待核对”或路中停车时保留原占用，先查“追溯”，不要重复建单。设备成功应答不能代替执行结果。
 - 配置式服务由 `console/app.py --mode field` 启动。脚本固定生成本地回环配置、独立服务器进程和控制器进程。控制指令还需配置允许、启动允许、车辆能力和当前状态全部满足。勿将示例改成真实设备地址。
 
+**复查多车选桩。** 在新目录运行 `python3 -B tools/robokit_energy_matrix.py runtime/rows-01 --count 4 --shapes row4 skew4 --base 31604 --http 18914 --speed 8 --rate 0.45 --seconds 20`。按每种设置单独核对充电和移动各 4 笔。查看[选桩对照](docs/TCP虚拟实车与测试指南.md#多辆低电车共用一排桩)了解通行限制、单车代价和百车复测。快速试验用于复核功能。
+
 ## 模块和资料
 
 | 入口 | 内容 |

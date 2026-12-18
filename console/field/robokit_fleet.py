@@ -1698,6 +1698,9 @@ class RoboKitFleet(
             for _, count, name, _, need, _, initial in candidates:
                 if need == 'low' and count == 1:
                     limited.setdefault(initial[0][2], []).append((name, initial))
+        group_picks = (
+            self.joint_plug_choices(candidates, claims, limited) if limited and len(candidates) >= 3 else {}
+        )
         for soc, _, name, start, need, reachable, initial in candidates:
             # Honour an existing unbound charge request when the same car can safely
             # service it. Do not reserve a second plug for an identical need.
@@ -1739,7 +1742,9 @@ class RoboKitFleet(
                     else '无电量足够且可驶离的充电路径'
                 )
                 continue
-            if need == 'low' and limited:
+            if name in group_picks and group_picks[name][0] in choices:
+                selected, alternative = group_picks[name]
+            elif need == 'low' and limited:
                 selected, alternative = self.select_plug(name, choices, claims, limited)
             else:
                 selected, alternative = min(choices), None

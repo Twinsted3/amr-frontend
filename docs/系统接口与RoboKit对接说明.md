@@ -105,6 +105,8 @@ service_s 为预计服务时间，独立虚拟车按该值模拟停靠作业等�
 
 `operation=stop_charge` 针对充电中的原车，界面提交当前订单、车号、授权、修订与图版。确认驶离后记录 `charge_exit_ns`，中止单状态为 cancelled，不写正常完工的 `complete_ns`。正常补能成功会有两个时刻。订单追溯显示相应阶段，原始值见 `GET /api/field/fleet/history?id=业务号`。试验入口为 `tools/robokit_traffic_trial.py 新目录 --cases dock-entry` 和 `tools/robokit_orders_browser.py 新目录 --cases charging`。
 
+自动补能选择其他桩位时，历史记录的 `energy.alternative` 包括原候选桩 `plug`、本轮拟保留该桩的车辆 `vehicle`、本车往返增程 `extra_m` 和本车单独估算上限 `allowance_m`，距离均为米。三车及以上联合预判还可包含 `group_size`。各车按自己的估算速度折算，整组共用一份时间预算。实际选用的桩以本单 `spec.target` 为准，另一辆车的执行须查其自身授权和控制器反馈。普通近桩选择可能没有 `alternative`，旧记录无需补写字段。不会把这些本地解释字段附加到 RoboKit 车辆报文。
+
 ### 任务链定高、前移和识别文件
 
 原任务管理保存任务链后通过 `/api/field/execute-record` 执行。工艺段仍由 3066 下发。下列为两组独立的 **链内步骤**，不能当作独立控制端口的请求。先确认当前车停在起点、同版地图有普通站直连边和已核准的机构能力。载货用搬运订单，定高试验只允许空载。速度字段由服务器按任务链限制转换。

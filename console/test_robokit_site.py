@@ -37,6 +37,76 @@ class ProtocolTests(unittest.TestCase):
             for x, y in centers:
                 self.assertEqual(body_clear(claim, x, y), route.isdisjoint(zone([(x, y)])), (x, y))
 
+    def test_only_force_complete_unambiguous_plug_groups(self):
+        from itertools import permutations, product
+        from field.robokit_policy import forced_plug_groups
+
+        # Exhaust connected graphs of three cars and three plugs, including
+        # impossible covers and duplicate exits. Order of enumeration has no cost.
+        subsets = [set(i for i in range(3) if mask & (1 << i)) for mask in range(1, 8)]
+        checked = 0
+        for choices in product(subsets, repeat=3):
+            if len(set.union(*choices)) < 3:
+                continue
+            if any(choices[k].isdisjoint(choices[k - 1] | choices[k - 2]) for k in range(3)):
+                continue
+            matches = [v for v in permutations(range(3)) if all(p in c for p, c in zip(v, choices))]
+            routes = {i: [(0, False, p, exit_id) for p in paths for exit_id in ('A', 'B')]
+                      for i, paths in enumerate(choices)}
+            expected = [dict(zip(matches[0], range(3)))] if len(matches) == 1 else []
+            self.assertEqual(list(forced_plug_groups(routes)), expected)
+            checked += 1
+        self.assertEqual(checked, 205)
+
+    def test_charging_preview_stops_at_the_shared_travel_time(self):
+        from field.robokit_policy import Selection
+
+        class Selector(Selection):
+            def blocking(self, owner, claim, trial):
+                return any(not claim.isdisjoint(held) for name, held in trial.items() if name != owner)
+
+        policy = Selector()
+        policy.performance = {
+            car: dict(occupied_wait_s=15.0, empty_speed_mps=speed)
+            for car, speed in [('a', 0.5), ('b', 1.0), ('c', 0.6)]
+        }
+
+        def choose(extra, claims):
+            # 'a' must give up C1, 'b' must give up C2, and 'c' has no other exit.
+            opts = [('a', [('C1', 16), ('F', 20)]), ('b', [('C2', 16), ('C1', 16 + extra)]), ('c', [('C2', 16)])]
+            candidates = []
+            for i, (name, data) in enumerate(opts):
+                paths = [(cost, False, cp, name, frozenset((cp,))) for cp, cost in data]
+                candidates.append((0.16 + 0.01 * i, len(data), name, name, 'low', True, paths))
+            return policy.joint_plug_choices(candidates, claims, {'C2': [('c', candidates[-1][-1])]})
+
+        areas = {'unrelated': frozenset(('D',))}
+        self.assertEqual(set(choose(7, areas)), {'a', 'b', 'c'})
+        self.assertEqual(areas, {'unrelated': frozenset(('D',))})
+        self.assertFalse(choose(7.01, areas))
+        self.assertFalse(choose(7, {'outside': frozenset(('F',))}))
+
+    def test_charge_row_nearest_baseline_uses_an_adjacent_plug_and_the_same_exit(self):
+        import math
+        from robokit_energy_matrix import plant, row_request
+
+        for shape, width in (('row4', 4), ('skew4', 4), ('row10', 10), ('skew10', 10)):
+            with self.subTest(shape=shape):
+                doc, plugs = plant(2 * width, shape)
+                sites = {s['instanceName']: (s['pos']['x'], s['pos']['y']) for s in doc['advancedPointList']}
+                edges = {(e['startPos']['instanceName'], e['endPos']['instanceName'])
+                         for e in doc['advancedCurveList']}
+                self.assertEqual(len(set(plugs)), 2 * width)
+                for index in range(1, 2 * width + 1):
+                    start = f'A{index}'
+                    choices = {p: math.dist(sites[start], sites[p]) for p in plugs if (start, p) in edges}
+                    soc, cp = row_request(index, width)
+                    self.assertEqual(choices[cp], min(choices.values()))
+                    self.assertIn((cp, start), edges)
+                    self.assertAlmostEqual(soc, 0.19 - ((-index) % width) * 0.01)
+                with self.assertRaises(ValueError):
+                    plant(width + 2, shape)
+
     def test_unknown_foreign_status_does_not_mean_idle(self):
         segments = [dict(task_id='ours', source_id='A', id='B')]
         for code in (0, 7, 404):
@@ -2099,6 +2169,80 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(self.peer.calls[3066], 2)
         self.assertEqual(self.peer.calls[6005], 2)
         self.assertFalse(self.peer.attached or self.peer.charging)
+
+    def charge_row(self, *, front=8, zones=()):
+        from robokit_scenarios import Plan
+
+        n = 6 if zones else 4
+        self.start(n=n, speed=10, auto=True)
+        plan = Plan('chargeRow')
+        plan.point('F', -10, 0, 'ChargePoint')
+        for i in range(1, n + 1):
+            x, y = (16 * (i - 1), 0) if i <= 4 else (0, 28 * (i - 4))
+            station = plan.point(f'A{i}', x, y)
+            plan.link(station, plan.point(f'B{i}', x, y + 8))
+            if i <= 4:
+                plan.link(station, 'F' if i == 1 else f'C{i - 1}')
+                if i < 4:
+                    plan.link(station, plan.point(f'C{i}', x + front, y, 'ChargePoint'))
+            else:
+                plan.link(station, plan.point('D' if i == 5 else 'E', x + 8, y, 'ChargePoint'))
+        self.mid = self.add(plan.document())
+        self.site.apply(self.mid)
+        for i in range(1, n + 1):
+            self.op('locate', f'V{i}', station=f'A{i}', map_id=self.mid)
+        wait(lambda: self.site.health()['eligible'] == n)
+        with self.site.lock:
+            for plug in zones:
+                self.site.set_control(
+                    dict(
+                        operation='set_traffic_zone',
+                        zone='shared-' + plug,
+                        stations=['F', plug],
+                        capacity=1,
+                        confirm=True,
+                        map_id=self.mid,
+                        revision=self.site.controls['revision'],
+                    )
+                )
+            # Present all low-charge observations to the same scheduling decision.
+            for i, station in enumerate(self.peers, 1):
+                with station.peer.lock:
+                    station.peer.charge_rate = 0.5
+                    station.peer.soc = round(0.12 + 0.01 * i, 2)
+            wait(lambda: all(u.observe()['battery_level'] < 0.2 for u in self.site.units.values()))
+        wait(lambda: len(self.site.snapshot()['tasks']) == n)
+        wait(lambda: all(j['state'] == 'succeeded' for j in self.site.snapshot()['tasks']))
+        tasks = {j['vehicle']: j for j in self.site.snapshot()['tasks']}
+        self.assertEqual(len(tasks), n)
+        self.assertTrue(all(j['charged_soc'] >= 0.9 for j in tasks.values()))
+        self.assertTrue(all(p.peer.calls[6005] == 2 for p in self.peers))
+        for i in range(1, n + 1):
+            self.assertEqual(tasks[f'V{i}']['goals'][-1], f'A{i}')
+        return tasks
+
+    def test_chain_of_plugs_preserves_the_only_remaining_route(self):
+        tasks = self.charge_row()
+        self.assertLess(max(j['commit_ns'] for j in tasks.values()), min(j['complete_ns'] for j in tasks.values()))
+        self.assertEqual([tasks[f'V{i}']['goals'][0] for i in range(1, 5)], ['F', 'C1', 'C2', 'C3'])
+        first = tasks['V1']
+        self.assertEqual(first['energy']['alternative']['group_size'], 4)
+        self.assertEqual(first['energy']['alternative']['vehicle'], 'V2')
+        self.assertIn('4 车协同选桩', first['selection']['reason'])
+
+    def test_chain_cannot_spend_the_detour_allowance_once_per_car(self):
+        # Three separate 8 m detours would each fit in 9 m, but 24 m does not.
+        tasks = self.charge_row(front=6)
+        self.assertEqual([tasks[f'V{i}']['goals'][0] for i in range(1, 5)], ['C1', 'C2', 'C3', 'C3'])
+        self.assertLess(tasks['V3']['complete_ns'], tasks['V4']['commit_ns'])
+
+    def test_charging_preview_cannot_displace_a_different_group_in_a_zone(self):
+        # Using F would start V4 sooner at the cost of delaying both V5 and V6.
+        tasks = self.charge_row(zones=('D', 'E'))
+        initial = min(j['complete_ns'] for j in tasks.values())
+        wave = {v: j['goals'][0] for v, j in tasks.items() if j['commit_ns'] < initial}
+        self.assertEqual(wave, {'V1': 'C1', 'V2': 'C2', 'V3': 'C3', 'V5': 'D', 'V6': 'E'})
+        self.assertLess(tasks['V3']['complete_ns'], tasks['V4']['commit_ns'])
 
     def test_equal_charge_need_reserves_the_only_reachable_plug_first(self):
         from robokit_energy_matrix import plant

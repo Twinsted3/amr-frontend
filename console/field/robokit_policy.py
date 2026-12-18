@@ -55,6 +55,53 @@ def business_rank(j, now, policy, soc=None):
     return (tier, 1, j['created']), why
 
 
+def forced_plug_groups(routes):
+    """Find independent sets of low-charge cars with exactly one way to use distinct plugs."""
+    users = {}
+    choices = {}
+    for name, paths in routes.items():
+        choices[name] = {p[2] for p in paths}
+        for plug in choices[name]:
+            users.setdefault(plug, set()).add(name)
+
+    seen = set()
+    for first in choices:
+        if first in seen:
+            continue
+        group = {first}
+        plugs = set()
+        todo = [first]
+        while todo:
+            for plug in choices[todo.pop()] - plugs:
+                plugs.add(plug)
+                todo.extend(users[plug] - group)
+                group.update(users[plug])
+        seen.update(group)
+        if len(group) < 3 or len(group) != len(plugs):
+            continue
+
+        # Every full matching has to give a car its only remaining plug.
+        # Stop on a tie or shortage. Never use the partial result.
+        pending = {name: choices[name].copy() for name in group}
+        forced = [name for name in group if len(pending[name]) == 1]
+        owners = {}
+        while forced:
+            car = forced.pop()
+            left = pending.pop(car)
+            if not left:
+                break
+            plug, = left
+            owners[plug] = car
+            for other in users[plug]:
+                if other not in pending:
+                    continue
+                pending[other].discard(plug)
+                if len(pending[other]) == 1:
+                    forced.append(other)
+        if len(owners) == len(group):
+            yield owners
+
+
 class Selection:
     def load_policy(self, cfg, dispatch):
         self.performance = {r['id']: scoring_profile(r) for r in cfg['vehicles'] + cfg.get('reserve', [])}
@@ -289,6 +336,87 @@ class Selection:
             return best, None
         return best, None
 
+    def joint_plug_choices(self, candidates, claims, limited):
+        """Keep the original low-SOC assignments unless a full trial also serves more vehicles."""
+        preview = self.preview_plug_groups(candidates, claims)
+        if not preview:
+            return {}
+
+        def assign(picks):
+            # Only the low-charge prefix can participate. Manual bookings disable this preview.
+            trial = dict(claims)
+            used = set()
+            result = {}
+            for _, _, name, _, need, _, initial in candidates:
+                if need != 'low':
+                    continue
+                choices = [
+                    opt for opt in initial
+                    if opt[2] not in used and not self.blocking(name, opt[4], trial)
+                ]
+                if not choices:
+                    continue
+                if name in picks:
+                    selected, _ = picks[name]
+                    if selected not in choices:
+                        return {}
+                else:
+                    selected, _ = self.select_plug(name, choices, trial, limited)
+                trial[name] = selected[4]
+                result[name] = selected[2]
+                used.add(selected[2])
+            return result
+
+        # Independent plug groups can still intersect in a traffic zone or on an approach.
+        proposed = assign(preview)
+        if not preview.keys() <= proposed.keys():
+            return {}
+        baseline = assign({})
+        if not baseline.keys() < proposed.keys():
+            return {}
+        if any(proposed[n] != plug for n, plug in baseline.items() if n not in preview):
+            return {}
+        return preview
+
+    def preview_plug_groups(self, candidates, claims):
+        """Suggest a joint choice only if every member can return within one shared wait budget."""
+        routes = {name: paths for _, _, name, _, need, _, paths in candidates if need == 'low' and paths}
+        result = {}
+        for owners in forced_plug_groups(routes):
+            proposed = {name: plug for plug, name in owners.items()}
+            preview = {}
+            trial = dict(claims)
+            extra_s = 0.0
+            # Visit in the same SOC order as dispatch. A preview does not reserve space.
+            for name, choices in routes.items():
+                if name not in proposed:
+                    continue
+                best = min(choices)
+                option = min(c for c in choices if c[2] == proposed[name])
+                cost, displaced, _, out, area = option
+                profile = self.performance[name]
+                extra_s += (cost - best[0]) / profile['empty_speed_mps']
+                if (
+                    displaced
+                    or best[1]
+                    or out != best[3]
+                    or extra_s > profile['occupied_wait_s']
+                    or self.blocking(name, area, trial)
+                ):
+                    break
+                trial[name] = area
+                alternative = None
+                if option[2] != best[2]:
+                    alternative = dict(
+                        plug=best[2], vehicle=owners[best[2]], extra_m=cost - best[0],
+                        allowance_m=profile['empty_speed_mps'] * profile['occupied_wait_s'],
+                        group_size=len(owners),
+                    )
+                preview[name] = option, alternative
+            else:
+                result.update(preview)
+        return result
+
     def select_plug(self, name, choices, claims, limited):
         """Keep low-SOC precedence. Preview a second car, never grant it a route here."""
         best = min(choices)
@@ -323,10 +451,13 @@ class Selection:
         reason = rank + ' · ' + MODE_NAMES[mode] + ' · ' + name + ' 预计 ' + str(chosen['distance_m']) + ' m'
         alternative = j.get('energy', {}).get('alternative')
         if alternative:
-            reason += (
-                f" · 选 {j['goals'][0]}，往返多 {alternative['extra_m']:.2f} m，"
-                f"避开 {alternative['vehicle']} 唯一可用桩 {alternative['plug']}"
-            )
+            reason += f" · 选 {j['goals'][0]}，往返多 {alternative['extra_m']:.2f} m，"
+            if 'group_size' in alternative:
+                reason += (
+                    f"{alternative['group_size']} 车协同选桩，为 {alternative['vehicle']} 留出 {alternative['plug']}"
+                )
+            else:
+                reason += f"避开 {alternative['vehicle']} 唯一可用桩 {alternative['plug']}"
         proposal = dict(
             revision=self.policy_revision,
             mode=mode,

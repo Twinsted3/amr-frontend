@@ -8,10 +8,43 @@ import sqlite3
 import subprocess
 import sys
 import time
-from urllib.request import Request, urlopen
+from functools import cached_property, partial
+from http.client import HTTPConnection
+from urllib.request import HTTPHandler, ProxyHandler, Request, build_opener
 from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class _TrialConnection(HTTPConnection):
+    """Retry only a failed Windows loopback connect, before sending HTTP bytes."""
+
+    def __init__(self, *args, evidence, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.evidence = evidence
+
+    def connect(self):
+        for attempt, delay in enumerate((0.05, 0.20, None), 1):
+            try:
+                return super().connect()
+            except OSError as exc:
+                if self.host != '127.0.0.1' or self.sock is not None or getattr(exc, 'winerror', None) != 10055:
+                    raise
+                with self.evidence.open('a', encoding='utf8') as log:
+                    entry = dict(ns=time.perf_counter_ns(), winerror=10055, attempt=attempt, delay_s=delay)
+                    print(json.dumps(entry), file=log)
+                if delay is None:
+                    raise
+                time.sleep(delay)
+
+
+class _TrialHTTPHandler(HTTPHandler):
+    def __init__(self, evidence):
+        super().__init__()
+        self.connection = partial(_TrialConnection, evidence=evidence)
+
+    def http_open(self, req):
+        return self.do_open(self.connection, req)
 
 
 def roster(n, base=24004):
@@ -284,9 +317,14 @@ class Trial:
         )
         return self
 
+    @cached_property
+    def _http(self):
+        # Inventory and browser clients share this API without launching a trial.
+        return build_opener(ProxyHandler({}), _TrialHTTPHandler(self.folder / 'connect-errors.jsonl'))
+
     def api(self, path, body=None):
         try:
-            with urlopen(
+            with self._http.open(
                 Request(
                     self.url + '/api/' + path,
                     None if body is None else json.dumps(body).encode(),

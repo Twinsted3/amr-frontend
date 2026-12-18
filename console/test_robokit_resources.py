@@ -11,6 +11,128 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from robokit_resources import clock_report, connection_counts, observe, process, sample
 
 
+class TrialConnectTests(unittest.TestCase):
+    """The trial client may repeat connect, but never replay a request with uncertain effects."""
+
+    def setUp(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from robokit_trial import Trial
+
+        self.received = threading.Event()
+        self.posts = []
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers['Content-Length']))
+                test.posts.append((self.path, json.loads(raw)))
+                test.received.set()
+                if test.drop:
+                    self.close_connection = True
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        self.drop = False
+        service = HTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(service.server_close)
+        thread = threading.Thread(target=service.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(service.shutdown)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.trial = Trial(Path(folder.name) / 'run', http=service.server_port)
+        self.addCleanup(self.trial.log.close)
+        self.evidence = self.trial.folder / 'connect-errors.jsonl'
+
+    @staticmethod
+    def resource_error():
+        error = OSError(10055, 'induced loopback connect failure')
+        error.winerror = 10055
+        return error
+
+    def locate(self):
+        return self.trial.command('locate', 'V56', map_id=1, station='A56')
+
+    def test_bounded_connect_retry_before_post(self):
+        import json
+
+        create = socket.create_connection
+        errors = [self.resource_error(), self.resource_error()]
+
+        def dial(addr, *args, **kwargs):
+            self.assertEqual(addr[0], '127.0.0.1')
+            if errors:
+                raise errors.pop()
+            return create(addr, *args, **kwargs)
+
+        with patch('socket.create_connection', side_effect=dial) as attempts:
+            self.assertTrue(self.locate()['ok'])
+        self.assertEqual(attempts.call_count, 3)
+        expected = dict(vehicle='V56', op='locate', map_id=1, station='A56')
+        self.assertEqual(self.posts, [('/api/field/controller', expected)])
+        rows = [json.loads(line) for line in self.evidence.read_text().splitlines()]
+        self.assertEqual([(r['attempt'], r['winerror']) for r in rows], [(1, 10055), (2, 10055)])
+
+    def test_connect_failure_limit_and_no_refusal_retry(self):
+        from urllib.error import URLError
+
+        for fault, count in ((self.resource_error(), 3), (ConnectionRefusedError(), 1)):
+            with patch('socket.create_connection', side_effect=fault) as attempts:
+                with self.assertRaises(URLError):
+                    self.locate()
+            self.assertEqual(attempts.call_count, count)
+        self.assertFalse(self.posts)
+        self.assertEqual(len(self.evidence.read_text().splitlines()), 3)
+
+    def test_only_http_clients_do_not_need_to_launch_a_trial(self):
+        from robokit_trial import Trial
+
+        class Existing(Trial):
+            def __init__(self, service):
+                self.folder = service.folder
+                self.url = service.url
+
+        session = Existing(self.trial)
+        self.assertTrue(session.command('locate', 'V56', map_id=1, station='A56')['ok'])
+        self.assertEqual(len(self.posts), 1)
+        self.assertFalse(self.evidence.exists())
+
+    def test_no_new_post_when_ack_is_lost(self):
+        from http.client import RemoteDisconnected
+
+        self.drop = True
+        with self.assertRaises(RemoteDisconnected):
+            self.locate()
+        self.assertEqual(len(self.posts), 1)
+        self.assertFalse(self.evidence.exists())
+
+    def test_no_new_post_when_write_reports_the_same_error(self):
+        from http.client import HTTPConnection
+        from urllib.error import URLError
+
+        original = HTTPConnection.send
+
+        def send(client, data):
+            original(client, data)
+            if data.startswith(b'{'):
+                raise self.resource_error()
+
+        self.drop = True
+        with patch.object(HTTPConnection, 'send', send), self.assertRaises(URLError):
+            self.locate()
+        self.assertTrue(self.received.wait(2))
+        self.assertEqual(len(self.posts), 1)
+        self.assertFalse(self.evidence.exists())
+
+
 class SamplerTests(unittest.TestCase):
     def test_backward_forward_and_long_collection(self):
         rows = [

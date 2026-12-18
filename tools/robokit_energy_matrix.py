@@ -14,13 +14,52 @@ from robokit_trial_audit import distribution
 SCHEMES = ('nearest', 'classic', 'adaptive')
 MAPS = ('symmetric', 'scarce', 'single', 'offset')
 EXTRA_MAPS = ('unequal', 'mirrored', 'remote')
+# Explicit opt-in layouts. Keep the original four-map benchmark unchanged.
+ROW_MAPS = {'row4': (4, 8), 'skew4': (4, 6), 'row10': (10, 8), 'skew10': (10, 6)}
 
 
 def write(folder, name, value):
     (folder / name).write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf8')
 
 
+def charger_rows(n, shape):
+    """One spare at the start of each row. A shared plug connects each pair of neighbours."""
+    width, gap = ROW_MAPS[shape]
+    if n < width or n % width:
+        raise ValueError(f'{shape} requires complete rows of {width} vehicles')
+    plan = Plan('plugDistance')
+    stations = []
+    for group in range(n // width):
+        y = group * 28
+        starts = []
+        for column in range(width):
+            car = group * width + column + 1
+            x = 16 * column
+            start = plan.point(f'A{car}', x, y)
+            starts.append(start)
+            plan.link(start, plan.point(f'B{car}', x, y + 8))
+        for column in range(width - 1):
+            cp = plan.point(f'C{group:02}p{column}', 16 * column + gap, y, 'ChargePoint')
+            plan.link(starts[column], cp)
+            plan.link(starts[column + 1], cp)
+            stations.append(cp)
+        spare = plan.point(f'F{group:02}', -10, y, 'ChargePoint')
+        plan.link(starts[0], spare)
+        stations.append(spare)
+    return plan.document(), stations
+
+
+def row_request(i, width):
+    group, column = divmod(i - 1, width)
+    soc = round(0.19 - 0.01 * (width - 1 - column), 2)
+    # The fixed nearest baseline takes the forward plug on an exact distance tie.
+    nearest = f'C{group:02}p{min(column, width - 2)}'
+    return soc, nearest
+
+
 def plant(n, shape):
+    if shape in ROW_MAPS:
+        return charger_rows(n, shape)
     p = Plan('plugs')
     stations = []
     for i in range(1, n + 1, 2):
@@ -206,10 +245,15 @@ def run(folder, shape, scheme, n, speed, rate, seconds, base, http):
     if shape in EXTRA_MAPS:
         # The more depleted car can use either plug. Its partner only has the central one.
         levels = {f'V{i}': 0.16 if i % 2 == int(shape != 'mirrored') else 0.19 for i in range(1, n + 1)}
+    targets = {i: f'C{(i-1)//2}' for i in range(1, n + 1)}
+    if shape in ROW_MAPS:
+        width, _ = ROW_MAPS[shape]
+        for i in range(1, n + 1):
+            levels[f'V{i}'], targets[i] = row_request(i, width)
     for car, level in levels.items():
         t.controller_args += ['--initial-soc', f'{car}={level}']
     low = [
-        dict(id=f'fixed-{i}', type='charge', robot=f'V{i}', target=f'C{(i-1)//2}', exit=f'A{i}', priority=100)
+        dict(id=f'fixed-{i}', type='charge', robot=f'V{i}', target=targets[i], exit=f'A{i}', priority=100)
         for i in range(1, n + 1)
     ]
     work = [dict(id=f'work-{i}', target=f'B{i}', robot=f'V{i}') for i in range(1, n + 1)]
@@ -260,7 +304,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('folder', type=Path)
     p.add_argument('--count', type=int, default=20)
-    p.add_argument('--shapes', choices=MAPS + EXTRA_MAPS, nargs='+', default=list(MAPS))
+    p.add_argument('--shapes', choices=MAPS + EXTRA_MAPS + tuple(ROW_MAPS), nargs='+', default=list(MAPS))
     p.add_argument('--schemes', choices=SCHEMES, nargs='+', default=list(SCHEMES))
     p.add_argument('--trials', type=int, default=1)
     p.add_argument('--speed', type=float, default=1.5)
@@ -272,6 +316,7 @@ def main():
     if (
         not 2 <= args.count <= 100
         or args.count % 2
+        or any(args.count % ROW_MAPS[s][0] for s in args.shapes if s in ROW_MAPS)
         or not 0 < args.speed <= 20
         or not 0 < args.rate <= 1
         or not 0 < args.seconds <= 300
