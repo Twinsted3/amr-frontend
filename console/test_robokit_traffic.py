@@ -11,6 +11,78 @@ from field.robokit_policy import checked_policy, business_rank
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_only_equal_normal_initial_moves_yield_to_an_observed_obstacle_bypass(self):
+        from field.robokit_fleet import FirstMoves
+
+        sent = []
+        batch = FirstMoves(lambda j, vehicle, mask: sent.append((j['id'], vehicle, mask)), 'wall')
+        notice = dict(action='detour', blockers=['wall'])
+
+        def entry(name, stamp, **changes):
+            job = dict(id=name, kind='move', priority=0, leg=0, selection=dict(rank='normal'),
+                       commit_ns=stamp, received_ns=1)
+            job.update(changes)
+            return job, 'car-' + name, {name}
+
+        def ids():
+            self.assertTrue(all(vehicle == 'car-' + name and mask == {name} for name, vehicle, mask in sent))
+            return [item[0] for item in sent]
+
+        batch.submit([entry('a', 2), entry('b', 2, conflict=notice)], 2)
+        self.assertEqual(ids(), ['b'])
+        batch.submit([entry('c', 3), entry('d', 3, conflict=notice)], 3)
+        self.assertEqual(ids(), ['b', 'd'])
+        batch.submit([entry('e', 4, received_ns=3)], 4)
+        self.assertEqual(ids(), ['b', 'd', 'a', 'c', 'e'])
+        batch.drain()
+        self.assertEqual(len(sent), 5)
+        for update in (dict(priority=1), dict(urgent=True), dict(kind='charge'), dict(kind='transport'),
+                       dict(leg=1), dict(windows=[1]), dict(gate='H'), dict(clearance='H'),
+                       dict(selection=dict(rank='aged')), dict(conflict=dict(action='approach', blockers=['V1'])),
+                       dict(retired=[{}]), dict(yield_order='case'), dict(received_ns=6)):
+            with self.subTest(change=update):
+                sent.clear()
+                batch.submit([entry('x', 5, **update), entry('y', 5, conflict=notice)], 5)
+                self.assertEqual(ids(), ['x', 'y'])
+        sent.clear()
+        batch.submit([entry('s', 10), entry('t', 10, conflict=notice)], 10)
+        batch.submit([entry('u', 100000010), entry('v', 100000010, conflict=notice)], 100000010)
+        self.assertEqual(ids(), ['t', 'v'])
+        batch.drain()
+        self.assertEqual(ids(), ['t', 'v', 's', 'u'])
+        sent.clear()
+        batch.submit([entry('old', 800000001), entry('other', 800000001, received_ns=8,
+                                                     conflict=notice)], 800000001)
+        self.assertEqual(ids(), ['old', 'other'])
+        sent.clear()
+        for n in range(25):
+            stamp = 5_000_000 * (n + 1)
+            jobs = [entry(str(n*4 + k), stamp) for k in range(3)]
+            batch.submit(jobs + [entry(str(n*4 + 3), stamp, conflict=notice)], stamp)
+        self.assertEqual(ids(), [str(4*i + 3) for i in range(25)])
+        batch.drain()
+        self.assertEqual(ids()[25:], [str(i) for i in range(100) if i % 4 != 3])
+        self.assertEqual(len(set(ids())), 100)
+
+    def test_deferred_starts_leave_the_pass_even_on_failed_planning(self):
+        from field.robokit_fleet import RoboKitFleet
+        from types import SimpleNamespace
+
+        started = []
+
+        def select(pending, idle, areas, moving, stops, waits, batch):
+            common = dict(kind='move', priority=0, leg=0, commit_ns=5, received_ns=2, selection=dict(rank='n'))
+            batch.submit([(dict(common), 'valid', None), (dict(common, conflict=dict(
+                action='detour', blockers=['wall'])), 'detour', None)], 5)
+            self.assertEqual(started, ['detour'])
+            raise ValueError('separate order failed')
+
+        obj = SimpleNamespace(barrier_cells={1}, barrier_label='wall', select_pending=select,
+                              start_committed=lambda j, car, mask: started.append(car))
+        with self.assertRaisesRegex(ValueError, 'separate order'):
+            RoboKitFleet.grant_pending(obj, [], {}, {}, set(), [], {})
+        self.assertEqual(started, ['detour', 'valid'])
+
     def test_stop_prefix_uses_exact_immutable_mask_only_to_the_last_safe_stop(self):
         from field.robokit_roads import CellMask, Roads
 

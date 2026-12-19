@@ -90,6 +90,54 @@ def sweep(edges):
     return zone((x * 0.5, y * 0.5) for x, y in centres)
 
 
+class FirstMoves(list):
+    """Order initial empty departures within one submitted request, after the usual commit."""
+
+    def __init__(self, start, barrier):
+        super().__init__()
+        self.start = start
+        self.barrier = barrier
+        self.waiting = deque()
+
+    def drain(self):
+        while self.waiting:
+            self.start(*self.waiting.popleft())
+
+    def submit(self, entries, stamp):
+        # A burst of urgent detours must not sit behind the full round of ordinary
+        # controller reads. Never change who owns a road, a car or a business priority.
+        def eligible(job):
+            return (
+                job['kind'] == 'move' and job['priority'] == 0 and not job['leg']
+                and not job.get('urgent') and not job.get('yield_order') and not job.get('retired')
+                and not job.get('windows') and not job.get('gate') and not job.get('clearance')
+                and type(job.get('received_ns')) is int and 0 < job['received_ns'] <= stamp
+            )
+
+        def bypass(job):
+            c = job.get('conflict')
+            return c and c['action'] == 'detour' and self.barrier in c['blockers']
+
+        # RoboKitFleet.submit accepts at most 100 orders per request with one receipt clock.
+        # SQLite can commit several smaller groups for that request. Do not inject a
+        # backlog of ordinary starts in front of the next detour on an internal timer.
+        def group(job):
+            return job['received_ns'], job['selection']['rank']
+
+        jobs = [j for j, _, _ in entries]
+        allowed = all(eligible(j) and ('conflict' not in j or bypass(j)) for j in jobs)
+        same = allowed and len({group(j) for j in jobs}) == 1
+        continuing = same and bool(self.waiting) and group(self.waiting[0][0]) == group(jobs[0])
+        expedite = continuing or (same and any(bypass(j) for j in jobs))
+        if not continuing:
+            self.drain()
+        for entry in entries:
+            if expedite and not bypass(entry[0]):
+                self.waiting.append(entry)
+            else:
+                self.start(*entry)
+
+
 class RoboKitFleet(
     Commissioning, RoadOperations, Recovery, CargoOperations, OrderOperations, Selection, Traffic
 ):
@@ -248,13 +296,23 @@ class RoboKitFleet(
             for j, _, changes in batch:
                 self.write_job(j, 'sending', **changes)
         stamp = time.perf_counter_ns()
+        entries = []
         for j, u, _ in batch:
             j['leg_commit_ns'] = stamp
             if not j['leg'] and not j.get('commit_ns'):
                 j.update(commit_ns=stamp, command=j['segments'][0]['task_id'])
             self.busy.add(u.name)
-            self.pool.submit(self.transmit, j, u, self.roads().held(j))
+            claim = self.roads().held(j)
+            if isinstance(batch, FirstMoves):
+                entries.append((j, u, claim))
+            else:
+                self.start_committed(j, u, claim)
         batch.clear()
+        if entries:
+            batch.submit(entries, stamp)
+
+    def start_committed(self, job, unit, claim):
+        self.pool.submit(self.transmit, job, unit, claim)
 
     def can_acquire(self, u, data):
         live = [j for j in self.open_jobs() if j.get('vehicle') == u.name]
@@ -1868,7 +1926,16 @@ class RoboKitFleet(
             self.flush_conflicts()
 
     def grant_pending(self, pending, idle, areas, moving, stops, waits):
-        batch = []
+        if not self.barrier_cells:
+            return self.select_pending(pending, idle, areas, moving, stops, waits, [])
+        batch = FirstMoves(self.start_committed, self.barrier_label)
+        try:
+            self.select_pending(pending, idle, areas, moving, stops, waits, batch)
+        finally:
+            # No separate timer or queue survives this arbitration pass.
+            batch.drain()
+
+    def select_pending(self, pending, idle, areas, moving, stops, waits, batch):
         self.projected_pairs = {}
         for index, j in enumerate(pending):
             spec = j['spec']

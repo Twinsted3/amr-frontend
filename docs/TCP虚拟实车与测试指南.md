@@ -121,7 +121,7 @@ python3 -B tools/robokit_joint_audit.py runtime/joint-plant
 
 1. Ubuntu 完整工程根执行 `python3 -B tools/robokit_local.py runtime/line-01 --scenario fleet --manual-setup --exercise-faults --base 48404 --http 18936 --speed 10`。核实 `runtime/line-01/run-0001/ready.json` 里的 server 数字和端口。使用另一目录复跑时替换下列相同路径。
 2. Windows 访问 Ubuntu 时只转发 HTTP。按上面的方法转发 18936 到同一端口，保持转发窗口。若服务直接在 Windows 同一台机器运行，跳过转发。两个系统的工程版本须一致。
-3. Windows 完整工程根执行 `python -B tools/robokit_line_browser.py runtime/line-ui-01 --port 18936 --server-pid 第一次的server数字`。使用已安装 Playwright 的 Python。脚本经原车管页取权并扫图，在扫描点上附加示例工位和有向路网，保留草稿，另经地图库导入及应用 one_line。核对四车定位、原路往返、失权与对向停车、RFID 交接、多工位及充电。循环中实际由 V2 把同一托盘送回。维护和安检使用有记录的模拟人工回执。
+3. Windows 完整工程根执行 `python -B tools/robokit_line_browser.py runtime/line-ui-01 --port 18936 --server-pid 第一次的server数字`。使用已安装 Playwright 的 Python。脚本经原车管页取权并扫图，在扫描点上附加示例工位和有向路网，保留草稿，另经地图库导入及应用 one_line。核对四车定位、原路往返、失权与对向停车、RFID 交接、多工位及充电。循环中实际由 V2 把同一托盘送回。维护和安检使用有记录的模拟人工回执。要与手动操作完全相同，复制本次启动器生成的 `runtime/line-01/demo.smap` 至 Windows，首次浏览器命令加 `--demo-smap "文件的实际路径"`。此时导入原文件 `workshop`，扫描草稿仍保留，第 5 步恢复时不要再次传图。
 4. 首段浏览器正常退出时应有 12 单完成，B1 到 A1 的定高任务链暂停。先执行 `python3 -B tools/robokit_local.py runtime/line-01 --stop`，再执行 `python3 -B tools/robokit_local.py runtime/line-01 --resume`。核实 run-0002 的新 server 数字。不要重设初始库存、重用旧进程号或新建运行库。
 5. Windows 再执行 `python -B tools/robokit_line_browser.py runtime/line-ui-02 --port 18936 --server-pid 第二次的server数字 --resume`。程序会重新取权、核对原单和原授权、恢复既有队列。完成后 V1 位于 A1，V2、V3、V4 在各自的 B 站。
 6. 再按上面的停止命令正常结束。在服务端运行 `python3 -B tools/robokit_joint_audit.py runtime/line-01 --line`。预期共 34 批、83 段、8 次取货和 8 次卸货，标签 1001 留在 Q，1002 留在 X。检查控制器接单、清场次序、手工回执、阶段授权、停点和轨迹交叠。最后关闭本次端口转发。

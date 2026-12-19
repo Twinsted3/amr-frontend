@@ -40,7 +40,16 @@ class Scene(BrowserSession):
         return state
 
 
-def commission(t, app):
+def workshop(source):
+    if source.suffix.lower() != ".smap" or source.stat().st_size > 2**20:
+        raise ValueError("需要本次启动器生成的 demo.smap")
+    doc = json.loads(source.read_text(encoding="utf-8-sig"))
+    if doc != demo_map():
+        raise ValueError("示例图与启动器不一致")
+    return doc
+
+
+def commission(t, app, demo_smap=None):
     page = app.page
     # Acquire all vehicles explicitly at their regular CAS debug entries.
     for v in ("V2", "V3", "V4", "V1"):
@@ -64,22 +73,27 @@ def commission(t, app):
     raw = t.api(f"maps/{draft}/edit")["map"]
     save(t.folder / "scan-document.json", raw)
     assert raw.get("normalPosList") and not raw.get("advancedPointList")
-    # Retain all scan points. Supply a known set of synthetic workcells and
-    # lanes as a new SMAP via the ordinary CAS import. No direct database edits.
-    site = demo_map()
-    doc = dict(
-        raw,
-        header=dict(raw.get("header", {}), mapName="one_line"),
-        advancedPointList=site["advancedPointList"],
-        advancedCurveList=site["advancedCurveList"],
-    )
-    source = t.folder / "one_line.smap"
-    save(source, doc)
+    if demo_smap:
+        # Exercise the manual route with the launcher's own file, byte for byte.
+        # The scan stays in the library as a separate, unedited draft.
+        source = demo_smap
+        doc = workshop(source)
+    else:
+        site = demo_map()
+        doc = dict(
+            raw,
+            header=dict(raw.get("header", {}), mapName="one_line"),
+            advancedPointList=site["advancedPointList"],
+            advancedCurveList=site["advancedCurveList"],
+        )
+        source = t.folder / "one_line.smap"
+        save(source, doc)
+    name = doc["header"]["mapName"]
     page.goto(t.url + "/maps")
     page.locator("#map-import-open").click()
     page.locator("#map-file").set_input_files(source)
     page.locator("#map-import button[type=submit]").click()
-    row = page.locator("#map-list tbody tr").filter(has_text="one_line")
+    row = page.locator("#map-list tbody tr").filter(has_text=name)
     expect(row).to_have_count(1)
     t.mid = int(row.locator("button[data-map]").first.get_attribute("data-map"))
     assert t.mid != draft
@@ -92,7 +106,7 @@ def commission(t, app):
     page.goto(t.url + "/maps")
     row.locator("[data-field-map-apply]").click()
     wait(lambda: t.state().get("active_map_id") == t.mid, 45)
-    expect(page.locator("#field-active-map")).to_contain_text("one_line")
+    expect(page.locator("#field-active-map")).to_contain_text(name)
     app.capture("fleet-map")
     for n in (1, 2, 3, 4):
         v = f"V{n}"
@@ -254,6 +268,10 @@ def continuation(t, app):
 
 
 def main(a):
+    if a.demo_smap:
+        if a.resume:
+            raise ValueError("恢复时使用原库地图，不能重新导入")
+        workshop(a.demo_smap)
     t = Scene(a)
     with sync_playwright() as engine:
         browser = engine.chromium.launch(channel="msedge")
@@ -264,7 +282,7 @@ def main(a):
             if a.resume:
                 continuation(t, app)
             else:
-                commission(t, app)
+                commission(t, app, a.demo_smap)
                 exercise_fleet(app)
                 t.snapshot("four-complete")
                 cycle_and_restock(t, app)
@@ -295,4 +313,5 @@ if __name__ == "__main__":
     p.add_argument("--server-pid", type=int, required=True)
     p.add_argument("--port", type=int, default=18936)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--demo-smap", type=Path, help="首次联验直接导入本轮启动器生成的 demo.smap")
     main(p.parse_args())
