@@ -807,7 +807,9 @@ class RoboKitFleet(
                 self.await_other_feedback(j)
             u = self.units[j['vehicle']]
             reach = forks.pause_limit(j) if op == 'resume' else 0.0
-            p = u.guard(idle=False, permit=op == 'resume', reach=reach, paused=True)
+            # Pausing or cancelling must remain available even if a new motion would be unsafe.
+            resume = dict(loaded=needs_load(j), reserve_soc=j.get('reserve_soc')) if op == 'resume' else {}
+            p = u.guard(idle=False, permit=op == 'resume', reach=reach, paused=True, **resume)
             self.verify_map(u, p)
             states = self.read_segments(u, j, p)
             require(any(s in (2, 3) for s in states), '当前无执行段')
@@ -815,7 +817,7 @@ class RoboKitFleet(
                 height = self.resume_evidence(j, u, p, states)
                 before = forks.verify_pause(self, j, u, p)
                 require(u.wire.wait_sample(u.wire.count, time.monotonic() + 0.6), '等待暂停后的新鲜车辆反馈')
-                recent = u.guard(idle=False, reach=reach, paused=True)
+                recent = u.guard(idle=False, reach=reach, paused=True, **resume)
                 self.verify_map(u, recent)
                 again = self.read_segments(u, j, recent)
                 require(
@@ -928,22 +930,12 @@ class RoboKitFleet(
         require(not self.qualified(u.name, j['spec']) and self.dock_capable(u.name, j), '发送前车辆能力不符')
         leaving = j['kind'] == 'charge' and j['leg'] == 1
         reach = forks.distance_before(j)
-        p = u.guard(permit=not leaving, reach=reach)
-        if leaving:
-            require(p.get('charging') is False and p.get('auto_charge') is True, '离桩状态未核实')
-            check_permits(dict(p, auto_charge=False))
-            u.live_permits(p, leaving=True)
-        self.verify_map(u, p)
         loaded = needs_load(j)
-        require(
-            all(
-                load_matches(f, loaded)
-                and f['fork_pressure_actual'] <= u.caps.capacity
-                and f.get('fork_auto_flag') is True
-                for f in (p.get('fork'), u.wire.call(1028))
-            ),
-            '出发前未核实带货' if loaded else '出发前未核实空载',
-        )
+        p = u.guard(loaded=loaded, reserve_soc=j.get('reserve_soc'), leaving=leaving, reach=reach)
+        self.verify_map(u, p)
+        actual = u.wire.call(1028)
+        forks.verify_stopped(u.caps, p.get('fork'), actual, loaded=loaded)
+        forks.verify_reach(u.caps, actual, reach)
         start = j['segments'][0]['source_id']
         if reach:
             require(
@@ -977,16 +969,16 @@ class RoboKitFleet(
             and stationary(latest)
             and idle_queue(latest)
             and scan_state(latest) == 0
-            and load_matches(latest.get('fork'), loaded)
-            and latest['fork']['fork_pressure_actual'] <= u.caps.capacity
+            and matching_position(latest, current)
+            and (not leaving or latest.get('auto_charge') is True)
             and not self.stop.is_set()
             and not self.error,
             '发送前状态已变化',
         )
         check_permits(dict(latest, auto_charge=False) if leaving else latest)
         forks.verify_reach(u.caps, latest.get('fork'), reach)
-        if 'reserve_soc' in j and not leaving:
-            require(latest.get('battery_level', 0) >= j['reserve_soc'], '发送前电量低于所需余量')
+        forks.verify_stopped(u.caps, latest.get('fork'), actual, loaded=loaded)
+        require(latest['battery_level'] >= j['reserve_soc'], '发送前电量低于所需余量')
 
     def wait_ordered(self, problem, deadline):
         # Wait outside every unit lock. Other controls (including an emergency
@@ -1292,7 +1284,7 @@ class RoboKitFleet(
             return
         self.stops.pop(j['id'], None)
         if j['kind'] != 'transport':
-            require(load_matches(p.get('fork')) and load_matches(u.wire.call(1028)), '终态未核实空载')
+            forks.verify_stopped(u.caps, p.get('fork'), u.wire.call(1028))
         if j['segments'][-1].get('operation') != 'ForkForward' or not all(v == 4 for v in states):
             forks.verify_reach(u.caps, p.get('fork'))
             if u.caps.reach:

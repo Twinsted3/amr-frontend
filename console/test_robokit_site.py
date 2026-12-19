@@ -1212,6 +1212,190 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(self.task('succeeded')['grant'], grant)
         self.assertEqual(self.peer.calls[3066], 1)
 
+    def distort_read(self, rpc, field, value, *, only_once=False):
+        """Change active controller reads only, never the independent push or actual state."""
+        original = self.peer.request
+        seen = []
+
+        def read(channel, op, data, address):
+            result = original(channel, op, data, address)
+            if op == rpc and (not only_once or not seen):
+                seen.append(result[field])
+                return dict(result, **{field: value})
+            return result
+
+        self.peer.request = read
+        return original, seen
+
+    def test_first_send_needs_the_active_battery_reserve(self):
+        self.start()
+        self.provision()
+        original, seen = self.distort_read(1007, 'battery_level', 0.01)
+        self.submit(dict(id='test', robot='V1', target='B1'))
+        blocked = self.task('rejected')
+        self.assertTrue(seen and seen[0] > blocked['reserve_soc'] > 0.01)
+        self.assertIn('电量不足', blocked['detail'])
+        self.assertIn('主动回读 1.00%', blocked['detail'])
+        self.assertIn(f"本段需 {blocked['reserve_soc']:.2%}", blocked['detail'])
+        self.assertFalse(blocked.get('output_ns'))
+        self.assertEqual(self.peer.calls[3066], 0)
+        self.peer.request = original
+        self.distort_read(1007, 'battery_level', blocked['reserve_soc'])
+        self.submit(dict(id='exact', robot='V1', target='B1'))
+        self.task('succeeded', 'exact')
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_a_later_empty_fork_read_cannot_erase_a_conflicting_first_read(self):
+        self.start()
+        self.provision()
+        for i, mass in enumerate((170, True, None)):
+            with self.subTest(mass=mass):
+                original, seen = self.distort_read(1028, 'fork_pressure_actual', mass, only_once=True)
+                try:
+                    key = f'bad-load-{i}'
+                    self.submit(dict(id=key, robot='V1', target='B1'))
+                    blocked = self.task('rejected', key)
+                    self.assertEqual(seen, [0])
+                    self.assertIn('载', blocked['detail'])
+                    self.assertFalse(self.peer.calls[3066])
+                finally:
+                    self.peer.request = original
+
+    def test_start_requires_consistent_measured_fork_height(self):
+        self.start()
+        self.provision()
+        for i, height in enumerate((1.25, True, None, 0.0)):
+            with self.subTest(height=height):
+                original, seen = self.distort_read(1028, 'fork_height', height)
+                try:
+                    key = f'bad-height-{i}'
+                    self.submit(dict(id=key, target='B1'))
+                    reason = self.task('rejected', key)['detail']
+                    self.assertIn('叉高', reason)
+                    if height == 1.25:
+                        self.assertIn('主动回读 1.250 m', reason)
+                    self.assertTrue(seen)
+                    self.assertEqual(self.peer.calls[3066], 0)
+                finally:
+                    self.peer.request = original
+        self.submit(dict(id='test', target='B1'))
+        self.task('succeeded')
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_paused_motion_needs_a_fresh_active_battery_read(self):
+        self.start(speed=2.5)
+        self.provision()
+        self.submit(dict(id='test', target='B1'))
+        initial = self.task('executing')
+        self.control('pause')
+        self.task('paused')
+        original, seen = self.distort_read(1007, 'battery_level', 0.01)
+        with self.assertRaisesRegex(ValueError, '电量'):
+            self.control('resume')
+        self.assertTrue(seen)
+        self.assertEqual(self.peer.calls[3002], 0)
+        self.assertEqual(self.task('paused')['grant'], initial['grant'])
+        self.peer.request = original
+        self.control('resume')
+        self.assertEqual(self.task('succeeded')['grant'], initial['grant'])
+        self.assertEqual(self.peer.calls[3002], 1)
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_notfound_does_not_bypass_active_battery_or_fork_checks(self):
+        self.start(speed=8)
+        self.provision()
+        self.peer.faults.add('drop-before')
+        self.submit(dict(id='test', target='B1'))
+        job = wait(lambda: next((j for j in self.site.open_jobs() if j.get('missing')), None))
+        for op, key, value, reason in [(1007, 'battery_level', 0.01, '电量'), (1028, 'fork_height', True, '叉高')]:
+            with self.subTest(field=key):
+                original, seen = self.distort_read(op, key, value)
+                try:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        self.recovery(job)
+                    self.assertTrue(seen)
+                    self.assertEqual(self.peer.calls[3066], 1)
+                    self.assertFalse(self.site.open_jobs()[0].get('replayed'))
+                finally:
+                    self.peer.request = original
+        self.recovery(job)
+        final = self.task('succeeded')
+        self.assertEqual((final['grant'], final['segments']), (job['grant'], job['segments']))
+        self.assertEqual(self.peer.calls[3066], 2)
+
+    def test_active_height_mismatch_keeps_terminal_occupancy(self):
+        self.start(speed=3)
+        self.provision()
+        self.submit(dict(id='test', target='B1'))
+        grant = self.task('executing')['grant']
+        original, seen = self.distort_read(1028, 'fork_height', 1.25)
+        wait(lambda: self.peer.station == 'B1' and seen)
+        held = self.task('unknown')
+        self.assertEqual(held['grant'], grant)
+        self.assertIn('叉高', held['detail'])
+        self.peer.request = original
+        self.assertEqual(self.task('succeeded')['grant'], grant)
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def verify_unsent_after_low_read(self, charge):
+        self.start()
+        self.peer.charge_rate = 0.002
+        self.provision()
+        request = self.peer.request
+
+        def under_reserve(channel, op, data, address):
+            result = request(channel, op, data, address)
+            withdrawing = self.peer.attached and not self.peer.charging
+            if op == 1007 and (withdrawing if charge else self.peer.station == 'P' and self.peer.load):
+                return dict(result, battery_level=0.01)
+            return result
+
+        if charge:
+            self.submit(dict(id='test', type='charge', robot='V1', target='CP', exit='B1'))
+            self.task('charging')
+            self.peer.request = under_reserve
+            self.site.request(dict(id='test', operation='stop_charge', robot='V1'), time.perf_counter_ns())
+        else:
+            self.peer.request = under_reserve
+            self.submit(dict(id='test', type='transport', pickup='P', target='D', exit='B1', weight_kg=250))
+        held = wait(lambda: next((j for j in self.site.open_jobs() if j.get('blocked_send')), None))
+        self.assertEqual((held['state'], held['leg']), ('unknown', 1))
+        self.assertIn('电量', held['detail'])
+        self.assertEqual(self.peer.calls[3066], 1)
+        if charge:
+            self.assertTrue(self.peer.attached and not self.peer.charging)
+            self.assertEqual(self.peer.calls[6005], 2)
+        else:
+            self.assertEqual(held['custody']['holder'], 'V1')
+            self.assertEqual(self.peer.fork['fork_pressure_actual'], 250)
+        body = dict(
+            id='test', operation='retry_leg', robot='V1', grant=held['grant'], task_id=held['blocked_send']['task_id'],
+            confirm=True, map_id=self.mid, revision=held['revision'],
+        )
+        with self.assertRaisesRegex(ValueError, '电量'):
+            self.site.request(body, time.perf_counter_ns())
+        self.assertEqual(self.peer.calls[3066], 1)
+        self.peer.request = request
+        self.site.request(body, time.perf_counter_ns())
+        done = self.task('cancelled' if charge else 'succeeded')
+        self.assertEqual(done['grant'], held['grant'])
+        self.assertEqual(done['preflight_history'], [held['blocked_send']])
+        self.assertEqual(done['wire_sends'][1]['task_id'], body['task_id'])
+        self.assertEqual(self.peer.calls[3066], 2 if charge else 3)
+        self.assertEqual(self.peer.station, 'B1')
+        if charge:
+            self.assertFalse(self.peer.charging or self.peer.attached)
+            self.assertEqual(self.peer.calls[6005], 2)
+        else:
+            self.assertEqual(done['custody']['holder'], 'D')
+            self.assertEqual([op for _, op in self.peer.operations], ['ForkLoad', 'ForkUnload'])
+
+    def test_active_battery_blocks_undocking_without_delaying_power_off(self):
+        self.verify_unsent_after_low_read(True)
+
+    def test_active_battery_keeps_cargo_on_the_original_vehicle(self):
+        self.verify_unsent_after_low_read(False)
+
     def test_malformed_alarm_read_cannot_authorize_navigation_over_a_good_push(self):
         self.start()
         self.provision()

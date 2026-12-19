@@ -89,6 +89,22 @@ def distance_before(job):
     return target
 
 
+def verify_stopped(caps, pushed, actual, *, loaded=False):
+    """Neither a good push nor a subsequent empty reading cancels a conflicting 1028."""
+    for sample in (pushed, actual):
+        require(
+            load_matches(sample, loaded)
+            and sample['fork_pressure_actual'] <= caps.capacity
+            and sample.get('fork_auto_flag') is True,
+            '未核实带货载荷及自动许可' if loaded else '未核实空载及货叉自动许可',
+        )
+        require(caps.height(sample.get('fork_height')), '叉高缺失或超出车型范围')
+    if abs(actual['fork_height'] - pushed['fork_height']) >= 0.005:
+        raise ValueError(
+            f"叉高回读与推送不一致，推送 {pushed['fork_height']:.3f} m，主动回读 {actual['fork_height']:.3f} m"
+        )
+
+
 def verify_reach(caps, sample, expected=0.0, *, paused=False):
     value = sample.get('forward_val') if isinstance(sample, dict) else None
     if not caps.reach:

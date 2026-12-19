@@ -31,6 +31,17 @@ python3 -B -m unittest -v test_robokit_site.ProtocolTests.test_alarm_permits_req
 
 在 Windows PowerShell 将 `python3` 换为 `python`。常规设备闭环仍由 `tools/robokit_protocol_trial.py` 验证。确认设备操作时，核对票号、操作应答、主动报警读回和新推送，不能仅靠页面提示判断。
 
+### 电量、载荷和叉高的冲突
+
+在完整工程根目录打开终端，运行下列命令。Windows PowerShell 使用 `python`。这些用例在独立临时库中通过 TCP 读取控制器，故障只改变指定主动答复。
+
+~~~bash
+cd console
+python3 -B -m unittest -v test_robokit_site.SiteTests.test_first_send_needs_the_active_battery_reserve test_robokit_site.SiteTests.test_a_later_empty_fork_read_cannot_erase_a_conflicting_first_read test_robokit_site.SiteTests.test_start_requires_consistent_measured_fork_height test_robokit_site.SiteTests.test_paused_motion_needs_a_fresh_active_battery_read test_robokit_site.SiteTests.test_notfound_does_not_bypass_active_battery_or_fork_checks test_robokit_site.SiteTests.test_active_height_mismatch_keeps_terminal_occupancy test_robokit_site.SiteTests.test_active_battery_blocks_undocking_without_delaying_power_off test_robokit_site.SiteTests.test_active_battery_keeps_cargo_on_the_original_vehicle
+~~~
+
+应运行 8 项。推送正常但主动电量不足、首次称重与后续矛盾、叉高无效时不得发送 3066。主动电量仍不足时，暂停后请求继续不得发送 3002。原号重发不能绕过确认。到站无法核实叉高时仍占用原授权。带货、停供离桩要分别检查货物和接桩状态。恢复后核对原段只执行一次。完整的本机验证还要另跑独立进程控制器和原 CAS 操作。
+
 ### 设备与交接异常
 
 在工程根目录执行下列命令。设备用例检查错误回读和地址歧义。交接用例包括库位绑定损坏、检测离线、重复库位及过期序号。HTTP 用例仅使用本机临时端口，确认重复字段及短正文到不了控制入口。

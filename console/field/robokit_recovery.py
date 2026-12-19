@@ -2,7 +2,8 @@
 import json
 import time
 
-from field.robokit_evidence import require, statuses, load_matches, stationary
+from field.robokit_evidence import require, statuses, load_matches, stationary, matching_position
+from field.robokit_forks import verify_stopped, verify_reach
 from field.robokit_tcp import Rejected
 from field.robokit_upgrade import PreviousCargo
 from field.site_operations import finite
@@ -290,8 +291,8 @@ class Recovery(PreviousCargo):
             self.pool.submit(self.transmit, j, unit, claim)
         return dict(id=j['id'], grant=j['grant'], task_id=body['task_id'])
 
-    def recovery_pose(self, u, at):
-        p = u.guard()
+    def recovery_pose(self, u, at, *, reserve_soc=0.0):
+        p = u.guard(loaded=False, reserve_soc=reserve_soc)
         self.verify_map(u, p)
         self.verify_active(u)
         self.verify_roads(u)
@@ -300,17 +301,17 @@ class Recovery(PreviousCargo):
             at in self.roads().transit
             and self.at(p, at)
             and self.at(pose, at)
-            and finite(pose.get('confidence'))
-            and 0.8 <= pose['confidence'] <= 1,
+            and matching_position(p, pose),
             '尚未核实原车当前所处停车点',
         )
-        require(load_matches(p.get('fork')) and load_matches(u.wire.call(1028)), '未核实空载')
+        actual = u.wire.call(1028)
+        verify_stopped(u.caps, p.get('fork'), actual)
+        verify_reach(u.caps, actual)
         return p
 
     def retryable(self, u, j, idx):
         ids = [s['task_id'] for s in j['segments']]
-        p = self.recovery_pose(u, j['segments'][idx]['source_id'])
-        require(p['battery_level'] >= j['reserve_soc'], '恢复前电量不足')
+        p = self.recovery_pose(u, j['segments'][idx]['source_id'], reserve_soc=j.get('reserve_soc'))
         require(self.roads().held(j), '原路权不可用')
         self.verify_obstacles(j)
         others = self.open_jobs()

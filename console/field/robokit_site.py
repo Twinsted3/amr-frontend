@@ -11,10 +11,10 @@ import uuid
 
 from common.telemetry import now, invalid_constant, finite_float, normalize
 from field.robokit_evidence import (
-    load_matches, scan_state, require, stationary, statuses, check_alarms, check_permits, measured_position,
+    scan_state, require, stationary, statuses, check_alarms, check_permits, measured_position,
 )
 from field.robokit_tcp import Connection
-from field.robokit_forks import verify_reach
+from field.robokit_forks import verify_reach, verify_stopped
 from field.robokit_capabilities import OPTION_KEYS, capabilities, validate_device
 from field.robokit_devices import DeviceOperations, extension_names
 from field.robokit_registry import Registry
@@ -261,7 +261,10 @@ class Unit:
     def owned(self, lock):
         return isinstance(lock, dict) and self.wire.owns(lock) and lock.get('nick_name') == self.nick
 
-    def guard(self, *, idle=True, own=True, permit=True, reach=0.0, paused=False):
+    def guard(
+        self, *, idle=True, own=True, permit=True, reach=0.0, paused=False,
+        loaded=None, reserve_soc=0.0, leaving=False,
+    ):
         self.identify()
         p = self.observe()
         if own:
@@ -275,9 +278,20 @@ class Unit:
                 '车辆未停稳或有在车任务',
             )
         if permit:
-            check_permits(p)
-            self.live_permits(p, reach=reach, paused=paused)
+            if leaving:
+                require(p.get('charging') is False and p.get('auto_charge') is True, '离桩状态未核实')
+            check_permits(dict(p, auto_charge=False) if leaving else p)
+            actual = self.live_permits(p, leaving=leaving, reach=reach, paused=paused)
             require(scan_state(p) == 0, '正在扫图')
+            # 1007 must cover the same leg as the push, including a departure after power-off.
+            require(finite(reserve_soc) and 0 <= reserve_soc <= 1, '任务电量储备无效')
+            if min(p['battery_level'], actual['battery_level']) < reserve_soc:
+                raise ValueError(
+                    f"电量不足，推送 {p['battery_level']:.2%}，主动回读 {actual['battery_level']:.2%}，"
+                    f"本段需 {reserve_soc:.2%}"
+                )
+            if loaded is not None:
+                verify_stopped(self.caps, p.get('fork'), actual['fork'], loaded=loaded)
         return p
 
     def live_permits(self, p, *, leaving=False, reset=False, reach=0.0, paused=False):
@@ -994,7 +1008,7 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 p = u.guard(permit=False)
                 check_permits(p)
                 actual = u.live_permits(p)
-                require(load_matches(p.get('fork')) and load_matches(actual['fork']), '调试只允许已确认空载')
+                verify_stopped(u.caps, p.get('fork'), actual['fork'])
                 if self.scan:
                     require(
                         self.scan == dict(vehicle=name, state='scanning')
@@ -1050,9 +1064,9 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                     self.supports('manual_motion', name) and self.motion and len(self.roster) == 1,
                     '只允许经核准的单车调试',
                 )
-                p = u.guard()
+                p = u.guard(loaded=False)
                 self.verify_map(u, p)
-                require(load_matches(p.get('fork')) and load_matches(call(1028)), '调试只允许已确认空载')
+                verify_stopped(u.caps, p.get('fork'), call(1028))
                 value = body.get('amount')
                 require(finite(value) and 0 < abs(value) <= (1 if op == 'translate' else 90), '调试量超出范围')
                 require(call(1020).get('task_status') in (0, 4, 5, 6), '当前导航未结束')
@@ -1087,8 +1101,8 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 require(
                     self.supports('height', name) and self.motion and u.caps.height(height), '调试未授权或超出车型叉高'
                 )
-                p = u.guard()
-                require(load_matches(p.get('fork')) and load_matches(call(1028)), '调试只允许已确认空载')
+                p = u.guard(loaded=False)
+                verify_stopped(u.caps, p.get('fork'), call(1028))
                 self.fork_request = dict(vehicle=name, height=height)
                 self.fork_sample = None
                 self.persist(rk_fork=self.fork_request)
