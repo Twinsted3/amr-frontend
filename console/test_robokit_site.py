@@ -20,6 +20,24 @@ from robokit_trial import roster, layout, wait
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_active_position_samples_need_real_coordinates_and_consistent_heading(self):
+        import math
+        from field.robokit_evidence import matching_position, measured_position
+
+        p = dict(x=0, y=0.0, angle=math.pi - 0.01, confidence=.8, current_station='A1')
+        self.assertTrue(matching_position(p, dict(p, x=0.01, angle=-math.pi + 0.01, confidence=1)))
+        for field in ('x', 'y', 'angle', 'confidence'):
+            for value in (False, True, None, '0', float('inf'), float('nan'), [], {}):
+                with self.subTest(field=field, value=value):
+                    bad = {**p, field: value}
+                    self.assertFalse(measured_position(bad))
+                    self.assertFalse(matching_position(p, bad))
+                    self.assertFalse(matching_position(bad, p))
+            self.assertFalse(measured_position({k: v for k, v in p.items() if k != field}))
+        for delta in (dict(confidence=.799), dict(confidence=1.01), dict(angle=0), dict(x=.09),
+                      dict(current_station=None), dict(current_station='B1')):
+            self.assertFalse(matching_position(p, {**p, **delta}))
+
     def test_peer_body_check_matches_direct_raster_near_rounding_boundaries(self):
         from field.robokit_fleet import body_clear, zone, sweep
         from field.robokit_roads import CellMask
@@ -1147,6 +1165,100 @@ class SiteTests(unittest.TestCase):
         self.peer.identity['id'] = 'DEV-1'
         self.assertEqual(self.task('succeeded')['grant'], grant)
         self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_navigation_start_needs_a_valid_active_pose_even_with_a_good_push(self):
+        self.start()
+        self.provision()
+        request = self.peer.request
+
+        def overconfident(channel, op, data, address):
+            result = request(channel, op, data, address)
+            return dict(result, confidence=1.01) if op == 1004 else result
+
+        self.peer.request = overconfident
+        self.submit(dict(id='test', target='B1', robot='V1'))
+        job = self.task('rejected')
+        self.assertFalse(job.get('output_ns'))
+        self.assertFalse(self.peer.calls[3066])
+        self.assertIn('定位', job['detail'])
+
+    def test_invalid_active_pose_holds_the_last_grant_until_fresh_stop_samples(self):
+        self.start()
+        self.provision()
+        request = self.peer.request
+        bad = True
+
+        def invalid_coordinate(channel, op, data, address):
+            result = request(channel, op, data, address)
+            if bad and op == 1004 and result.get('current_station') == 'B1':
+                return dict(result, y=False)
+            return result
+
+        self.peer.request = invalid_coordinate
+        self.submit(dict(id='test', target='B1', robot='V1'))
+
+        def awaiting():
+            return next(
+                (row for row in self.site.snapshot()['tasks']
+                 if row['state'] == 'unknown' and '停稳位置' in row['detail']),
+                None,
+            )
+
+        job = wait(awaiting)
+        self.assertIn('停稳位置', job['detail'])
+        self.assertNotIn('complete_ns', job)
+        self.assertTrue(self.site.roads().held(job))
+        bad = False
+        completed = self.task('succeeded')
+        self.assertEqual(completed['grant'], job['grant'])
+        self.assertEqual(completed['command'], job['command'])
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_relocation_does_not_confirm_a_confidence_above_one(self):
+        self.start()
+        self.provision()
+        request = self.peer.request
+
+        def invalid(channel, op, data, address):
+            result = request(channel, op, data, address)
+            return dict(result, confidence=1.01) if op == 1004 else result
+
+        self.peer.request = invalid
+        reply = self.op('locate', station='A1', angle=0.1, map_id=self.mid)
+        self.assertFalse(reply['readback'])
+        self.peer.request = request
+        self.assertTrue(self.op('locate', station='A1', angle=0.1, map_id=self.mid)['readback'])
+
+    def test_active_position_blocks_the_following_vehicle_until_clear(self):
+        self.start(n=2)
+        self.provision(n=2, shared=True)
+        request = self.peer.request
+        impaired = True
+        observations = 0
+
+        def low_confidence(channel, op, data, address):
+            nonlocal observations
+            result = request(channel, op, data, address)
+            if impaired and op == 1004 and result.get('current_station') == 'B1':
+                observations += 1
+                return dict(result, confidence=0.2)
+            return result
+
+        self.peer.request = low_confidence
+        self.submit(dict(id='test', robot='V1', target='B1'))
+        wait(lambda: self.peer.calls[3066])
+        self.submit(dict(id='follow', robot='V2', target='B2'))
+        wait(lambda: observations >= 3)
+        held = self.task('unknown')
+        self.assertIn('停稳位置', held['detail'])
+        self.assertEqual(self.task('queued', 'follow')['state'], 'queued')
+        self.assertFalse(self.peers[1].peer.calls[3066])
+        impaired = False
+        first = self.task('succeeded')
+        second = self.task('succeeded', 'follow')
+        self.assertEqual(first['grant'], held['grant'])
+        self.assertLessEqual(first['complete_ns'], second['commit_ns'])
+        self.assertEqual([peer.peer.calls[3066] for peer in self.peers], [1, 1])
 
     def test_missing_load_is_not_zero_and_missing_scan_is_not_idle(self):
         self.start()

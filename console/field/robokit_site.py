@@ -10,7 +10,9 @@ import time
 import uuid
 
 from common.telemetry import now, invalid_constant, finite_float, normalize
-from field.robokit_evidence import load_matches, scan_state, require, stationary, statuses, check_permits
+from field.robokit_evidence import (
+    load_matches, scan_state, require, stationary, statuses, check_permits, measured_position,
+)
 from field.robokit_tcp import Connection
 from field.robokit_forks import verify_reach
 from field.robokit_capabilities import OPTION_KEYS, capabilities, validate_device
@@ -524,9 +526,7 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 and p['reloc_status'] == 1
                 and type(p.get('loc_state')) is int
                 and p['loc_state'] == 0
-                and finite(p.get('confidence'))
-                and 0.8 <= p['confidence'] <= 1
-                and valid_pose([p.get(k) for k in ('x', 'y', 'angle')]),
+                and measured_position(p),
                 '定位未确认',
             )
 
@@ -1143,9 +1143,7 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
             if u.row.get('legacy_location') and reply.get('reloc_status') == 2:
                 require(
                     not args.get('isAuto')
-                    and valid_pose(actual)
-                    and finite(current.get('confidence'))
-                    and 0.8 <= current['confidence'] <= 1
+                    and measured_position(current)
                     and math.dist(actual[:2], [args['x'], args['y']]) < 0.08
                     and abs(math.remainder(args['angle'] - actual[2], math.tau)) < 0.1,
                     '旧版确认定位前须独立核实坐标、朝向与置信度',
@@ -1158,9 +1156,7 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
             ok = (
                 type(reply.get('reloc_status')) is int
                 and reply.get('reloc_status') == 1
-                and valid_pose(actual)
-                and finite(current.get('confidence'))
-                and current['confidence'] >= 0.8
+                and measured_position(current)
             )
             if not args.get('isAuto'):
                 ok = (

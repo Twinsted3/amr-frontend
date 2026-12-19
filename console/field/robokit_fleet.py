@@ -22,6 +22,8 @@ from field.robokit_tcp import Rejected
 from field import robokit_forks as forks
 from field.robokit_evidence import (
     load_matches,
+    measured_position,
+    matching_position,
     scan_state,
     check_route,
     check_permits,
@@ -955,7 +957,7 @@ class RoboKitFleet(
         require(self.at(p, start), '发送前起点已变化')
         current = u.wire.call(1004)
         require(
-            self.at(current, start) and finite(current.get('confidence')) and current['confidence'] >= 0.8,
+            self.at(current, start) and matching_position(p, current),
             '主动查询起点或定位不符',
         )
         self.verify_active(u)
@@ -1079,7 +1081,8 @@ class RoboKitFleet(
 
     def at(self, p, node):
         return (
-            p.get('current_station') == node
+            measured_position(p)
+            and p.get('current_station') == node
             and math.dist([p['x'], p['y']], self.geometry['stations'][node]) <= 0.08
         )
 
@@ -1136,8 +1139,7 @@ class RoboKitFleet(
         require(
             self.at(p, plug)
             and self.at(position, plug)
-            and finite(position.get('confidence'))
-            and 0.8 <= position['confidence'] <= 1
+            and matching_position(p, position)
             and p.get('auto_charge') is True
             and p.get('manual_charge') is False
             and p.get('charging') is True
@@ -1285,11 +1287,7 @@ class RoboKitFleet(
         require(stationary(p) and stationary(u.wire.call(1005)), '等待停车反馈')
         self.verify_active(u)
         position = u.wire.call(1004)
-        require(
-            math.dist([p['x'], p['y']], [position['x'], position['y']]) < 0.08
-            and p['current_station'] == position['current_station'],
-            '停稳位置冲突',
-        )
+        require(matching_position(p, position), '停稳位置冲突或置信度无效')
         if self.stops.setdefault(j['id'], p['create_on']) == p['create_on']:
             return
         self.stops.pop(j['id'], None)

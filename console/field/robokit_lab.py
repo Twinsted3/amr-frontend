@@ -80,7 +80,7 @@ class LabOperations(SiteOperations):
                 and values.get('current_map_md5') == self.fingerprint, '车端地图名称或内容不一致')
         for key in ('loadmap_status', 'reloc_status'):
             require(type(values.get(key)) is int and values[key] == 1, f'{key} 未就绪')
-        require(finite(values.get('confidence')) and values['confidence'] >= .8, '定位置信度不足')
+        require(finite(values.get('confidence')) and .8 <= values['confidence'] <= 1, '定位置信度不足或无效')
 
     def _read(self, task, *, acquire=False):
         wire = self.adapter

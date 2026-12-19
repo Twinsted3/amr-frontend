@@ -2,7 +2,7 @@
 import math
 import time
 
-from field.robokit_evidence import require, stationary
+from field.robokit_evidence import measured_position, require, stationary
 from field.site_operations import finite
 
 
@@ -218,6 +218,7 @@ class ObstacleRules:
                 live = u.wire.call(1004)
                 require(
                     stationary(pose)
+                    and measured_position(live)
                     and all(
                         finite(live.get(k)) and finite(pose.get(k)) and abs(live[k] - pose[k]) <= 0.001
                         for k in ('x', 'y', 'angle')

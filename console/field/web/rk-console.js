@@ -221,7 +221,7 @@
       '结束扫图后获取建图结果，再到地图库布站、连线并应用。';
     setMarkup($('rk-cars'),table(['车辆','通信','站点 / 坐标','地图','定位','电量','叉高','异常'],cars.map(c=>
       '<tr>'+[c.id,c.online?'在线':'离线',c.station||c.pose?.slice(0,2).map(v=>Number(v).toFixed(2)).join(', '),
-      c.map||'无',c.reloc===1?'已定位':'待定位',c.soc==null?'—':Math.round(100*c.soc)+'%'+(c.charging?' 充电':''),
+      c.map||'无',c.localization_valid===true?'已定位':'待定位',c.soc==null?'—':Math.round(100*c.soc)+'%'+(c.charging?' 充电':''),
       c.fork?.fork_height,c.fault||(c.emergency||c.soft?'急停':c.blocked?'阻挡':c.errors?.length?'报警':'—')]
       .map(v=>'<td>'+escape(v)+'</td>').join('')+'</tr>')));
     orderPanel(state,pending);

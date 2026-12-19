@@ -1,5 +1,29 @@
 """Checks shared by both legacy probes and the commissioned TCP fleet."""
-from field.site_operations import finite
+import math
+
+from field.site_operations import finite, valid_pose
+
+
+def measured_position(data):
+    """A missing optional field is not evidence for motion or arrival."""
+    return (
+        isinstance(data, dict)
+        and valid_pose([data.get(k) for k in ('x', 'y', 'angle')])
+        and finite(data.get('confidence'))
+        and 0.8 <= data['confidence'] <= 1
+    )
+
+
+def matching_position(push, live):
+    """Confirm a stopped pose against an independent 1004 read, accounting for wraparound."""
+    return (
+        measured_position(push)
+        and measured_position(live)
+        and isinstance(push.get('current_station'), str)
+        and push['current_station'] == live.get('current_station')
+        and math.hypot(push['x'] - live['x'], push['y'] - live['y']) < 0.08
+        and abs(math.remainder(push['angle'] - live['angle'], math.tau)) < 0.1
+    )
 
 
 def load_matches(fork, loaded=False):

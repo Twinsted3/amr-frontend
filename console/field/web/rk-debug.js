@@ -193,7 +193,7 @@
     include.textContent=r.enabled?'退出调度':'纳入调度';
     status.textContent=[name,v.online?'在线':connected?'等待推送':'已断开',r.enabled?'调度已启用':'未纳入调度',
       v.emergency||v.soft?'急停':v.blocked?'阻挡':v.online?(v.stopped?'已停稳':'运动中'):'',
-      v.localization_valid?'已定位':'待定位',data.active_map_name||'无生效地图',!data.writable?'只读':''].filter(Boolean).join(' · ');
+      v.localization_valid===true?'实时反馈已定位':'实时反馈待定位',data.active_map_name||'无生效地图',!data.writable?'只读':''].filter(Boolean).join(' · ');
     lockNote.textContent=own?'已持有控制权':v.owner?'其他控制方 '+v.owner:'未持有控制权';
     mapping.textContent=scan.vehicle?scan.vehicle+' · '+({starting:'等待确认',scanning:'扫图中',building:'等待获取建图结果'})[scan.state]:
       '获取建图结果后，在地图管理中编辑站点和路线。';
@@ -363,7 +363,10 @@
           cancel_loc:r.confirmed?'已取消重定位':'取消定位待核对',fork_stop:'等待货叉停稳反馈',
           scan_sync:r.state==='scanning'?'已恢复扫图状态，未重发指令':'已核实控制器空闲',
           cancel_debug:r.task_status===6?'调试已取消':'调试停止待确认'};
-        if(['locate','locate_xy'].includes(op))show(r.readback?'定位查询一致，等待推送':'定位待核对');
+        if(['locate','locate_xy'].includes(op)){
+          const verified=r.readback===true;
+          show(verified?'定位查询一致，等待推送':'本次定位待核对，请检查站点、坐标、朝向与置信度',!verified);
+        }
         else if(['raise','lower','fork'].includes(op)) show(r.confirmed?'叉高已核实 '+r.height+' m':'等待货叉高度稳定');
         else show(notes[op]||JSON.stringify(r,null,2));
       }
