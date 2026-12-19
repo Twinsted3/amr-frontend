@@ -1,4 +1,4 @@
-"""Server-owned durable orders and conflict-free, whole-route RoboKit grants."""
+"""Server-owned durable orders and conflict-free RoboKit movement grants."""
 import json
 import logging
 import queue
@@ -892,7 +892,9 @@ class RoboKitFleet(
             for a, b in leg
             if (a, b) != (forks.SELF, forks.SELF)
         )
-        if j.get('gate') and not k:
+        if 'windows' in j:
+            remaining += sum(self.roads().edges[a, b]['length'] for part in j['windows'][k + 1:] for a, b in part)
+        elif j.get('gate') and not k:
             remaining += self.path(j['gate'], j['spec']['target'])[2]
         j['reserve_soc'] = (0.02 if j['kind'] == 'charge' else 0.2) + self.projected(
             u.name, j, j['legs'][k:], remaining, k
@@ -1425,8 +1427,20 @@ class RoboKitFleet(
                 '段间清场未确认',
             )
             j['cleared_ns'] = time.perf_counter_ns()
-        if j.get('gate') and k == 0:
+        if j.get('gate') and (k == 0 or k + 1 < len(j.get('windows', []))):
             self.holding_pose(j, u, p)
+            if 'windows' in j:
+                # Do not shrink a moving robot's envelope. At this point all current IDs are
+                # terminal and two fresh stops, location, load, reach and active map agree.
+                require(j['gate'] in self.cfg.get('clearance_stations', []), '未核准的绕行等位点')
+                self.check_intent(j, k, j['segments'])
+                self.verify_fleet_control(u.name, area)
+                receipt = dict(
+                    map_id=self.mid, grant=j['grant'], vehicle=u.name, station=end, leg=k,
+                    segments=[s['task_id'] for s in j['segments']], stopped_ns=time.perf_counter_ns(),
+                    observed=p['create_on'], run=self.run_id,
+                )
+                j['cleared_windows'] = j.get('cleared_windows', [])[:k] + [receipt]
             self.save(
                 j,
                 'holding',
@@ -1530,9 +1544,9 @@ class RoboKitFleet(
         require(
             self.supports('holding', u.name)
             and j['kind'] in EMPTY
-            and j['leg'] == 0
-            and len(j['legs']) == 1
-            and j['goals'] == [j['gate']]
+            and (j['leg'] == 0 or j['leg'] + 1 < len(j.get('windows', [])))
+            and len(j['legs']) == len(j['goals']) == j['leg'] + 1
+            and j['goals'][-1] == j['gate']
             and self.at(p, j['gate'])
             and stationary(p)
             and idle_queue(p)
@@ -1550,8 +1564,14 @@ class RoboKitFleet(
         p = u.guard()
         self.verify_map(u, p)
         self.holding_pose(j, u, p)
+        position = u.wire.call(1004)
+        if 'windows' in j:
+            require(j['gate'] in self.cfg.get('clearance_stations', []), '等位站配置已变化')
+            self.roads().window_hold(j)
+            self.check_intent(j, j['leg'], j['segments'])
+            self.verify_active(u)
         require(
-            self.at(u.wire.call(1004), j['gate'])
+            self.at(position, j['gate']) and matching_position(p, position)
             and load_matches(u.wire.call(1028))
             and all(k == 4 for k in self.read_segments(u, j, p)),
             '等待线车辆任务状态不一致',
@@ -1565,7 +1585,18 @@ class RoboKitFleet(
                 continue
             name = j['vehicle']
             target = j['spec']['target']
-            legs, claim, cost = self.route(j['gate'], [target])
+            plan = j.get('windows')
+            next_leg = j['leg'] + 1
+            if plan:
+                roads = self.roads()
+                require(next_leg < len(plan), '停靠后的分段路径缺失')
+                legs = [plan[next_leg]]
+                claim = roads.window_cells(legs[0], target)
+                cost = sum(roads.edges[a, b]['length'] for part in plan[next_leg:] for a, b in part)
+                if next_leg + 1 < len(plan):
+                    require(legs[0][-1][1] in self.cfg.get('clearance_stations', []), '后段停车点未核准')
+            else:
+                legs, claim, cost = self.route(j['gate'], [target])
             blockers = self.blocking(name, claim, areas)
             if blockers:
                 waits[name] = dict(blockers=blockers, job=j['id'])
@@ -1577,9 +1608,16 @@ class RoboKitFleet(
             except (ValueError, OSError) as exc:
                 self.save(j, 'unknown', str(exc))
                 raise ValueError('等待线未再次核实') from exc
-            j.update(leg=1, completed_legs=[j['segments']], crossing_ns=time.perf_counter_ns())
+            stamp = time.perf_counter_ns()
+            if plan:
+                j['cleared_windows'][-1]['next_decision_ns'] = stamp
+                if next_leg + 1 < len(plan):
+                    j['gate'] = legs[0][-1][1]
+            j.setdefault('crossing_ns', stamp)
+            j.setdefault('completed_legs', []).append(j['segments'])
+            j['leg'] = next_leg
             j['legs'].extend(legs)
-            j['goals'].append(target)
+            j['goals'].append(legs[0][-1][1])
             areas[name] = claim
             self.dispatch_leg(j, self.units[name])
 
@@ -1964,6 +2002,21 @@ class RoboKitFleet(
             if gate:
                 require(j['kind'] in EMPTY and gate in stops, '非指定等待点')
                 j.update(gate=gate, goals=[gate])
+            elif (
+                detoured and stops and self.supports('holding', name)
+                and j['kind'] in ('move', 'return') and not j.get('yield_order') and len(legs) == 1
+            ):
+                # Alternative routing proved the entire proposal feasible. Only authorize the
+                # first configured section. The rest must pass arbitration again at every stop.
+                roads = self.roads()
+                windows = roads.detour_windows(legs[0], self.cfg.get('clearance_stations', []))
+                if windows:
+                    node = windows[0][-1][1]
+                    require(node in stops and windows[-1][-1][1] == spec['target'], '绕行分段目标无效')
+                    legs = [windows[0]]
+                    cells = roads.window_cells(legs[0], spec['target'])
+                    require(not self.blocking(name, cells, areas), '绕行等位点或终点已被占用')
+                    j.update(windows=windows, gate=node, goals=[node])
             elif stops and self.supports('holding', name) and j['kind'] in EMPTY and not detoured:
                 # On the original graph, stop beyond the merge before retiring its approach.
                 # The whole remaining route stays reserved until this intermediate stop is confirmed.

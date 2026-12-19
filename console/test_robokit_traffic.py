@@ -33,6 +33,49 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(roads.approach(edges[:1], nodes, {}, 'V1'))
         self.assertEqual(roads.zones, dict(zip(edges, zones)))
 
+    def test_detour_holds_only_current_section_and_parked_destination(self):
+        from field.robokit_fleet import sweep
+        from field.robokit_roads import Roads
+
+        marks = {s: (i*10, 0) for i, s in enumerate('AHKJB')}
+        edges = list(zip('AHKJ', 'HKJB'))
+        graph = dict(stations=marks, edges=[
+            {'from': a, 'to': b, 'points': [marks[a], marks[b]]} for a, b in edges
+        ])
+        doc = dict(advancedPointList=[dict(instanceName=n, className='LocationMark') for n in marks])
+        roads = Roads(graph, doc, sweep)
+        self.assertIsNone(roads.detour_windows(edges, []))
+        self.assertIsNone(roads.detour_windows(edges, ['A', 'B']))
+        roads.transit.remove('K')
+        self.assertIsNone(roads.detour_windows(edges, ['K']))
+        roads.transit.add('K')
+        route = roads.detour_windows(edges, ['H', 'J'])
+        start = dict(kind='move', spec=dict(target='B'), state='executing', vehicle='V1', grant='g', map_id=1,
+                     windows=route, start='A', goals=['H'], gate='H', leg=0, legs=route[:1],
+                     segments=[dict(source_id='A', id='H', task_id='one')], progress=[2])
+        self.assertEqual(roads.held(start), roads.cells('A', 'H') | roads.stop_cells('B'))
+        self.assertTrue(roads.held(start).isdisjoint(roads.stop_cells('K')))
+        proof = dict(vehicle='V1', grant='g', map_id=1, leg=0, station='H', stopped_ns=100, segments=['one'])
+        parked = dict(start, state='holding', progress=[4], cleared_windows=[proof])
+        self.assertEqual(roads.held(parked), roads.stop_cells('H') | roads.stop_cells('B'))
+        self.assertEqual(roads.held(dict(parked, state='unknown')), roads.held(parked))
+        for key, value in dict(vehicle='V2', grant='old', map_id=2, leg=1, station='K', stopped_ns=0,
+                               segments=['other']).items():
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                roads.held(dict(parked, cleared_windows=[dict(proof, **{key: value})]))
+        for update in (dict(progress=[2]), dict(kind='charge'), dict(kind='transport'), dict(yield_order='case'),
+                       dict(goals=['K']), dict(segments=[dict(source_id='A', id='K', task_id='one')]),
+                       dict(windows=[route[0], [['J', 'B']]]), dict(windows=[*route, [['B', 'A']]])):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                roads.held(dict(parked, **update))
+        crossing = dict(parked, state='sending', progress=[], legs=route[:2], goals=['H', 'J'], gate='J', leg=1,
+                        completed_legs=[parked['segments']], segments=[
+                            dict(source_id=a, id=b, task_id=str(n)) for n, (a, b) in enumerate(route[1])
+                        ])
+        claim = roads.held(crossing)
+        self.assertEqual(claim, roads.cells('H', 'K') | roads.cells('K', 'J') | roads.stop_cells('B'))
+        self.assertTrue(claim.isdisjoint(roads.stop_cells('A')))
+
     def test_waiting_line_matches_full_prefix_scan_with_mixed_occupancies(self):
         from field.robokit_roads import CellMask, Roads
 

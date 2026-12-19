@@ -191,6 +191,64 @@ def _prove_stops(folder, stops):
     require(not pending, 'missing controller evidence for clearance')
 
 
+def verify_windows(folder, options, jobs, intents, received):
+    """Verify each partial detour against the actual route, DB intents and independent vehicle stops."""
+    stops = {}
+    windows = []
+    permitted = None
+    for key, job in jobs.items():
+        if 'windows' not in job:
+            continue
+        if permitted is None:
+            require(options.get('motion_audit') is True, 'short authorizations need raw controller motion')
+            cfg = json.loads((folder / 'config.json').read_text(encoding='utf8'))
+            permitted = set(cfg.get('holding_stations', ())) & set(cfg.get('clearance_stations', ()))
+        plan = job['windows']
+        proofs = job.get('cleared_windows', [])
+        require(
+            job['kind'] in ('move', 'return') and job['legs'] == plan and len(plan) >= 2
+            and len(proofs) + 1 == len(plan) == len(job['goals'])
+            and job['gate'] == job['goals'][-2] and job['goals'][-1] == job['spec']['target']
+            and len(job['completed_legs']) == len(proofs)
+            and job.get('conflict', {}).get('action') == 'detour'
+            and [edge for section in plan for edge in section] != job['conflict']['via'],
+            key + ' invalid detour',
+        )
+        previous = job['start']
+        for leg, section in enumerate(plan):
+            require(section, key + ' empty section')
+            for source, target in section:
+                require(source == previous, key + ' discontinuous section')
+                previous = target
+            require(previous == job['goals'][leg], key + ' gate differs from destination')
+            vehicle, keys = intents[key, leg]
+            accepted = received[keys[0]]['accepted_ns']
+            _crossing_commit(job, leg, keys, accepted)
+            if leg == len(proofs):
+                continue
+            proof = proofs[leg]
+            following = intents[key, leg + 1][1]
+            next_accepted = received[following[0]]['accepted_ns']
+            next_commit = _crossing_commit(job, leg + 1, following, next_accepted)
+            stop = proof['stopped_ns']
+            decision = proof.get('next_decision_ns', proof.get('accepted_next_ns'))
+            require(
+                proof['map_id'] == job['map_id'] and proof['vehicle'] == vehicle
+                and proof['grant'] == job['grant'] and proof['leg'] == leg
+                and proof['station'] == previous and previous in permitted
+                and proof['segments'] == keys == [s['task_id'] for s in job['completed_legs'][leg]]
+                and bool(proof.get('observed')) and keys[-1] not in stops
+                and accepted <= stop <= decision <= next_commit <= next_accepted
+                and (leg != 0 or decision == job['crossing_ns']),
+                key + ' exit unconfirmed or next segment granted too early',
+            )
+            stops[keys[-1]] = (key, vehicle, section[-1][0], previous, accepted, stop)
+            windows.append(next_accepted - stop)
+    if stops:
+        _prove_stops(folder, stops)
+    return dict(confirmed_stops=len(stops), stop_to_next_accept_ms=distribution(windows))
+
+
 def verify_crossings(folder, options, crossings, jobs, intents, received):
     # A whole-order interval is conservative except when the route has an explicit
     # downstream stop. Never shorten the interval at a merge node (M/N) itself.
@@ -361,7 +419,7 @@ def _audit(folder, db, options):
                 and j['output_ns'] <= j['cleared_ns'] <= last,
                 key + ' invalid clearance order',
             )
-        if j.get('gate'):
+        if j.get('gate') and 'windows' not in j:
             require(
                 len(j['legs']) == 2
                 and j['goals'] == [j['gate'], j['spec']['target']]
@@ -395,6 +453,7 @@ def _audit(folder, db, options):
                 require(j['legs'][0] != incident['via'], key + ' unchanged detour')
             conflicts[incident['action']].append(j['output_ns'] - incident['detected_ns'])
     verify_crossings(folder, options, crossings, jobs, intents, received)
+    windows = verify_windows(folder, options, jobs, intents, received)
     segment_count = len(ids)
     del ids, intents, expected, requested
     geometry = None
@@ -425,6 +484,7 @@ def _audit(folder, db, options):
         extra['shift'] = audit_shift(folder, jobs, received, batches, automatic)
     return dict(
         **extra,
+        **({'windows': windows} if windows['confirmed_stops'] else {}),
         elapsed=elapsed_report(folder, window, options, jobs, batches) if options.get('seconds') else None,
         verified_crossings=sum(len(r) for r in crossings.values()),
         geometry=geometry,

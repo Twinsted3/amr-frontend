@@ -180,6 +180,19 @@ python -B tools/robokit_records_browser.py runtime/recheck-entry --cases entry_s
 
 只复查任务状态中断时，在 Windows 完整工程根执行 `python -B tools/robokit_records_browser.py runtime/recheck-queue --cases withdraw`。V1 在 A1 待命，任务链已提交并排队。脚本先验证后端拒绝修改或删除已提交记录，再仅对这一个浏览器页面中断状态读取，并另外模拟模式变化。查 `withdraw/state-interruption.json` 与两张中断截图。恢复后确认取消一次，原库重启后仍为已取消，车端接单为零。
 
+### 短段与等位复验
+
+在工程根使用独立的空目录。下列试验只连接本机 TCP 虚拟车。先在小场景中检查占用，再按需要核对百车结果。已有证据只需执行对应的只读复核命令。
+
+~~~bash
+python3 -B tools/robokit_window_trial.py runtime/held-exit
+python3 -B tools/robokit_window_trial.py runtime/held-exit --review
+python3 -B tools/robokit_trial.py runtime/linked-window --count 100 --base 20004 --http 18671 --traffic linked --auto --rounds 2 --forecast --stream --clearance --linked-stops --motion-audit --drop
+python3 -B tools/robokit_trial_audit.py runtime/linked-window
+~~~
+
+第一组让 V3 进入尚未授权的第二段。V1 在 H1 停靠，V2 使用上游，原库重启后保持对 V3 的等待。V3 驶离后 V1 必须依次经 J1、B1 完成。原单三次受理，两处有独立停车证据。第二组沿用互通试验图，`--linked-stops` 只在已核对间距和站型的工位外增加可停车标记。100 台车共有 50 个这样的普通站，未增删道路。此选项须与 `--traffic linked --clearance --motion-audit` 同用。实际项目的停车点必须另按真实地图核定。
+
 ## 负载与补能复验
 
 所有场景使用受控本机虚拟车。每组先确认空闲端口和独立目录，记录代码提交、已有修改、操作系统、CPU 与内存。避免同时运行另一组性能负载。单车、两车、五车和二十车可先用第一组命令缩小规模。以下示例依赖上文的新建 `testroot`。
@@ -196,7 +209,7 @@ python3 -B tools/robokit_spare_trial.py "$testroot/alternates" --count 100
 
 - 在 `--mixed` 原图上分别去掉 `--bypass`、换用 `--handoff`，或保留 `--bypass` 再加 `--shortest-only`。另测 `--traffic throat --auto --whole-route`、`--traffic network --auto`、`--traffic linked --auto --start-low`、`--traffic linked --auto --forecast --stream`、`--traffic junction --auto`，这些替换原先的 `--mixed --bypass --auto`，每次使用新目录。拓扑、可选等待站和到单方式均会影响结果。
 - 窄道分段复验使用 `python3 -B tools/robokit_trial.py "$testroot/aisle-split" --traffic throat --count 100 --rounds 2 --auto --drop --motion-audit --clearance`。停止后执行 `python3 -B tools/robokit_trial_audit.py "$testroot/aisle-split"`。另用新目录将 `--clearance` 换为 `--whole-route` 或去掉，依次对照整段互斥、仅允许到等待线。去掉 `--auto` 时按原车派单，三组均应同步去掉。使用独立目录逐组运行。
-- `--clearance` 只为隔离试验设置已有的 H/J 停车点。车到入口等待线只是首批完成。前车越过共享段到出口停稳后，调度服务核实车况并授权驶往终站。复核时用控制器最后一段的完成记录核对车号、段号、来源、停点、空载、速度和空队列，核对服务清场时刻不晚于后车过道授权的提交。无证据不能缩短占用。原图的 M/N 汇合节点不能当作远端 H/J 清场点。仍需对所有车辆的位置插值检查间距。
+- 单独使用 `--clearance` 时只为隔离试验设置已有的 H/J 停车点。车到入口等待线只是首批完成。前车越过共享段到出口停稳后，调度服务核实车况并授权驶往终站。复核时用控制器最后一段的完成记录核对车号、段号、来源、停点、空载、速度和空队列，核对服务清场时刻不晚于后车过道授权的提交。无证据不能缩短占用。原图的 M/N 汇合节点不能当作远端 H/J 清场点。仍需对所有车辆的位置插值检查间距。
 - 补能矩阵按同图、同初始电量、同速度与充电速率，2 秒时给每台车一笔普通任务。nearest 把每辆车固定给最近桩，classic 由原策略分配，adaptive 允许按可用桩数打破同电量平局。第二轮反序。主等待从统一触发时刻到首次实际电量增加。每车的接触、供电、增量、停供、物理脱离和驶离点都在 per-car.json。普通单可能因指定低电车全部超过 1 s，也须报告。
 - 补充矩阵单列，避免改变原四组权重。每两台车中电量 16% 的车可用两桩，19% 的车仅有一桩。`unequal` 备用桩往返多 4 m，`mirrored` 把备用桩换至对侧并增加 2–8 m，`remote` 多 16 m。前两组检查两桩同时供电和低电优先，后一组在默认代价下仍串行。查看两车各自的等待和下一笔移动的真实输出。
 - 可替代车辆对照中，每两辆有一辆初始低电。pinned 指定原车，available 不指定，under-rated 让备选车额定载重低于订单声明值。查每单计划、承诺、实际发送、接收和完成时间。额定不足的车即使空闲也不能接该单。

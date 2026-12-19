@@ -80,6 +80,76 @@ class Roads:
             self.zones[a, b] = CellMask(self.raster([self.edges[a, b]]))
         return self.zones[a, b]
 
+    def detour_windows(self, edges, approved):
+        """Only certified ordinary stops may divide an empty detour. Never cut an edge."""
+        if len(edges) < 2 or not approved:
+            return None
+        windows, section = [], []
+        for source, target in edges:
+            section.append([source, target])
+            if target in approved and target in self.transit:
+                windows.append(section)
+                section = []
+        if section:
+            windows.append(section)
+        return windows if len(windows) > 1 else None
+
+    def stop_cells(self, node):
+        require(node in self.transit, '等位或目标点不是普通停车站')
+        return CellMask(self.raster([{'points': [self.stations[node]]}]))
+
+    def window_cells(self, edges, destination):
+        # Protect a parking place at the destination, not the roads leading to it.
+        parts = [self.cells(a, b) for a, b in edges]
+        if edges[-1][1] != destination:
+            parts.append(self.stop_cells(destination))
+        return CellMask.combine(parts)
+
+    def window_hold(self, job):
+        """Unsent windows are route proposals. Validate the current prefix and every handover."""
+        plan, leg = job['windows'], job['leg']
+        proofs = job.get('cleared_windows', [])
+        parked = job['state'] == 'holding' or (job['state'] == 'unknown' and len(proofs) == leg + 1)
+        target = job['spec']['target']
+        require(
+            job['kind'] in ('move', 'return') and not job.get('yield_order')
+            and 2 <= len(plan) <= 64 and leg < len(plan)
+            and len(job['legs']) == leg + 1 and len(proofs) == leg + int(parked)
+            and len(job.get('completed_legs', [])) == leg
+            and job['gate'] == plan[min(leg, len(plan) - 2)][-1][1]
+            and plan[-1][-1][1] == target,
+            '短段授权、任务类型或交接记录不符',
+        )
+        previous = job['start']
+        visited = {previous}
+        for i, section in enumerate(plan):
+            require(section, '短段路线为空')
+            for a, b in section:
+                require(a == previous and b not in visited and b in self.transit and (a, b) in self.edges,
+                        '短段路线不连续或已不可用')
+                visited.add(b)
+                previous = b
+            if i <= leg:
+                require(
+                    section == [list(e) for e in job['legs'][i]] and previous == job['goals'][i],
+                    '在途路线与分段计划不符',
+                )
+            if i < len(proofs):
+                evidence = proofs[i]
+                commands = job['completed_legs'][i] if i < leg else job['segments']
+                require(
+                    evidence['vehicle'] == job['vehicle'] and evidence['grant'] == job['grant']
+                    and evidence['map_id'] == job['map_id'] and evidence['leg'] == i
+                    and evidence['station'] == previous and evidence['stopped_ns'] > 0
+                    and evidence['segments'] == [s['task_id'] for s in commands]
+                    and [[s['source_id'], s['id']] for s in commands] == section,
+                    '清场凭证不属于本车本段授权',
+                )
+        if parked:
+            require(leg + 1 < len(plan) and job['progress'] == [4] * len(job['segments']), '等位终态缺失')
+            return CellMask.combine([self.stop_cells(job['gate']), self.stop_cells(target)])
+        return self.window_cells(plan[leg], target)
+
     def held(self, job):
         legs = job['legs']
         if job.get('local_standby'):
@@ -97,6 +167,8 @@ class Roads:
         require(
             [(s['source_id'], s['id']) for s in job['segments']] == [tuple(x) for x in current], '在车路径与持久授权冲突'
         )
+        if 'windows' in job:
+            return self.window_hold(job)
         path = []
         # A previous leg is retired only after stop, terminal and action checks.
         previous = job['start'] if job['leg'] == 0 else job['goals'][job['leg'] - 1]

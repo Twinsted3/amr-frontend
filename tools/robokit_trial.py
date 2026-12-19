@@ -76,6 +76,23 @@ def holding_stations(n, scenario):
     ]
 
 
+def linked_stops(count):
+    """Two ordinary parking locations per four-vehicle cell, checked against the unmodified trial map."""
+    points = {p['instanceName']: p for p in layout(count, 'linked')['advancedPointList']}
+    stops = []
+    for i in range(3, count + 1, 4):
+        for name, workcell in ((f'B{i}', f'D{i}'), (f'A{i + 1}', f'P{i}')):
+            def distance_to(other):
+                return math.hypot(*(points[name]['pos'][k] - points[other]['pos'][k] for k in ('x', 'y')))
+            if (
+                points[name]['className'] != 'LocationMark' or points[workcell]['className'] != 'ActionPoint'
+                or distance_to(workcell) != 7 or min(distance_to(x) for x in points if x != name) <= 4.8
+            ):
+                raise ValueError('试验停车点未通过站型、间距及工位出口核对')
+            stops.append(name)
+    return stops
+
+
 def layout(n, shared=False, bypass=False):
     points, edges = {}, []
 
@@ -613,11 +630,14 @@ if __name__ == '__main__':
     p.add_argument('--start-low', action='store_true', help='每四车第三辆初始电量 18%%，立即触发低电策略')
     p.add_argument('--whole-route', action='store_true', help='同图全程互斥对照')
     p.add_argument('--clearance', action='store_true', help='在车道远端 H/J 停稳核实后分段清场，须保留运动记录')
+    p.add_argument('--linked-stops', action='store_true', help='在互通图启用已经核实的普通工位外停车点')
     p.add_argument('--handoff', action='store_true', help='原始无旁路混合图在 M/N 停稳交接')
     p.add_argument('--bypass', action='store_true', help='混合场景为每组增加可选绕行路线')
     p.add_argument('--stream', action='store_true', help='混合场景分区滚动到单，不等待全场清空')
     p.add_argument('--shortest-only', action='store_true', help='同图仅等待主路的对照')
     args = p.parse_args()
+    if args.linked_stops and (args.traffic != 'linked' or not args.clearance):
+        p.error('--linked-stops 需配合 --traffic linked 和 --clearance')
     if args.traffic == 'linked' and (not args.auto or args.count % 4):
         p.error('互通对照采用自动选车，数量须为 4 的倍数')
     if (args.forecast or args.start_low) and (
@@ -660,6 +680,8 @@ if __name__ == '__main__':
         settings.update(holding_stations=lines, clearance_stations=lines)
     if args.traffic and not args.whole_route:
         settings['holding_stations'] = holding_stations(args.count, args.traffic)
+        if args.linked_stops:
+            settings['holding_stations'].extend(linked_stops(args.count))
         if args.clearance:
             settings['clearance_stations'] = list(settings['holding_stations'])
     trial.config.write_text(json.dumps(settings), encoding='utf8')

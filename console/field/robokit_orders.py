@@ -208,6 +208,8 @@ class OrderOperations:
     def apply_change(self, j, change, states=None, parked=None):
         j.setdefault('original_spec', j['spec'])
         if states is not None:
+            if 'windows' in j:
+                change.update(windows=j['windows'], cleared_windows=j.get('cleared_windows', []))
             change.update(
                 vehicle=j['vehicle'],
                 grant=j['grant'],
@@ -230,6 +232,9 @@ class OrderOperations:
                 'cut',
                 'cancel',
                 'gate',
+                'windows',
+                'cleared_windows',
+                'crossing_ns',
                 'stopped_ns',
                 'reserve_soc',
                 'replayed',
