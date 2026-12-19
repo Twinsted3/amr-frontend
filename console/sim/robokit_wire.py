@@ -373,7 +373,10 @@ class Handler(socketserver.StreamRequestHandler):
                     result = {'ret_code': 40002}
                 else:
                     try:
-                        result = peer.request(channel, op, data, self.client_address)
+                        if getattr(getattr(peer, 'equipment', None), 'observer', None):
+                            result = peer.request(channel, op, data, self.client_address, sequence=seq)
+                        else:
+                            result = peer.request(channel, op, data, self.client_address)
                     except (KeyError, TypeError, ValueError, ArithmeticError, IndexError):
                         result = {'ret_code': 40003}
                 if result is None:
@@ -388,7 +391,8 @@ class Handler(socketserver.StreamRequestHandler):
                     scan_packet(b'\x3a\x05laser' if data.get('slam_type') == 2 else sample(peer, stream=True))
                 if op == 6101 and not result.get('ret_code'):
                     subscription = False
-                self.send(seq, special or REPLIES[op], result, op, codec)
+                reply_id = special or getattr(peer, 'image_replies', {}).get(op) or REPLIES[op]
+                self.send(seq, reply_id, result, op, codec)
                 # The next read may block indefinitely on an otherwise idle channel.
                 del data, result
         except (EOFError, OSError, ValueError, TypeError, RecursionError, zlib.error):

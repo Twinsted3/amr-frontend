@@ -191,6 +191,8 @@ class Unit:
             groups=self.caps.interfaces,
             push_id=row.get('push_id', 19301),
             raw_index_reply=row.get('raw_index_reply'),
+            recognition_reply=row.get('recognition_reply'),
+            projection_reply=row.get('projection_reply'),
             legacy_udp=row.get('legacy_scan_udp', False),
         )
         self.serial = threading.RLock()
@@ -333,6 +335,9 @@ class Unit:
             spatial_maps='spatial_maps' in self.caps.enabled
             and {'diagnostics', 'localization'} <= self.caps.interfaces,
             raw_scans=bool(self.row.get('raw_index_reply')),
+            push_id=self.row.get('push_id', 19301),
+            equipment_feedback=self.row.get('equipment_feedback') is True,
+            shape_target=self.row.get('shape_target'),
             map_log=dict(
                 count=self.wire.log_count, bytes=self.wire.log_bytes, session=self.wire.scan_log.public()
             ),
@@ -420,6 +425,9 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                     PRIMARY KEY(map_id,vehicle));
                 CREATE TABLE IF NOT EXISTS rk_device_ops(ticket TEXT PRIMARY KEY,vehicle TEXT,action TEXT,
                     api INTEGER,at REAL,detail TEXT,state TEXT DEFAULT 'pending',sequence INTEGER);
+                CREATE TABLE IF NOT EXISTS rk_device_feedback(
+                    ticket TEXT PRIMARY KEY REFERENCES rk_device_ops(ticket),intent TEXT NOT NULL,
+                    reply TEXT,observed TEXT);
                 CREATE TABLE IF NOT EXISTS rk_cargo(grant_id TEXT NOT NULL,leg INTEGER NOT NULL,
                     job TEXT NOT NULL,vehicle TEXT NOT NULL,evidence TEXT NOT NULL,PRIMARY KEY(grant_id,leg));
                 CREATE TABLE IF NOT EXISTS rk_redo(original TEXT PRIMARY KEY, successor TEXT NOT NULL UNIQUE);
@@ -822,7 +830,11 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 return dict(
                     identity_matches=matches, device=info, lock=call(1060), scan=call(1025), tasks=call(1110)
                 )
+            if op == 'device_history':
+                return dict(records=self.device_history(u, body.get('ticket')))
             u.identify()
+            if op == 'review_effect':
+                return self.review_effect(u, body.get('ticket'))
             if op == 'device':
                 return self.device(u, body)
             if op == 'verify_obstacles':

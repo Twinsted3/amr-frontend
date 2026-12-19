@@ -139,8 +139,10 @@ testroot=$(mktemp -d "$PWD/runtime/accept-XXXXXX")
 
 | 验证目标 | 仓库内命令 | 判断方法 |
 |---|---|---|
-| 报文及缺失能力 | `python3 -B tools/robokit_protocol_trial.py "$testroot/protocol"` | 观察 current、legacy、对应负例，核对帧头、序号、原始请求和实际应答、推送、拒绝和设备状态。用 1509 区分已标定和未标定的设备。1668 分别读原图、识别区域及充电位识别图，按 11668 的二进制内容核对。另查 `shape-profiles/results.json`，两组对象一致收到应答，四组对象冲突或未声明时没有 4356 帧或票据 |
+| 报文及缺失能力 | `python3 -B tools/robokit_protocol_trial.py "$testroot/protocol"` | 观察 current、legacy、对应负例，核对帧头、序号、原始请求和实际应答、推送、拒绝和设备状态。用 1509 区分已标定和未标定的设备。1668 分别读原图、识别区域及充电位识别图，按 11668 的二进制内容核对。另查 `shape-profiles/results.json`，两组对象一致且回读已核实，四组对象冲突或未声明时没有 4356 帧或票据 |
 | 普通继电器 | 同上，核对 `relay-profiles/results.json`、各组的 `http.jsonl`、`packets.jsonl`、`effects.jsonl` 及库中原票据 | 虚拟控制器默认省略可选的 `electric`。`--relay-feedback reported` 与额外加 `--omit electric` 两组都能用 1012 核实开关。仅应答、卡滞、数字冒充布尔和推送冲突四组均不得报已核实。一个票据只有一次 6003 写入。充电继电器和急停分开验证 |
+| 设备执行反馈 | `python3 -B tools/robokit_equipment_trial.py "$testroot/effects"`。查原结果可加 `--review`，不启动服务 | 两种独立清除配置、仅应答未执行、应答丢失、缺少观测和错应答号。核对车端观测、实际帧、原票据及独立设备记录。常规调度不启用声音协议 |
+| 原调试页面 | Windows 上以装有 Playwright 的 Python 执行 `python -B tools/robokit_equipment_browser.py runtime/equipment-ui-01` | 启动完整隔离服务，打开原 CAS，核实历史操作票与原库重启。每个目录只用一次 |
 | 具名动态障碍物 | `python3 -B tools/robokit_obstacle_trial.py "$testroot/obstacles"` | 7 组独立库，含车体坐标变换、地图矩形、双端重启、跨车改道、外部新增及具名解除，Windows 可加 `--edge` |
 | 服务器未授权或只读 | `python3 -B tools/robokit_permission_trial.py "$testroot/permissions"` | 对比 no-capability 和 read-only。配置拒绝，目标请求未发送，无写入记录或执行动作 |
 | 服务器允许但设备未安装 | `python3 -B tools/robokit_absent_trial.py "$testroot/absent"` | 观察 read、write、legacy 的 checks.json，核对控制器明确拒绝和服务存储状态。控制器仅在 TCP 写入成功后记录该帧。用写入前的 `tx_begin_ns` 核对所属请求窗口，保留写完后记日志的 `time_ns`，后者可晚于 HTTP 返回。旧记录仅有后者。两者均不替代服务器派单的实际输出时间 |

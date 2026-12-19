@@ -22,14 +22,14 @@ if __package__:
     from .robokit_peer import Handler, Vehicle
     from .robokit_motion import Motion
     from .robokit_floor import PalletRack
-    from .robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token, grayscale_png
+    from .robokit_equipment import Equipment, EquipmentObserver, DRAFT, READS, WRITES, check, number, map_token, grayscale_png
 else:
     from robokit_incidents import incidents
     from robokit_laser import recordings, inspect_archive
     from robokit_peer import Handler, Vehicle
     from robokit_motion import Motion
     from robokit_floor import PalletRack
-    from robokit_equipment import Equipment, DRAFT, READS, WRITES, check, number, map_token, grayscale_png
+    from robokit_equipment import Equipment, EquipmentObserver, DRAFT, READS, WRITES, check, number, map_token, grayscale_png
 
 
 def scan_map():
@@ -157,6 +157,8 @@ class Controller(Motion, Vehicle):
 
     def tick(self):
         now = time.monotonic()
+        if self.equipment.observer:
+            self.equipment.observer.advance(self, now)
         manual_complete = False
         if self.height_target is not None and not any(self.emergency.values()):
             diff = self.height_target - self.fork['fork_height']
@@ -482,7 +484,7 @@ class Controller(Motion, Vehicle):
             return None
         return {'ret_code': 0}
 
-    def request(self, channel, op, data, address):
+    def request(self, channel, op, data, address, *, sequence=None):
         if self.delay:
             time.sleep(self.delay)
         if self.incident:
@@ -493,7 +495,11 @@ class Controller(Motion, Vehicle):
                 self.faults.discard('miss-obstacle')
                 self.trace_motion('obstacle-request-lost')
                 return None
+            monitor = self.equipment.observer
+            target = monitor.target(op, data) if monitor else ''
             result = self.dispatch(channel, op, data, address)
+            if target and isinstance(result, dict) and not result.get('ret_code') and target not in monitor.stalled:
+                monitor.applied(op, sequence, data)
             if op == 1019 and self.equipment.obstacles and 'shift-obstacle' in self.faults:
                 self.faults.discard('shift-obstacle')
                 result = json.loads(json.dumps(result))
@@ -519,6 +525,8 @@ class Controller(Motion, Vehicle):
                                 at_ns=time.perf_counter_ns(),
                                 vehicle=self.identity['vehicle_id'],
                                 op=op,
+                                sequence=sequence,
+                                observer=monitor.read(self) if monitor else None,
                                 battery=equipment.script_state['battery'],
                                 indicator=equipment.script_state['indicator'],
                                 relay=equipment.relay,
@@ -535,6 +543,9 @@ class Controller(Motion, Vehicle):
                     )
                 self.trace_motion('rpc-' + str(op), first if op in (3001, 3002, 3067, 3068) else None)
                 self.checkpoint(True)
+                if target and target in monitor.lost:
+                    monitor.lost.remove(target)
+                    return None
                 if op in (4350, 4351, 4352) and 'lost-obstacle' in self.faults:
                     self.faults.discard('lost-obstacle')
                     self.trace_motion('obstacle-reply-lost')
@@ -591,6 +602,14 @@ class Controller(Motion, Vehicle):
                     or self.jog_until > time.monotonic()
                 ) and op != 3068:
                     return {'ret_code': 40102}
+                monitor = self.equipment.observer
+                if monitor and monitor.target(op, data) in monitor.stalled:
+                    if op == 1675:
+                        current = self.equipment.write(self, op, dict(data, type='getImage'))
+                        return dict(current, type='setPoints')
+                    if op == 6910:
+                        return dict(api_type=data['api_type'], ret_code=0)
+                    return {'ret_code': 0}
                 if op == 6003 and self.relay_feedback == 'stuck':
                     check(type(data.get('status')) is bool)
                     return {'ret_code': 0}  # Simulate an ACK without switching the relay.
@@ -876,6 +895,7 @@ class Station:
                     or peer.height_target is not None
                     or peer.last < peer.jog_until
                     or peer.incident
+                    or peer.equipment.observer is not None
                 ):
                     peer.tick()
                 if (
@@ -931,6 +951,12 @@ if __name__ == '__main__':
     )
     parser.add_argument('--accept-log', help='独立记录本进程控制器接单时刻')
     parser.add_argument('--wire-log', help='按连接记录独立模拟器收到和发出的完整帧，仅用于隔离协议复核')
+    parser.add_argument('--initial-shelf', action='store_true', help='从预装标准货架描述启动隔离控制器')
+    parser.add_argument('--equipment-observer', action='store_true', help='回环车发布独立设备观测，使用 1900 自定义数据')
+    observed = ('1675', '1901', '1902', '1903', '1904', '4356', '4357',
+                'record_start', 'record_end', 'replay', 'replay_end')
+    parser.add_argument('--stalled-effect', action='append', choices=observed, default=[])
+    parser.add_argument('--lost-effect', action='append', choices=observed, default=[])
     parser.add_argument('--effect-log', help='模拟选配设备实际状态，仅供独立事后核对')
     parser.add_argument('--drain', type=float, default=0.001)
     parser.add_argument('--start-low', action='store_true', help='每四车第三辆以低电启动')
@@ -944,6 +970,8 @@ if __name__ == '__main__':
     )
     parser.add_argument('--push-id', type=int, choices=(19301, 9301), default=19301)
     parser.add_argument('--draft', choices=('goods', 'shelf'), help='显式选取争议页候选，并指定 4356 的清除对象')
+    parser.add_argument('--recognition-reply', type=int, choices=(11675, 11676), default=11675)
+    parser.add_argument('--projection-reply', type=int, choices=(11675, 11672), default=11675)
     parser.add_argument('--legacy-location', action='store_true', help='旧版定位等待 2003 确认')
     parser.add_argument('--legacy-scan-udp', action='store_true', help='旧版 19301 映射端口上的 UDP 扫图试验')
     parser.add_argument('--spatial-maps', action='store_true', help='模拟 3D 扫图与 ZIP 上传')
@@ -980,6 +1008,10 @@ if __name__ == '__main__':
         disturbances = incidents(args.disturb)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.initial_shelf and not (args.equipment_observer and args.draft == 'shelf' and not args.state_dir):
+        parser.error('预装货架仅用于新建的货架回读试验')
+    if (args.stalled_effect or args.lost_effect) and not args.equipment_observer:
+        parser.error('设备故障试验需要独立设备观测')
     if args.legacy_scan_udp and args.version != 1:
         parser.error('UDP 只在旧版场景启用')
     if args.raw_index_reply is not None and not (args.spatial_maps and 1 <= args.raw_index_reply <= 65535):
@@ -1044,6 +1076,7 @@ if __name__ == '__main__':
         peer.legacy_scan_udp = args.legacy_scan_udp
         peer.spatial_maps = args.spatial_maps
         peer.raw_index_reply = args.raw_index_reply
+        peer.image_replies = {1676: args.recognition_reply, 1675: args.projection_reply}
         peer.motion_log = motions
         if args.track_dir:
             number = int(peer.identity['vehicle_id'][1:])
@@ -1057,6 +1090,8 @@ if __name__ == '__main__':
         peer.faults.update(args.fault)
         peer.trace_output = trace
         peer.effects = effects
+        if args.equipment_observer:
+            peer.equipment.observer = EquipmentObserver(args.stalled_effect, args.lost_effect)
         peer.relay_feedback = args.relay_feedback
         if args.draft:
             # A local fixture module in the optional 1000 features list. Both frame versions support
@@ -1066,6 +1101,8 @@ if __name__ == '__main__':
                 peer.equipment.goods_shape = 'fixture'
             peer.unsupported.clear()
             peer.shape_target = args.draft
+        if args.initial_shelf:
+            peer.equipment.shelf = 'shelf/standard.shelf'
         peer.unsupported.update(args.without)
         peer.omit.update(args.omit)
         peer.push_id = args.push_id

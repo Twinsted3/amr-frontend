@@ -101,6 +101,8 @@ def run_one(folder, group, base, http):
     t.controller_args += ['--without', *sorted(set(row[0] for n, row in chosen))]
     t.controller_args += ['--motion-log', folder / 'motion.jsonl']
     if group == 'write':
+        # 4357 is also absent. Start with a real selected shelf so the 4356 clear has a valid precondition.
+        t.controller_args += ['--initial-shelf']
         # The case removing an inactive copy must not target the commissioned map.
         old = {
             'header': {'mapName': 'standby_copy', 'version': '1.0.6'},

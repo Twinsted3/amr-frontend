@@ -59,6 +59,8 @@ python3 -B tools/robokit_local.py runtime/plant-01 --resume
 
 **复查多车选桩。** 在新目录运行 `python3 -B tools/robokit_energy_matrix.py runtime/rows-01 --count 4 --shapes row4 skew4 --base 31604 --http 18914 --speed 8 --rate 0.45 --seconds 20`。按每种设置单独核对充电和移动各 4 笔。查看[选桩对照](docs/TCP虚拟实车与测试指南.md#多辆低电车共用一排桩)了解通行限制、单车代价和百车复测。快速试验用于复核功能。
 
+可按需在[独立虚拟设备模式](手动操作指南.md#选配设备核对)核实投影、脚本、货架和复盘。常规启动车队时原 CAS 不显示这组控件。语音由车端自行处理。
+
 ## 模块和资料
 
 | 入口 | 内容 |

@@ -75,6 +75,8 @@ class Motion:
             containers=self.equipment.containers,
             recorded_ns=time.time_ns(),
         )
+        if self.equipment.observer:
+            record['optional_devices'] = self.equipment.save_optional(self.shape_target)
         temp = self.state_file.with_suffix('.tmp')
         with temp.open('w', encoding='utf8') as dst:
             json.dump(record, dst, allow_nan=False, separators=(',', ':'))
@@ -114,6 +116,10 @@ class Motion:
         self.equipment.obstacles = state.get('obstacles', {})
         self.push_options = self.equipment.persistent_push = state['push']
         self.equipment.containers = state['containers']
+        if bool(self.equipment.observer) != ('optional_devices' in state):
+            raise ValueError('恢复时不得切换独立设备观测配置')
+        if self.equipment.observer:
+            self.equipment.restore_optional(self, state['optional_devices'])
         for key in (
             'station',
             'x',

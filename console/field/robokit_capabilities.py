@@ -1,6 +1,6 @@
 """Separate deployment authorization, per-controller capabilities and protocol selection."""
 from dataclasses import dataclass
-from field.robokit_contract import GROUPS, SHAPE_PAGES
+from field.robokit_contract import GROUPS, SHAPE_PAGES, validate_variants
 from field.robokit_evidence import require
 
 # These are server functions, not advertised RoboKit model features. The installer
@@ -47,6 +47,9 @@ OPTION_KEYS = {
     'performance',
     'legacy_scan_udp',
     'raw_index_reply',
+    'recognition_reply',
+    'projection_reply',
+    'equipment_feedback',
     'map_suffix',
 }
 
@@ -82,15 +85,15 @@ def validate_device(row, loopback):
             and ('features' not in row or {'height', 'chain_options'} <= features),
             '前移叉须显式核准隔离机构、定高和任务链能力，行程 0.01–0.30 m',
         )
-    if 'raw_index_reply' in row:
-        require(
-            loopback
-            and type(row['raw_index_reply']) is int
-            and 1 <= row['raw_index_reply'] <= 65535
-            and {'diagnostics', 'resources'} <= interfaces
-            and row['raw_index_reply'] not in (17002, 19301, 9301),
-            '3D 扫图文件列表须指定试验应答与读取能力',
-        )
+    if 'equipment_feedback' in row:
+        require(loopback and row['equipment_feedback'] is True and 'io' in interfaces,
+                '独立设备观测仅限启用 1900 的显式隔离车')
+    for key in ('recognition_reply', 'projection_reply', 'raw_index_reply'):
+        require(key not in row or row[key] is not None, '禁止空的试验应答编号')
+    validate_variants(
+        row.get('recognition_reply'), row.get('projection_reply'), row.get('raw_index_reply'),
+        interfaces, loopback,
+    )
     require(
         row.get('map_transfer', 'separate') in ('separate', 'combined')
         and (row.get('map_transfer') != 'combined' or 'localization' in interfaces),

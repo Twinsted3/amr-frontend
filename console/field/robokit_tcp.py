@@ -7,7 +7,7 @@ import time
 import zlib
 
 from common.telemetry import HEADER, MAX_FRAME, finite_float, invalid_constant, receive_exact
-from field.robokit_contract import BINARY_REPLIES, GROUPS, LARGE, PUSH_PAGES, RPC
+from field.robokit_contract import BINARY_REPLIES, GROUPS, LARGE, PUSH_PAGES, RPC, validate_variants
 from field.robokit_scanlog import ScanLog
 
 STATUS = (1000, 1004, 1005, 1006, 1007, 1012, 1021, 1022, 1028, 1050, 1060, 1110, 1300, 1301)
@@ -113,6 +113,12 @@ def unpack_body(body, kind):
     if kind == 13059 and body in (b'True', b'No disabled path.'):
         return body.decode('ascii')
     value = parse_json(body) if body else {}
+    if kind == 11665 and isinstance(value, str):
+        # Page 77 also describes a Message_Map serialized inside a JSON string.
+        value = parse_json(value.encode('utf8'))
+    if kind in (11675, 0x2D98) and isinstance(value, str):
+        # Only setPoints may return just the encoded projection.
+        return value
     if kind == 13059 and (
         value is True
         or isinstance(value, list)
@@ -214,17 +220,23 @@ def camera_payload(data):
     return data
 
 
-def check_reply(reply, seq, kind, *, raw_index_reply=None):
+def check_reply(reply, seq, kind, *, raw_index_reply=None, variants=None):
     number, message, data = reply
     expected = RPC[kind].reply if kind in RPC else raw_index_reply if kind == 1780 else None
+    if variants and kind in (1675, 1676):
+        expected = variants.get(kind, expected)
     if expected is None or (number, message) != (seq, expected):
         raise ValueError(f'{kind} 响应序号或类型不匹配')
     if not isinstance(data, dict):
+        if kind == 1675 and isinstance(data, str):
+            return data
         if kind == 1668:
             return camera_payload(data)
         if kind == 3059 or (message in BINARY_REPLIES and isinstance(data, bytes)):
             return data
         raise ValueError(f'{kind} 响应类型无效')
+    if kind == 6034 and 'ret_code' not in data:
+        raise ValueError('6034 缺少上传结果码')
     code = data.get('ret_code', 0)
     if type(code) is not int:
         raise ValueError(f'{kind} 返回码类型无效')
@@ -250,6 +262,8 @@ class Connection:
         groups=(),
         push_id=19301,
         raw_index_reply=None,
+        recognition_reply=None,
+        projection_reply=None,
         legacy_udp=False,
     ):
         groups = frozenset(groups)
@@ -257,16 +271,13 @@ class Connection:
             raise ValueError('控制器能力或推送版本无效')
         self.ports = {**PORT, **EXTRA} if commissioned else PORT.copy()
         self.ports.update((k, r.channel) for k, r in RPC.items() if r.group in groups)
-        if raw_index_reply is not None or legacy_udp:
-            if not commissioned or address(19204)[0] != '127.0.0.1':
-                raise ValueError('未声明的应答或早期 UDP 扫图只在回环验证')
-        if raw_index_reply is not None:
-            if (
-                type(raw_index_reply) is not int
-                or not 1 <= raw_index_reply <= 65535
-                or 'resources' not in groups
-            ):
-                raise ValueError('须显式给出 1780 应答与资源读取能力')
+        local = commissioned and address(19204)[0] == '127.0.0.1'
+        if (legacy_udp or push_id == 9301) and not local:
+            raise ValueError('早期推送或 UDP 扫图只在回环验证')
+        validate_variants(recognition_reply, projection_reply, raw_index_reply, groups, local)
+        self.variants = {
+            op: v for op, v in ((1676, recognition_reply), (1675, projection_reply)) if v is not None
+        }
         self.raw_index_reply = raw_index_reply
         self.legacy_udp = legacy_udp
         self.scan_log = ScanLog()
@@ -287,7 +298,7 @@ class Connection:
         self.sample_lock = threading.Condition()
         self.sample = None
         self.count = 0
-        self.error = '等待 19301 推送'
+        self.error = f'等待 {push_id} 推送'
         self.push_request = None
         self.push_reply = None
         self.push_failure = None
@@ -390,7 +401,9 @@ class Connection:
                     if buffer:
                         raise ValueError('请求通道收到未请求的额外响应')
                     if reply is not None:
-                        value = check_reply(reply, self.sequence, kind, raw_index_reply=self.raw_index_reply)
+                        value = check_reply(
+                            reply, self.sequence, kind, raw_index_reply=self.raw_index_reply, variants=self.variants
+                        )
                         if streaming and not self.legacy_udp:
                             self.scan_active = True
                             if not self.scan_reader or not self.scan_reader.is_alive():

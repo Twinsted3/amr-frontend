@@ -279,6 +279,27 @@ RPC = MappingProxyType(_registry)
 GROUPS = frozenset(item.group for item in RPC.values()) - {'core'}
 BY_NAME = {item.name: op for op, item in RPC.items()}
 PUSH_PAGES = {19301: 222, 9301: 238}
+# The decimal and hexadecimal texts disagree on pages 70 and 71. One reply
+# is selected per capability profile, never auto-detected from an incoming frame.
+IMAGE_RESPONSES = {1676: (11675, 0x2D9C), 1675: (11675, 0x2D98)}
+RESERVED_IDS = frozenset({
+    *RPC, *(r.reply for r in RPC.values()), *PUSH_PAGES, 1780, 17002, 0x2D9C, 0x2D98,
+})
+
+
+def validate_variants(recognition_reply, projection_reply, raw_index_reply, group, local):
+    for value, op in ((recognition_reply, 1676), (projection_reply, 1675)):
+        if value is not None and not (
+            local and RPC[op].group in group and type(value) is int and value in IMAGE_RESPONSES[op]
+        ):
+            raise ValueError(f'{op} 应答方案未核准')
+    if raw_index_reply is not None and not (
+        local and type(raw_index_reply) is int and 1 <= raw_index_reply <= 65535
+        and raw_index_reply not in RESERVED_IDS and {'diagnostics', 'resources'} <= set(group)
+    ):
+        raise ValueError('1780 清单需独立的试验应答编号、状态和资源读取能力')
+
+
 BINARY_REPLIES = frozenset({11105, 11513, 11668, 11800, 16031})
 LARGE = frozenset(
     {1009, 1025, 1100, 1101, 1105, 1500, 1513, 1668, 1675, 1676, 1799, 1800, 2025, 4010, 4011, 6030, 6031, 6034}

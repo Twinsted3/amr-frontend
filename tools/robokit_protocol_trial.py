@@ -172,12 +172,13 @@ class Scenario(Trial):
         self.legacy = legacy
         self.shape = 'goods' if legacy else 'shelf'
         config = roster(1, base)
-        config['vehicles'][0].update(interfaces=OPTIONS, shape_target=self.shape)
+        config['vehicles'][0].update(interfaces=OPTIONS, shape_target=self.shape, equipment_feedback=True)
         self.controller_args = [
             '--wire-log',
             self.folder / 'packets.jsonl',
             '--draft',
             self.shape,
+            '--equipment-observer',
             '--effect-log',
             self.folder / 'effects.jsonl',
         ]
@@ -213,6 +214,11 @@ class Scenario(Trial):
             raise
         self.record(dict(request=data, response=response))
         assert response['api'] == op and response.get('confirmed') is not False, (name, response)
+        if op in (1675, 1901, 1902, 1903, 1904, 4356, 4357, 6910):
+            assert response['state'] == 'verified' and response['confirmed'] is True, response
+            if op != 1675 or params.get('type') == 'setPoints':
+                assert response['feedback']['after']['sequence'] == response['sequence']
+                assert response['feedback']['after']['api'] == op
         if op == 1509:
             devices = response['result']['calib_list']
             assert len(devices) == 2 and devices[0]['is_calibrated'] is True
@@ -554,11 +560,11 @@ def shape_profiles(root, base, http):
             assert [(r['goods'], r['shelf']) for r in records] == [before, before] + [after] * (1 + expected)
             with closing(sqlite3.connect(trial.db.as_uri() + '?mode=ro', uri=True)) as db:
                 entries = db.execute('SELECT ticket, state FROM rk_device_ops WHERE api=4356').fetchall()
-                assert entries == ([('probe-4', 'acknowledged')] if expected else [])
+                assert entries == ([('probe-4', 'verified')] if expected else [])
                 assert not db.execute('SELECT 1 FROM rk_jobs').fetchone()
             results[case] = dict(
                 declared=declared, observed=module, clear_frame_lines=[n for n, _, _ in frames],
-                before=before, after=after, status='acknowledged' if expected else 'blocked',
+                before=before, after=after, status='verified' if expected else 'blocked',
             )
     (root / 'results.json').write_text(json.dumps(results, indent=2), encoding='utf8')
 

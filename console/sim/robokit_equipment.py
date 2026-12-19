@@ -5,6 +5,7 @@ from decimal import Decimal
 import hashlib
 import json
 import math
+import os
 import re
 import struct
 import time
@@ -192,6 +193,100 @@ WRITES = frozenset(
 DRAFT = frozenset({1665, 1676, 4353, 4356, 6034})
 
 
+class EquipmentObserver:
+    """Read-only contents of the optional 1900 user payload in the local commissioning fixture.
+
+    No dependency on a dispatch plan or a server module. Script work, sensor samples and
+    playback advance on the controller clock. A successful RPC is not a sensor update.
+    """
+    def __init__(self, stalled=(), lost=()):
+        self.boot = os.urandom(12).hex()
+        self.generation = self.sample_no = self.applied_sample = self.last_api = self.sequence = 0
+        self.battery_updates = self.indicator_updates = 0
+        self.charge = self.output = None
+        self.next_sample = 0.0
+        self.frames = deque(maxlen=512)
+        self.cursor = 0
+        self.last_frame = None
+        self.stalled = set(stalled)
+        self.lost = set(lost)
+
+    @staticmethod
+    def target(op, data):
+        if op == 1675 and data.get('type') != 'setPoints':
+            return ''
+        if op == 6910:
+            return data.get('api_type')
+        return str(op) if op in (1675, 1901, 1902, 1903, 1904, 4356, 4357) else ''
+
+    def applied(self, op, sequence, data):
+        self.generation += 1
+        self.applied_sample = self.sample_no
+        self.last_api, self.sequence = op, sequence
+        if op == 6910:
+            if data['api_type'] == 'record_start':
+                self.frames.clear()
+                self.cursor = 0
+                self.last_frame = None
+            elif data['api_type'] == 'replay':
+                self.cursor = 0
+                self.last_frame = None
+
+    def advance(self, peer, now):
+        if now < self.next_sample:
+            return
+        self.next_sample = now + 0.035
+        self.sample_no += 1
+        eq = peer.equipment
+        if eq.script_state['battery']:
+            self.battery_updates += 1
+            self.charge = peer.soc
+        else:
+            self.charge = None
+        if eq.script_state['indicator']:
+            self.indicator_updates += 1
+            self.output = self.indicator_updates % 256
+        else:
+            self.output = None
+        if eq.trace == 'replay':
+            if self.cursor < len(self.frames):
+                self.last_frame = self.frames[self.cursor]
+                self.cursor += 1
+        elif eq.trace:
+            self.frames.append([self.sample_no, peer.x, peer.y, peer.soc])
+
+    def read(self, peer):
+        eq = peer.equipment
+        trace = 'playing' if eq.trace == 'replay' else 'recording' if eq.trace else 'idle'
+        window = eq.recordings.get('fixture') if trace != 'recording' else None
+        return dict(
+            boot=self.boot, vehicle=peer.identity['vehicle_id'], device=peer.identity['id'],
+            generation=self.generation, sample=self.sample_no, applied_sample=self.applied_sample,
+            api=self.last_api, sequence=self.sequence,
+            battery=eq.script_state['battery'], battery_updates=self.battery_updates, battery_sample=self.charge,
+            indicator=eq.script_state['indicator'], indicator_updates=self.indicator_updates,
+            indicator_output=self.output, shelf=eq.shelf, goods=eq.goods_shape,
+            projection=eq.projection.get('pallet/local.pallet', []), trace=trace,
+            window=list(window) if window else [], frames=len(self.frames), played=self.cursor,
+            first_frame=self.frames[0] if self.frames else None, last_played=self.last_frame,
+        )
+
+
+def projection_image(points):
+    """Rasterize the applied template, under fixed local camera bounds, on every read."""
+    rows = [bytearray([24 + i] * 64) for i in range(64)]
+    if points:
+        vertices = [
+            tuple(max(0, min(63, round(31 + float(p[axis]) * 8))) for axis in ('x', 'y'))
+            for p in points
+        ]
+        for (x, y), (xx, yy) in zip(vertices, vertices[1:] + vertices[:1]):
+            count = max(1, abs(xx - x), abs(yy - y))
+            for i in range(count + 1):
+                rows[round(y + (yy - y) * i / count)][round(x + (xx - x) * i / count)] = 235
+    return base64.b64encode(grayscale_png(rows)).decode('ascii')
+
+
 class Equipment:
     def __init__(self):
         self.started = time.monotonic()
@@ -206,6 +301,7 @@ class Equipment:
         self.registers = {str(i): 0 for i in range(110, 200)}
         self.peripheral = [0] * 16
         self.transmitted = {}
+        self.observer = None
         self.last_detection = 0
         self.loaded_probe = False
         self.projection = {}
@@ -217,6 +313,7 @@ class Equipment:
         self.playback = dict(status=0, sound_name='', loop=False, count=0)
         self.resources = {'shelf/standard.shelf': b'{"className":"shelf"}'}
         self.mapping_tags = False
+        self.tags = []
         self.recordings = {}
         self.trace = None
         self.chain = ''
@@ -224,6 +321,31 @@ class Equipment:
         self.motor_error = 0
         self.sticky_error = None
         self.persistent_push = {}
+
+    def save_optional(self, target):
+        # Active jobs and script outputs are transient. Persist only applied configuration and
+        # the last closed recording. A new boot cannot settle an old controller's unobserved write.
+        recording = self.recordings.get('fixture') if self.trace in (None, 'replay') else None
+        return dict(
+            target=target, goods=self.goods_shape, shelf=self.shelf,
+            description=base64.b64encode(self.resources[self.shelf]).decode() if self.shelf else '',
+            projection=self.projection, tags=self.tags,
+            window=recording, frames=list(self.observer.frames) if recording else [],
+        )
+
+    def restore_optional(self, peer, saved):
+        check(saved['target'] == peer.shape_target and saved['goods'] in ('', 'fixture'))
+        self.goods_shape = saved['goods']
+        if saved['shelf']:
+            self.resources[saved['shelf']] = base64.b64decode(saved['description'], validate=True)
+            self.write(peer, 4357, dict(object_path=saved['shelf']))
+        for name, pts in saved['projection'].items():
+            self.write(peer, 1675, dict(type='setPoints', fileName=name, points=pts))
+        self.tags = saved['tags']
+        if saved['window']:
+            check(len(saved['window']) == 2 and 0 < len(saved['frames']) <= self.observer.frames.maxlen)
+            self.recordings['fixture'] = tuple(saved['window'])
+            self.observer.frames.extend(saved['frames'])
 
     def loaded_bins(self):
         return [dict(container_name=k, goods_id=v, has_goods=bool(v)) for k, v in self.containers.items()]
@@ -292,6 +414,10 @@ class Equipment:
                 fork=p.fork,
                 task_status_package=p.tasks(),
                 peripheral_data=list(self.peripheral),
+                goods_region=dict(
+                    name=self.goods_shape,
+                    point=[[0.6, 0.4], [-0.6, 0.4], [-0.6, -0.4], [0.6, -0.4]] if self.goods_shape else [],
+                ),
                 loc_state=0,
                 **{'3DTAG_slam_status': self.mapping_tags},
             )
@@ -441,7 +567,9 @@ class Equipment:
             return b'\x08\x01\x10\x01'
         if op == 1665:
             check(type(d['index']) is int and type(d['num']) is int and d['index'] >= 0 and d['num'] > 0)
-            return dict(header={'mapName': p.identity['current_map']}, advancedPointList=[])
+            check(d['num'] <= 256 and set(d) == {'index', 'num'})
+            page = self.tags[d['index']:d['index'] + d['num']]
+            return dict(header={'mapName': p.identity['current_map']}, tagPosList=page)
         if op == 1668:
             return camera_sample(d)
         if op == 1676:
@@ -498,7 +626,10 @@ class Equipment:
         if op == 1850:
             return self.playback.copy()
         if op == 1900:
-            return self.transmitted
+            state = self.transmitted.copy()
+            if self.observer:
+                state['equipment_v1'] = self.observer.read(p)
+            return state
         if op == 3053:
             route = self.route(p, p.station, d['id'])
             result = dict(path=route)
@@ -635,7 +766,7 @@ class Equipment:
         else:
             check(self.playback['status'] == (1 if op == 6010 else 2))
             self.playback['status'] = 2 if op == 6010 else 1
-        return {}
+        return {'ret_code': 0} if op == 6034 else {}
 
     def output(self, op, d):
         if op == 6086:
@@ -666,7 +797,7 @@ class Equipment:
             for r in rows:
                 self.peripheral[r['id']] = r['data']
         elif op == 6900:
-            check(isinstance(d, dict) and d)
+            check(isinstance(d, dict) and d and 'equipment_v1' not in d)
             self.transmitted.update(d)
         elif op == 6003:
             check(type(d['status']) is bool)
@@ -702,11 +833,10 @@ class Equipment:
                         coordinate = Decimal(value)
                         check(coordinate.copy_abs() <= 10**9 and (coordinate.is_zero() or float(value) != 0))
                 self.projection[name] = d['points']
-            # A valid in-memory monochrome PGM fixture, not a pallet recognition result.
             return dict(
                 type=d['type'],
                 fileName=name,
-                imageBase64=base64.b64encode(b'P5\n2 1\n255\n\x00\xff').decode(),
+                imageBase64=projection_image(self.projection.get(name, [])),
             )
         elif op == 1799:
             meta, raw = d
@@ -769,6 +899,12 @@ class Equipment:
         elif op == 4353:
             check(type(d['start']) is bool)
             self.mapping_tags = d['start']
+            if self.mapping_tags:
+                # A pair of observed tags in the virtual aisle, in the format from the 3D map definition.
+                self.tags = [
+                    dict(className='3DTAG', tagValue=101 + i, x=p.x + 0.5, y=p.y + i, z=1.2, qw=1.0)
+                    for i in (0, 1)
+                ]
         elif op == 4356:
             check(p.shape_target in ('shelf', 'goods'))
             if p.shape_target == 'shelf':
@@ -776,7 +912,10 @@ class Equipment:
             else:
                 self.goods_shape = ''
         elif op == 4357:
-            check(d['object_path'] in self.resources and d['object_path'].endswith('.shelf'))
+            check(re.fullmatch(r'shelf/[A-Za-z0-9_-]+\.shelf', d['object_path']))
+            check(d['object_path'] in self.resources)
+            description = json.loads(self.resources[d['object_path']])
+            check(isinstance(description, dict) and description.get('className') == 'shelf')
             self.shelf = d['object_path']
         elif op in (6000, 6010, 6011, 6012, 6030, 6034):
             return self.sound(op, d)
@@ -815,11 +954,13 @@ class Equipment:
                 check(not self.trace)
                 self.trace = str(time.time_ns())
             elif action == 'record_end':
-                check(self.trace and self.trace != 'replay')
+                check(self.trace and self.trace != 'replay' and (not self.observer or self.observer.frames))
                 self.recordings['fixture'] = (self.trace, str(time.time_ns()))
                 self.trace = None
             elif action == 'replay':
                 check(not self.trace)
+                check(d.get('filename') == 'fixture')
+                check(not self.observer or self.observer.frames)
                 a, b = self.recordings[d['filename']]
                 result.update(start=a, end=b)
                 self.trace = 'replay'

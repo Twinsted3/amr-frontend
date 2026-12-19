@@ -6,6 +6,7 @@ import math
 import re
 import time
 
+from field import robokit_observation as observation
 from field.robokit_contract import BY_NAME, RPC
 from field.robokit_evidence import alarm_codes, require, load_matches, scan_state, statuses
 from field.robokit_tcp import Rejected, camera_payload
@@ -77,6 +78,10 @@ SERVICE_OPS = {4009, 9300}
 # maintenance entry point. This includes autonomous route selection for dispatch.
 OWNED = {2003, 2025, 3059, 3068}
 MIN_VERSION = {
+    # The source specifies strict inequalities for these three operations.
+    4353: (3, 4, 3, 1),
+    1665: (3, 4, 4, 1),
+    1903: (3, 4, 5, 1),
     1803: (3, 4, 6, 2),
     1310: (3, 4, 7, 1002),
     1303: (3, 4, 5, 26),
@@ -176,6 +181,53 @@ def projection_coordinate(value):
         raise ValueError(message) from exc
     require(exact.copy_abs() <= 10**9 and (not exact or float(text) != 0), message)
     return text
+
+
+def validate_tag_page(document, start, limit, current_map):
+    """API 1665 returns Message_Map. Page 228 defines tag_pos_list, not ordinary station points."""
+    header = document.get('header', {})
+    require(isinstance(header, dict), '二维码地图头无效')
+    name = header.get('mapName', header.get('map_name', ''))
+    require(
+        isinstance(name, str) and header.get('map_name', name) == name
+        and (not current_map or name == current_map), '二维码地图与本车当前地图不符',
+    )
+    require(('tagPosList' in document) != ('tag_pos_list' in document), '缺少或重复二维码列表')
+    tags = document.get('tagPosList', document.get('tag_pos_list'))
+    require(isinstance(tags, list) and len(tags) <= limit, '二维码条数越界')
+    values = set()
+    for tag in tags:
+        require(isinstance(tag, dict), '二维码应为对象')
+        kind = tag.get('className', tag.get('class_name'))
+        value = tag.get('tagValue', tag.get('tag_value'))
+        require(
+            kind == '3DTAG' and tag.get('class_name', kind) == kind
+            and integer(value, 0, 2**32 - 1)
+            and type(tag.get('tag_value', value)) is int and tag.get('tag_value', value) == value
+            and value not in values
+            and all(finite(tag.get(k)) for k in ('x', 'y', 'z'))
+            and all(finite(tag[k]) for k in ('angle', 'qx', 'qy', 'qz', 'qw', 'variance') if k in tag),
+            '二维码类型、编号或三维坐标无效',
+        )
+        values.add(value)
+    return dict(map=name, index=start, count=len(tags), next=start + len(tags))
+
+
+def validate_recognition(data, result):
+    """A 11675 can also be a projection reply. Never accept the other operation's payload."""
+    require(result.get('type') == data['type'] and 'imageBase64' not in result, '离线识别应答类型不匹配')
+    if data['type'] == 'getRecoFilesName':
+        names = result.get('filesName')
+        suffix = '.' + data['fileExtension']
+        require(
+            isinstance(names, list) and len(names) <= 4096 and 'results' not in result
+            and all(isinstance(n, str) and n.endswith(suffix) and 0 < len(n) <= 1024 for n in names)
+            and len(set(names)) == len(names), '识别文件清单格式或后缀不匹配',
+        )
+    else:
+        # A proto3 list with no entries can serialize as an empty string. Neither
+        # an empty payload nor an unknown opaque result establishes pallet presence.
+        require(isinstance(result.get('results'), str) and 'filesName' not in result, '离线识别返回结构无效')
 
 
 def validate_rectangle(p):
@@ -321,7 +373,11 @@ def encode_device(op, args, attachment, unit):
         )
         d = {}
     if op == 4357:
-        require(RESOURCE.fullmatch(d['object_path']) and d['object_path'].endswith('.shelf'), '货架资源路径无效')
+        require(
+            isinstance(d['object_path'], str)
+            and re.fullmatch(r'shelf/[a-zA-Z0-9_-]{1,64}\.shelf', d['object_path']),
+            '货架资源路径无效',
+        )
     if op in (4800, 4802):
         require(re.fullmatch('[ -~]{1,120}', d['msg']) and d['msg'].strip(), '告警需为可打印英文')
     if op in (6000, 6030, 6031, 6034):
@@ -589,6 +645,66 @@ class DeviceOperations(ObstacleRules):
         if released:
             self.device_intent = {}
 
+    def observation_result(self, ticket, sequence, confirmed, feedback):
+        phase = 'verified' if confirmed else 'mismatch'
+        with self.dispatch.lock, self.db:
+            updated = self.db.execute(
+                'UPDATE rk_device_ops SET state=?, sequence=? WHERE ticket=? '
+                "AND state IN ('awaiting_feedback','unknown','mismatch')",
+                (phase, sequence, ticket),
+            )
+            require(updated.rowcount == 1, '原设备操作状态已经变化')
+            row = self.db.execute(
+                'UPDATE rk_device_feedback SET observed=? WHERE ticket=?',
+                (json.dumps(feedback, ensure_ascii=False, allow_nan=False), ticket),
+            )
+            require(row.rowcount == 1, '缺少设备操作观测记录')
+        return phase
+
+    def device_history(self, unit, ticket=None):
+        require(unit.row.get('equipment_feedback') is True, '未启用独立设备观测')
+        query = (
+            'SELECT o.ticket, o.action, o.api, o.sequence, o.state, f.observed '
+            'FROM rk_device_ops o JOIN rk_device_feedback f ON o.ticket=f.ticket WHERE o.vehicle=?'
+        )
+        args = [unit.name]
+        if ticket is not None:
+            require(isinstance(ticket, str) and NAME.fullmatch(ticket), '设备操作票无效')
+            query += ' AND o.ticket=?'
+            args.append(ticket)
+        with self.dispatch.lock:
+            rows = self.db.execute(query + ' ORDER BY o.rowid DESC LIMIT 12', args).fetchall()
+        return [
+            dict(ticket=t, action=action, api=op, sequence=seq, state=phase,
+                 feedback=json.loads(value) if value else {})
+            for t, action, op, seq, phase, value in rows
+        ]
+
+    def review_effect(self, unit, ticket):
+        """Re-read the original execution after a lost reply. No state-changing retry."""
+        require(self.writable and 'maintenance' in unit.caps.enabled
+                and isinstance(ticket, str) and NAME.fullmatch(ticket), '请核对设备操作票及权限')
+        with self.dispatch.lock:
+            row = self.db.execute(
+                'SELECT o.sequence,o.state,f.intent,f.reply FROM rk_device_ops o '
+                'JOIN rk_device_feedback f ON o.ticket=f.ticket WHERE o.vehicle=? AND o.ticket=?',
+                (unit.name, ticket),
+            ).fetchone()
+        require(row and row[1] in ('unknown', 'mismatch', 'awaiting_feedback'), '没有可核对的未决设备操作')
+        sequence, _, raw, response = row
+        intent = json.loads(raw)
+        require(intent['vehicle'] == unit.name and intent['map_id'] == self.mid
+                and intent['revision'] == self.revision, '原车辆、地图或清单修订已变化')
+        # A read-only recheck must not cause a new write even when the response was lost.
+        unit.guard()
+        if intent['op'] == 4356:
+            require_shape_profile(intent['target'], unit.info.get('features'))
+        reply = json.loads(response) if response else None
+        feedback = observation.confirm(unit, intent, sequence, reply)
+        self.observation_result(ticket, sequence, True, feedback)
+        self.event(unit.name, 'device-reconciled', ticket)
+        return dict(ticket=ticket, confirmed=True, state='verified', sequence=sequence, feedback=feedback)
+
     def verify_device(self, unit, ticket):
         """Reconcile a previous movement without reissuing it, also after restart."""
         item = self.device_intent
@@ -639,6 +755,8 @@ class DeviceOperations(ObstacleRules):
         call = u.wire.call
         if not rpc.writes:
             result = call(op, data)
+            if op == 1676:
+                validate_recognition(data, result)
             if op == 1509:
                 check_calibration_devices(result)
             if op == 1668:
@@ -652,6 +770,12 @@ class DeviceOperations(ObstacleRules):
                     '抱闸字段缺失或冲突',
                 )
             response = dict(action=action, api=op, sequence=u.wire.exchange[1], result=as_json(result))
+            if op == 1665:
+                response['tag_page'] = validate_tag_page(
+                    result, data['index'], data['num'], u.info.get('current_map')
+                )
+            if op == 1676:
+                response['response_id'] = u.wire.variants.get(op, rpc.reply)
             if op in (1023, 1510):
                 response['calibration'] = calibration_status(op, result)
             return response
@@ -684,6 +808,8 @@ class DeviceOperations(ObstacleRules):
                 '当前授权未核实，禁止清错',
             )
         p = u.guard(permit=not clearing)
+        if op == 4353:
+            require(1100 in u.wire.ports, '二维码建图需要启用批量状态回读')
         if op == 4356:
             # guard() has just fetched 1000 for this vehicle. Validate before reserving a write ticket.
             require(self.cfg['mode'] == 'loopback', '4356 候选仅允许回环试验')
@@ -714,6 +840,11 @@ class DeviceOperations(ObstacleRules):
                 and 0 < len(body['reason'].strip()) <= 160,
                 '人工复核故障后填写处理记录',
             )
+        watched = observation.observed_action(op, data)
+        proof = None
+        if watched:
+            require(self.cfg['mode'] == 'loopback', '设备观测仅在隔离环境启用')
+            proof = observation.prepare(u, op, data, self.mid, self.revision)
         movement = op in (3051, 3106)
         barrier = self.prepare_obstacles(u, op, data, ticket, p) if op in (4350, 4351, 4352) else None
         if movement:
@@ -759,6 +890,11 @@ class DeviceOperations(ObstacleRules):
                 'INSERT INTO rk_device_ops(ticket,vehicle,action,api,at,detail) VALUES(?,?,?,?,?,?)',
                 (ticket, u.name, action, op, time.time(), str(body.get('reason', ''))[:160]),
             )
+            if proof:
+                self.db.execute(
+                    'INSERT INTO rk_device_feedback(ticket,intent) VALUES(?,?)',
+                    (ticket, json.dumps(proof, ensure_ascii=False, allow_nan=False)),
+                )
             if movement:
                 state = self.dispatch.state()
                 state['rk_device'] = intent
@@ -773,6 +909,7 @@ class DeviceOperations(ObstacleRules):
             self.barrier_pending = barrier
             self.barrier_check = 0
         self.event(u.name, 'device-intent', f'{ticket} {action} {op}')
+        previous = u.wire.exchange
         try:
             if op == 9300:
                 u.wire.configure_push(
@@ -801,9 +938,18 @@ class DeviceOperations(ObstacleRules):
             )
             raise
         except (ValueError, OSError):
-            self.device_result(ticket, 'unknown')
+            sent = u.wire.exchange
+            number = sent[1] if proof and sent and sent is not previous and sent[0] == op else None
+            self.device_result(ticket, 'unknown', number)
             raise
-        self.device_result(ticket, 'awaiting_feedback', sequence)
+        if proof:
+            with self.dispatch.lock, self.db:
+                self.db.execute('UPDATE rk_device_feedback SET reply=? WHERE ticket=?',
+                                (json.dumps(result, allow_nan=False), ticket))
+                self.db.execute("UPDATE rk_device_ops SET state='awaiting_feedback',sequence=? WHERE ticket=?",
+                                (sequence, ticket))
+        else:
+            self.device_result(ticket, 'awaiting_feedback', sequence)
         confirmed, feedback = None, None
         if movement:
             if op == 3106:
@@ -838,25 +984,16 @@ class DeviceOperations(ObstacleRules):
             confirmed = call(6031, dict(name=name)) == (binary if op == 6034 else data[:-20])
         elif op in (4091, 9300):
             confirmed, feedback = u.wire.verify_push(u.name, data, fresh_connection=op == 4091)
-        elif op == 1675:
-            require(
-                result.get('type') == data['type']
-                and result.get('fileName') == data['fileName']
-                and isinstance(result.get('imageBase64'), str),
-                '相机返回类型、模板或图像不匹配',
-            )
-            image = base64.b64decode(result['imageBase64'], validate=True)
-            require(image, '相机图像为空')
-            feedback = dict(bytes=len(image), template=data['fileName'], request=data['type'])
-            if data['type'] == 'getImage':
+        elif proof:
+            try:
+                feedback = observation.confirm(u, proof, sequence, result)
                 confirmed = True
-        elif op == 6910:
-            require(result.get('api_type') == data['api_type'], '复盘动作返回不一致')
-            if data['api_type'] == 'replay':
-                require(
-                    all(isinstance(result.get(k), str) for k in ('start', 'end') if k in result), '复盘起止时间格式错误'
-                )
-            feedback = {k: result[k] for k in ('api_type', 'start', 'end') if k in result}
+            except (ValueError, OSError) as exc:
+                confirmed, feedback = False, dict(detail=str(exc)[:240])
+        elif op == 1675:
+            image = observation.projection_bytes(result, data)
+            feedback = dict(bytes=len(image), template=data['fileName'], request=data['type'])
+            confirmed = True
         else:
             confirmed, feedback = expected_feedback(op, data, u)
         if confirmed and op in (4800, 4801, 4802, 4803, 4009):
@@ -879,7 +1016,9 @@ class DeviceOperations(ObstacleRules):
                         break
                 time.sleep(0.035)
         status = 'verified' if confirmed else 'mismatch' if confirmed is False else 'acknowledged'
-        if barrier and confirmed:
+        if proof:
+            self.observation_result(ticket, sequence, confirmed, feedback)
+        elif barrier and confirmed:
             self.complete_obstacles(u, ticket, status, sequence=sequence)
         else:
             self.device_result(ticket, status, sequence)

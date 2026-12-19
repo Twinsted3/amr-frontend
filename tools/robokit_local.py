@@ -71,7 +71,8 @@ def configuration(scenario, base):
 def check_settings(s):
     if (
         not isinstance(s, dict)
-        or set(s) != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
+        or set(s) - {'equipment'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
+        or ('equipment' in s and s['equipment'] not in ('goods', 'shelf'))
         or type(s['version']) is not int
         or s['version'] != 1
         or s['scenario'] not in SCENARIOS
@@ -124,6 +125,13 @@ class Deployment(Trial):
         self.initial_count = 4 if self.scenario == 'fleet' else 1
         self.expected_online = self.initial_count
         cfg = configuration(self.scenario, settings['base'])
+        if settings.get('equipment'):
+            for row in cfg['vehicles'] + cfg.get('reserve', []):
+                row.update(equipment_feedback=True, shape_target=settings['equipment'])
+                row['interfaces'] += [
+                    'recognition', 'signals', 'shelf', 'trace', 'draft_shape', 'draft_recognition',
+                    'draft_tag',
+                ]
         if resume:
             with closing(sqlite3.connect((root / 'runtime.db').as_uri() + '?mode=ro', uri=True)) as conn:
                 state = json.loads(conn.execute('SELECT body FROM state WHERE id=1').fetchone()[0])
@@ -142,6 +150,8 @@ class Deployment(Trial):
         self.config.write_text(json.dumps(cfg, indent=2), encoding='utf8')
         self.with_witness()
         self.controller_args += ['--state-dir', root / 'appliances']
+        if settings.get('equipment'):
+            self.controller_args += ['--equipment-observer', '--draft', settings['equipment']]
         if self.scenario == 'fleet':
             self.controller_args += ['--inventory', root / 'inventory.json']
             if settings['exercise_faults'] and not resume:
@@ -260,6 +270,7 @@ def main():
     mode.add_argument('--stop', action='store_true', help='仅通知此目录的本机联验进程退出')
     mode.add_argument('--manual-setup', action='store_true', help='首次启动不自动取权、建图、下图或定位')
     parser.add_argument('--scenario', choices=SCENARIOS)
+    parser.add_argument('--equipment', choices=('shelf', 'goods'), help='启用本机独立设备回读并限定 4356 清除对象')
     parser.add_argument('--base', type=int)
     parser.add_argument('--http', type=int)
     parser.add_argument('--speed', type=float)
@@ -268,7 +279,7 @@ def main():
     root = args.directory.resolve()
     if args.resume or args.stop:
         if (
-            any(v is not None for v in (args.http, args.scenario, args.base, args.speed))
+            any(v is not None for v in (args.http, args.scenario, args.base, args.speed, args.equipment))
             or args.exercise_faults
         ):
             parser.error('重启和停止只接受原目录')
@@ -285,6 +296,8 @@ def main():
             http=args.http if args.http is not None else 18461,
             speed=args.speed if args.speed is not None else 1.5,
         )
+        if args.equipment:
+            settings['equipment'] = args.equipment
     run(root, settings, args.resume, manual_setup=args.manual_setup)
 
 
