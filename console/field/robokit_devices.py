@@ -7,7 +7,7 @@ import re
 import time
 
 from field.robokit_contract import BY_NAME, RPC
-from field.robokit_evidence import require, load_matches, scan_state, statuses
+from field.robokit_evidence import alarm_codes, require, load_matches, scan_state, statuses
 from field.robokit_tcp import Rejected, camera_payload
 from field.robokit_obstacles import ObstacleRules, matches
 from field.site_operations import finite
@@ -473,16 +473,14 @@ def expected_feedback(op, d, unit):
     if op in (4800, 4801, 4802, 4803, 4009):
         key = 'warnings' if op in (4802, 4803) else 'errors'
         alarms = call(1050).get(key)
-        require(isinstance(alarms, list), '报警未上报')
+        try:
+            codes = alarm_codes(alarms)
+        except ValueError:
+            return False, alarms
         if op == 4009:
-            cleared = (
-                not alarms
-                if not d
-                else not any(set(a).intersection(map(str, d['error_codes'])) for a in alarms)
-            )
-            return cleared, alarms
-        code = '54900' if key == 'warnings' else '52900'
-        return any(code in a for a in alarms) == (op in (4800, 4802)), alarms
+            return (not codes if not d else codes.isdisjoint(d['error_codes'])), alarms
+        code = 54900 if key == 'warnings' else 52900
+        return (code in codes) == (op in (4800, 4802)), alarms
     if op == 6003:
         return relay_feedback(unit, d['status'])
     if op in (6001, 6002, 6020):
@@ -866,21 +864,19 @@ class DeviceOperations(ObstacleRules):
             # packet can still be in flight when the acknowledgement arrives.
             key = 'warnings' if op in (4802, 4803) else 'errors'
 
-            def codes(rows):
-                return {k for row in rows for k in row if k.isdecimal()}
-
+            expected_codes = alarm_codes(feedback)
             end = time.monotonic() + 1.5
             confirmed = False
             while time.monotonic() < end:
                 observed = u.observe()
-                if (
-                    observed['create_on'] != p['create_on']
-                    and isinstance(observed.get(key), list)
-                    and codes(observed[key]) == codes(feedback)
-                    and u.owned(observed.get('current_lock'))
-                ):
-                    confirmed = True
-                    break
+                if observed['create_on'] != p['create_on'] and u.owned(observed.get('current_lock')):
+                    try:
+                        current_codes = alarm_codes(observed.get(key))
+                    except ValueError:
+                        break
+                    if current_codes == expected_codes:
+                        confirmed = True
+                        break
                 time.sleep(0.035)
         status = 'verified' if confirmed else 'mismatch' if confirmed is False else 'acknowledged'
         if barrier and confirmed:

@@ -20,6 +20,17 @@ python3 -B -m unittest discover -s console -p test_robokit_site.py -k active_pos
 
 应完成 5 项。异常到站期间，第二辆车没有 3066 受理。读数恢复后两车逐一完成，保留各自原任务和首段记录。命令中的筛选词若被更改，须重新核对实际执行的方法名和数量。
 
+### 报警记录与清错
+
+从完整工程根目录运行以下测试。使用回环控制器及临时运行库，包含报警的旧格式、新格式、缺失与矛盾字段。保持正常推送，单独改变 1050 回查时不应发出 3066。恢复后用新单确认可用，原拒绝单不得改写。另核对推送异常时通信状态保持在线并显示原因。
+
+```bash
+cd console
+python3 -B -m unittest -v test_robokit_site.ProtocolTests.test_alarm_permits_require_one_valid_timestamp_key_and_agreeing_new_fields test_robokit_site.ProtocolTests.test_alarm_clear_needs_parseable_matching_codes test_robokit_site.SiteTests.test_malformed_alarm_read_cannot_authorize_navigation_over_a_good_push test_robokit_site.SiteTests.test_alarm_push_keeps_vehicle_online_and_explains_motion_block
+```
+
+在 Windows PowerShell 将 `python3` 换为 `python`。常规设备闭环仍由 `tools/robokit_protocol_trial.py` 验证。确认设备操作时，核对票号、操作应答、主动报警读回和新推送，不能仅靠页面提示判断。
+
 ### 设备与交接异常
 
 在工程根目录执行下列命令。设备用例检查错误回读和地址歧义。交接用例包括库位绑定损坏、检测离线、重复库位及过期序号。HTTP 用例仅使用本机临时端口，确认重复字段及短正文到不了控制入口。

@@ -11,7 +11,7 @@ import uuid
 
 from common.telemetry import now, invalid_constant, finite_float, normalize
 from field.robokit_evidence import (
-    load_matches, scan_state, require, stationary, statuses, check_permits, measured_position,
+    load_matches, scan_state, require, stationary, statuses, check_alarms, check_permits, measured_position,
 )
 from field.robokit_tcp import Connection
 from field.robokit_forks import verify_reach
@@ -368,6 +368,10 @@ class Unit:
                 errors=p.get('errors'),
                 owner=(p.get('current_lock') or {}).get('nick_name'),
             )
+            try:
+                check_alarms(p)
+            except ValueError as exc:
+                result['fault'] = result['fault'] or str(exc)
         except (ValueError, OSError, AttributeError) as exc:
             result.update(fault=str(exc), online=False)
         return result

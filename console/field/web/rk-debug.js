@@ -340,7 +340,7 @@
         if(!confirm('确认对 '+name+' 清除故障并重新核实报警？'))return;
         const answer=await request('/api/field/controller',{vehicle:name,op:'device',action:'clear_errors',
           reason:reason.trim(),confirm:true,map_id:data.active_map_id,revision:data.roster.revision,ticket:crypto.randomUUID()});
-        show(answer.confirmed?'已回读确认故障清除':'故障仍存在，禁止恢复作业',!answer.confirmed);
+        show(answer.confirmed?'已回读确认故障清除':'未核实故障清除，请核对报警记录，禁止恢复作业',!answer.confirmed);
       }else if(['connect','disconnect','include','exclude'].includes(op)){
         await request('/api/field/roster',{op,id:name,revision:data.roster.revision});
         show('车辆清单已更新');

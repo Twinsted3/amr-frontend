@@ -82,15 +82,53 @@ def check_route(data, segments, states):
     return True
 
 
+def alarm_codes(rows):
+    """1050/226: the timestamp key identifies the code. New explicit fields must agree."""
+    require(isinstance(rows, list), '报警列表未上报或格式无效')
+    codes = set()
+    for row in rows:
+        require(isinstance(row, dict), '报警记录格式无效')
+        labels = [k for k in row if isinstance(k, str) and k.strip().isdecimal()]
+        require(len(labels) == 1, '报警码时间戳键缺失或不唯一')
+        label = labels[0]
+        require(
+            len(label) == 5 and label.isascii() and label.isdecimal() and label.startswith('5'),
+            '报警码格式无效',
+        )
+        code = int(label)
+        stamp = row[label]
+        require(type(stamp) is int and stamp >= 0, '报警时间戳无效')
+        for field, expected in (('code', code), ('timestamp', stamp)):
+            if field in row:
+                require(type(row[field]) in (int, float) and row[field] == expected, f'报警 {field} 与原记录不符')
+        require(
+            isinstance(row.get('desc'), str) and type(row.get('times')) is int and row['times'] > 0,
+            '报警描述或次数无效',
+        )
+        require(code not in codes, '报警码重复')
+        codes.add(code)
+    return codes
+
+
+def check_alarms(values):
+    for key in ('fatals', 'errors', 'warnings', 'notices'):
+        rows = values.get(key)
+        require(isinstance(rows, list), f'{key} 报警列表缺失或无效')
+        if not rows:
+            continue
+        for code in sorted(alarm_codes(rows)):
+            # A controller reporting an Error or Fatal in a lower severity list cannot grant motion.
+            require(
+                key not in ('fatals', 'errors') and code // 1000 not in (50, 52, 53)
+                and code not in (54004, 54025, 54013),
+                f'禁止派单的报警 {code}',
+            )
+
+
 def check_permits(values):
     for key in ('emergency', 'driver_emc', 'soft_emc', 'blocked', 'charging', 'auto_charge', 'manual_charge'):
         require(values.get(key) is False, f'{key} 异常或缺失')
-    for key in ('fatals', 'errors', 'warnings', 'notices'):
-        alarms = values.get(key)
-        require(isinstance(alarms, list) and (key not in ('fatals', 'errors') or not alarms), f'{key} 异常')
-        for alarm in alarms:
-            require(isinstance(alarm, dict) and not {'54004', '54025', '54013'}.intersection(alarm),
-                    '禁止派单的报警')
+    check_alarms(values)
     fork = values.get('fork')
     require(isinstance(fork, dict) and fork.get('fork_auto_flag') is True, '货叉不在自动模式')
     soc = values.get('battery_level')

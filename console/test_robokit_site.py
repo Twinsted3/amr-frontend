@@ -20,6 +20,52 @@ from robokit_trial import roster, layout, wait
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_alarm_permits_require_one_valid_timestamp_key_and_agreeing_new_fields(self):
+        from field.robokit_evidence import alarm_codes, check_alarms
+
+        clear = dict(fatals=[], errors=[], warnings=[], notices=[])
+        old = {'54900': 1697436477, 'desc': 'warning', 'times': 2}
+        current = dict(old, code=54900, timestamp=1697436477, dataTime='2023-10-16T14:07:57.000+0800')
+        for row in (old, current, dict(current, code=54900.0), dict(current, extra='unused')):
+            self.assertEqual(alarm_codes([row]), {54900})
+            check_alarms(dict(clear, warnings=[row]))
+        for key in clear:
+            with self.assertRaises(ValueError):
+                check_alarms({k: v for k, v in clear.items() if k != key})
+        for rows in (
+            None, {}, [None], [True], [{}], [dict(code=54025)], [old, current],
+            [dict(current, code=54025)], [dict(current, code='54900')], [dict(current, timestamp=False)],
+            [dict(current, timestamp=1697436478)], [dict(current, times=True)], [dict(current, desc=None)],
+            [{**old, '54900': False}], [{**old, '54013 ': 1}], [{**old, '54004': 1}],
+            [{'５４０２５': 1, 'desc': 'stop', 'times': 1}],
+        ):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                check_alarms(dict(clear, notices=rows))
+        for code in (54004, 54013, 54025, 52900, 50100, 53001):
+            row = {str(code): 1712458103, 'desc': 'safety', 'times': 1, 'code': code}
+            for key in clear:
+                with self.subTest(code=code, key=key), self.assertRaisesRegex(ValueError, str(code)):
+                    check_alarms({**clear, key: [row]})
+
+    def test_alarm_clear_needs_parseable_matching_codes(self):
+        from types import SimpleNamespace
+        from field.robokit_devices import expected_feedback
+
+        def read(rows, op=4009, data=None):
+            unit = SimpleNamespace(wire=SimpleNamespace(call=lambda api: dict(errors=rows, warnings=rows)))
+            return expected_feedback(op, data or {}, unit)[0]
+
+        alert = {'52900': 1712458103, 'code': 52900, 'times': 1, 'desc': 'error'}
+        self.assertTrue(read([], 4009))
+        self.assertTrue(read([alert], 4009, dict(error_codes=[52901])))
+        self.assertFalse(read([alert], 4009, dict(error_codes=[52900])))
+        self.assertTrue(read([alert], 4800))
+        self.assertFalse(read([alert], 4801))
+        for records in ([{}], [dict(code=52900)], [dict(alert, code=52901)], [alert, alert], [True], None):
+            for op in (4009, 4800, 4801, 4802, 4803):
+                with self.subTest(op=op, records=records):
+                    self.assertFalse(read(records, op, dict(error_codes=[52900])))
+
     def test_active_position_samples_need_real_coordinates_and_consistent_heading(self):
         import math
         from field.robokit_evidence import matching_position, measured_position
@@ -1165,6 +1211,42 @@ class SiteTests(unittest.TestCase):
         self.peer.identity['id'] = 'DEV-1'
         self.assertEqual(self.task('succeeded')['grant'], grant)
         self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_malformed_alarm_read_cannot_authorize_navigation_over_a_good_push(self):
+        self.start()
+        self.provision()
+        request = self.peer.request
+
+        def contradictory_alarm(channel, op, data, address):
+            result = request(channel, op, data, address)
+            if op == 1050:
+                return dict(result, warnings=[{'54900': 1712458103, 'code': 54025, 'desc': 'alarm', 'times': 1}])
+            return result
+
+        self.peer.request = contradictory_alarm
+        self.submit(dict(id='test', target='B1', robot='V1'))
+        job = self.task('rejected')
+        self.assertIn('报警', job['detail'])
+        self.assertFalse(job.get('output_ns'))
+        self.assertFalse(self.peer.calls[3066])
+        self.peer.request = request
+        self.submit(dict(id='after', target='B1', robot='V1'))
+        self.task('succeeded', 'after')
+        self.assertEqual(self.peer.calls[3066], 1)
+
+    def test_alarm_push_keeps_vehicle_online_and_explains_motion_block(self):
+        self.start()
+        self.provision()
+        car = lambda: self.site.snapshot()['vehicles']['V1']
+        self.peer.alarms['warnings'] = [dict(code=54025)]
+        wait(lambda: '报警' in car()['fault'])
+        self.assertTrue(car()['online'])
+        self.peer.alarms['warnings'] = [{'54004': 1712458103, 'code': 54004, 'desc': 'emergency', 'times': 1}]
+        wait(lambda: '54004' in car()['fault'])
+        self.assertTrue(car()['owned'])
+        self.peer.alarms['warnings'] = []
+        wait(lambda: not car()['fault'])
+        self.assertFalse(self.peer.calls[3066])
 
     def test_navigation_start_needs_a_valid_active_pose_even_with_a_good_push(self):
         self.start()
