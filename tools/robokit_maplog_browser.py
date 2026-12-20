@@ -1,9 +1,9 @@
-"""Edge evidence for the additional scan channel and 3D SMAP import, rollback and export."""
+"""Edge evidence for 3D preview, SMAP import/export and navigation without raw-file controls."""
 import argparse
 from pathlib import Path
 import json
-import zipfile
 from playwright.sync_api import sync_playwright, expect
+from robokit_equipment_browser import check_controls, read_frames
 from robokit_orders_browser import FleetPage
 from robokit_maplog_trial import instance, bundle, model
 from robokit_trial import wait
@@ -11,6 +11,8 @@ from robokit_trial import wait
 
 def exercise(t, page):
     app = FleetPage(t, page)
+    downloads = []
+    page.on('request', lambda r: downloads.append(r.url) if '/api/field/scan-files' in r.url else None)
 
     def click(name):
         page.locator(f'[data-rk={name}]:visible').first.click()
@@ -27,16 +29,14 @@ def exercise(t, page):
         expect(page.locator('#mapping-readiness')).to_contain_text('个三维点')
         expect(app.item('cloud')).to_be_visible()
         expect(app.item('image-time')).to_contain_text('模拟点云')
-        click('rawmaps')
-        expect(app.item('result')).to_contain_text('本次核实 2')
-        with page.expect_download() as raw:
-            page.get_by_role('link', name='扫描文件 1', exact=True).click()
-        rawfile = t.folder / 'cloud.zip'
-        raw.value.save_as(rawfile)
-        with zipfile.ZipFile(rawfile) as source:
-            assert source.namelist()[0].endswith('.rawmap')
-        app.capture('raw')
+        # The controller still advertises the raw-file extension in active mode 4.
+        state = t.state()
+        assert state['vehicle']['raw_scans'] and state['scan']['mode'] == 4
+        check_controls(page)
+        app.capture('preview')
         click('finish')
+        expect(app.item('result')).to_contain_text('等待建图结果')
+        check_controls(page)
         click('result')
         expect(app.item('result')).to_contain_text('2D 导航层草稿')
         page.goto(t.url + '/maps')
@@ -62,8 +62,20 @@ def exercise(t, page):
         app.create('layer', 'move', 'V1', 'B1')
         job = app.settled('layer')
         assert t.state()['vehicle']['station'] == 'B1'
-        assert not app.errors, app.errors
-        return dict(map=job['map_id'], result=t.verify())
+        assert not app.errors and not downloads, (app.errors, downloads)
+        ops = [r['request'] for r in app.evidence if r['url'] == t.url + '/api/field/controller']
+        assert all(r['vehicle'] == 'V1' for r in ops)
+        assert [r['op'] for r in ops if r['op'] != 'device'] == [
+            'acquire', 'scan', 'finish', 'result', 'locate'
+        ]
+        assert next(r for r in ops if r['op'] == 'scan')['slam_type'] == 4
+        frames = read_frames(t.folder)
+        sent = [op for _, vehicle, direction, op in frames if direction == 'rx']
+        previews = sum(op == 17002 and direction == 'tx' for _, _, direction, op in frames)
+        assert previews and sent.count(6100) == sent.count(6101) == sent.count(2025) == 1
+        assert sent.index(6100) < sent.index(6101) < sent.index(2025)
+        return dict(map=job['map_id'], result=t.verify(), previews=previews, raw_downloads=downloads,
+                    rx=sent, raw_capable=True)
     except Exception:
         app.capture('failure')
         print(app.errors, page.locator('body').inner_text()[:800])
@@ -78,6 +90,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
     args = parser.parse_args()
+    if not __debug__:
+        parser.error('assertions required')
+    args.folder = args.folder.resolve()
     args.folder.mkdir(parents=True)
     with instance(args.folder, 'edge', 9) as trial, sync_playwright() as driver:
         with driver.chromium.launch(channel='msedge') as browser:

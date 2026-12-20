@@ -44,7 +44,8 @@
   }
   for(const b of all('[data-debug-action]')){
     const action=b.dataset.debugAction;
-    b.dataset.rk=['raise','lower'].includes(action)?action:'jog';
+    if(['raise','lower'].includes(action))b.dataset.rk=action;
+    else if(['forward','reverse','left','right'].includes(action))b.dataset.rk='jog';
   }
   for(const el of all('[name=linear_mps]'))el.max='0.10';
   for(const el of all('[name=angular_rad_s]')){el.max='0.05';el.value='0.05';}
@@ -53,8 +54,6 @@
   const scanMode=select(mapping.parentElement,'rk-scan-type','扫描方式');
   for(const [id,label] of [['','按设备配置'],['1','2D 离线'],['2','2D 实时'],['3','3D 离线'],['4','3D 实时']])
     scanMode.add(new Option(label,id));
-  const rawMaps=button(mapping.parentElement,'rawmaps','读取 3D 扫描文件');
-  const downloads=extra(mapping.parentElement,'div',{className:'rk-actions'});
   const mapTools=extra(mapping.parentElement,'div',{className:'rk-actions',hidden:true});
   const source=select(mapTools,'rk-source','车端地图');
   button(mapTools,'download','下载至地图库');
@@ -131,133 +130,14 @@
       log.textContent=data.events.filter(e=>e.vehicle===name).map(e=>[formatTime(e.at),e.event,e.detail].join('  ')).join('\n')||'暂无记录';
     }catch(e){log.textContent=e.message;}
   };
-  // Isolated optional equipment stays inside the existing debug console.
-  // Opening the panel, changing a selection or refreshing history never writes to a controller.
-  const eq=extra(document.createDocumentFragment(),'details',{className:'rk-details debug-card rk-equipment',id:'rk-equipment',hidden:true});
-  extra(eq,'summary',{},'虚拟车设备核验');
-  const eqActions=extra(eq,'div',{className:'rk-actions'});
-  const eqSelect=select(eqActions,'rk-equipment-choice','操作');
-  const eqRun=button(eqActions,'equipment_run','执行并核验','primary');
-  button(eqActions,'device_history','查看操作记录');
-  const eqForm=extra(eq,'div',{className:'rk-actions'});
-  const eqPoints=extra(eqForm,'label',{},'投影点，每行填写 x,y');
-  const points=extra(eqPoints,'textarea',{id:'rk-polygon',rows:3,cols:19});
-  points.value='-2,0\n2,0\n0,3';
-  const note=extra(eq,'p',{className:'debug-note'});
-  const eqResult=extra(eq,'output',{id:'rk-equipment-result',role:'status'});
-  const eqHistory=extra(eq,'div',{className:'rk-actions'});
-  const eqTicket=select(eqHistory,'rk-effect-ticket','原操作票');
-  button(eqHistory,'review_effect','只核对原操作');
-  eqHistory.hidden=true;
-  const receipt=extra(eq,'pre',{id:'rk-equipment-history',hidden:true});
-  let eqKey='', available=[];
-  const current=()=>available.find(r=>r[0]===eqSelect.value);
-  function configureEquipment(v) {
-    eq.hidden=!(data.simulated&&v.equipment_feedback);
-    if(eq.hidden){eq.remove();return;}
-    if(!eq.isConnected)session.after(eq);
-    const key=JSON.stringify([name,v.shape_target,v.operations]);
-    if(key===eqKey)return;
-    eqKey=key;
-    eqResult.textContent=receipt.textContent='';
-    receipt.hidden=eqHistory.hidden=true;
-    const fileName='pallet/local.pallet';
-    const target=v.shape_target;
-    available=[
-      ['projection','设置投影模板','projection',{type:'setPoints',fileName}],
-      ['battery-on','启动电池脚本','start_battery',{}],
-      ['battery-off','停止电池脚本','stop_battery',{}],
-      ['indicator-on','启动氛围灯脚本','start_indicator',{}],
-      ['indicator-off','停止氛围灯脚本','stop_indicator',{}],
-      ['shelf','加载标准货架','shelf',{object_path:'shelf/standard.shelf'}],
-      ['clear',target==='goods'?'清除货物轮廓':'清除货架描述','clear_shape',{object:target}],
-      ['record','开始采集','replay',{api_type:'record_start'}],
-      ['finish','结束采集','replay',{api_type:'record_end'}],
-      ['play','开始回放','replay',{api_type:'replay',filename:'fixture',timestamp:''}],
-      ['stop','停止回放','replay',{api_type:'replay_end'}],
-      ['start-tags','开始二维码建图','map_tags',{start:true}],
-      ['list-tags','读取二维码','tags',{index:0,num:32},true],
-      ['stop-tags','结束二维码建图','map_tags',{start:false}],
-      ['files','查看识别文件','recognize_file',{type:'getRecoFilesName',fileExtension:'pcd'},true],
-      ['recognize','用样本文件识别','recognize_file',
-        {type:'recoFromFile',filesName:['bin.pcd'],recoModelPath:fileName},true]
-    ].filter(r=>v.operations?.includes(r[2]));
-    eqSelect.replaceChildren(new Option('选择操作',''),...available.map(r=>new Option(r[1],r[0])));
+  // Delegate only to the original CAS controls. A stale or relabelled button
+  // must never become an arbitrary controller request via its data attributes.
+  const bindings=new Map();
+  function bind(b,op){
+    b.dataset.rk=op;
+    bindings.set(b,{op,action:b.dataset.debugAction});
   }
-  function paintEquipment(v,allow){
-    configureEquipment(v);
-    if(eq.hidden)return;
-    const selected=current();
-    const k=selected?.[0];
-    eqPoints.hidden=k!=='projection';
-    eqSelect.disabled=points.disabled=eqTicket.disabled=pending;
-    eqRun.textContent=selected?.[4]?'读取':'执行并核验';
-    note.textContent=!selected?'只操作当前本机虚拟车。查询操作记录不会重新发送指令。':
-      selected[4]?'只读查询，不授予执行许可。':
-      !allow?'请检查控制权、停稳、空载、扫描和在途任务状态。':
-      k==='clear'?'根据配置只清除一个对象。先核对本车及清除对象。':
-      k==='shelf'?'使用 shelf/standard.shelf。':
-      '确认后只发一次。结果不明确时查看原操作票，勿重新执行。';
-  }
-  eqSelect.onchange=()=>{if(data){eqResult.textContent='';paint();}};
-  async function equipmentAction(op) {
-    const vehicle=name;
-    const post=body=>request('/api/field/controller',{vehicle,...body});
-    function say(text,failed=false){
-      eqResult.textContent=text;
-      eqResult.classList.toggle('is-error',failed);
-      show(text,failed);
-    }
-    if(op==='device_history'){
-      const {records}=await post({op});
-      const phase={verified:'已核实',mismatch:'未核实',rejected:'已拒绝',unknown:'结果未知',
-        pending:'未决',awaiting_feedback:'待回读'};
-      receipt.textContent=records.map(r=>[phase[r.state]||r.state,r.api,r.feedback?.detail||'',r.ticket].join(' · ')).join('\n')||'暂无本车设备操作票';
-      receipt.hidden=false;
-      const unresolved=records.filter(r=>['mismatch','unknown','awaiting_feedback'].includes(r.state));
-      eqTicket.replaceChildren(...unresolved.map(r=>new Option(r.api+' · '+r.ticket,r.ticket)));
-      eqHistory.hidden=!unresolved.length;
-      say('最近 '+records.length+' 张独立观测操作票，历史记录不表示当前设备状态。');
-      return;
-    }
-    let ticket;
-    try{
-      let r;
-      if(op==='review_effect'){
-        ticket=eqTicket.value;
-        r=await post({op,ticket});
-      }else{
-        const [key,label,action,settings,query]=current();
-        const parameters={...settings};
-        const body={op:'device',action,parameters,map_id:data.active_map_id,revision:data.roster.revision};
-        if(key==='projection'){
-          parameters.points=points.value.trim().split(/\n/).map(s=>{
-            const parts=s.split(/[,，]/);
-            if(parts.length!==2||parts.some(p=>!p.trim()))throw new Error('每行填写一组有效坐标 x,y');
-            return {x:parts[0].trim(),y:parts[1].trim()};
-          });
-        }
-        if(!query){
-          if(!confirm('确认对本机虚拟车 '+vehicle+' 执行「'+label+'」？')){say('已取消，未发出指令');return;}
-          ticket=crypto.randomUUID();
-          Object.assign(body,{ticket,confirm:true});
-        }
-        r=await post(body);
-        if(query){
-          const page=r.tag_page;
-          say(page?'二维码 '+page.count+' 个 · '+page.map:
-            key==='files'?'当前文件 '+r.result.filesName.join('、'):
-            '已收到识别结果字段，不能据此确认取货。');
-          return;
-        }
-      }
-      const status=r.confirmed===true?'已核实':'未核实';
-      say(status+' · '+(r.feedback?.detail||current()?.[1]||r.action)+' · 操作票 '+ticket,r.confirmed!==true);
-    }catch(e){
-      say(e.message+(ticket?' · 操作票 '+ticket+'，请先查记录。':''),true);
-    }
-  }
-  const buttons=[...all('[data-rk]'), ...eq.querySelectorAll('[data-rk]')];
+  for(const b of all('button[data-rk]'))bind(b,b.dataset.rk);
   let name,alias,data,pending=false,revision=0,timer,playing=false,mapId,pointStart;
   const car=()=>data?.vehicles?.[name];
   const entry=()=>data?.roster.entries[name];
@@ -286,7 +166,7 @@
   function offline(reason='服务连接中断，操作已停用'){
     revision++;data=null;camera(false);
     projectScan(false);
-    for(const b of buttons)b.disabled=true;
+    for(const b of bindings.keys())b.disabled=true;
     status.textContent=reason;
     lockNote.textContent='控制权未确认';
     nav.textContent=power.textContent=mapping.textContent='等待更新';
@@ -313,9 +193,9 @@
     choices(station,data.stations,'自动定位');
     choices(cp,data.stations.filter(k=>data.point_types[k]==='ChargePoint'));
     choices(leave,data.stations.filter(k=>data.point_types[k]==='LocationMark'));
-    connect.dataset.rk=connected?'disconnect':'connect';
+    bind(connect,connected?'disconnect':'connect');
     connect.textContent=connected?'断开':'连接';
-    include.dataset.rk=r.enabled?'exclude':'include';
+    bind(include,r.enabled?'exclude':'include');
     include.textContent=r.enabled?'退出调度':'纳入调度';
     status.textContent=[name,v.online?'在线':connected?'等待推送':'已断开',r.enabled?'调度已启用':'未纳入调度',
       v.emergency||v.soft?'急停':v.blocked?'阻挡':v.online?(v.stopped?'已停稳':'运动中'):'',
@@ -326,7 +206,6 @@
     sync.hidden=!ownScan||!['starting','building'].includes(scan.state);
     scanMode.parentElement.hidden=!v.spatial_maps;
     scanMode.disabled=pending||!!scan.vehicle;
-    rawMaps.hidden=!(ownScan&&v.raw_scans&&scan.mode===4);
     verifyDevice.hidden=data.device_intent?.vehicle!==name;
     verifyObstacles.hidden=review?.vehicle!==name||!review.ticket;
     if(review?.ticket)status.textContent+=' · 动态障碍物待核对 '+review.vehicle+' / '+review.ticket;
@@ -334,10 +213,6 @@
     const stats=v.map_log?.session;
     if(ownScan&&stats?.received)mapping.textContent+=' · '+stats.protocol+' '+stats.received+' 帧，'+
       (scan.mode===4?stats.points3d+' 个三维点':stats.beams+' 束测距')+(stats.invalid?'，异常 '+stats.invalid+' 帧':'');
-    if(ownScan&&scan.ticket&&scan.next){
-      setMarkup(downloads,Array.from({length:scan.next},(_,i)=>'<a class="button" href="/api/field/scan-files/'+
-        encodeURIComponent(scan.ticket)+'/'+i+'">扫描文件 '+(i+1)+'</a>').join(''));
-    }
     camera(Boolean(own&&data.preview&&active&&[1,2].includes(v.scan)));
     projectScan(own&&active&&scan.mode===4,stats);
     const has=key=>Boolean(v.features?.includes(key));
@@ -365,27 +240,20 @@
       debugMetric('debug-position-'+key,reading?.[attr]);
     $('debug-position-frame').textContent='控制器 '+name+' · '+(v.map||'无已载地图');
     $('debug-position-stream-status').textContent=v.online?'控制器推送在线 · HTTP 刷新':'未收到有效推送';
-    const canCheck=writable&&own&&v.stopped&&has('maintenance')&&!v.charging&&!v.attached&&
-      !scan.vehicle&&!review?.ticket&&!data.fork_request?.vehicle&&!data.device_intent?.ticket&&
-      v.fork?.fork_pressure_actual===0&&!data.tasks.some(j=>!['succeeded','cancelled','failed','rejected'].includes(j.state));
-    paintEquipment(v,canCheck);
-    for(const b of buttons){
-      const op=b.dataset.rk;
+    for(const [b,binding] of bindings){
+      const {op}=binding;
       let ok=writable&&own;
       if(['connect','disconnect','exclude','include'].includes(op)){
         ok=writable&&!scan.vehicle&&({connect:!connected,disconnect:connected&&!r.enabled&&!own,
           exclude:connected&&r.enabled,include:motionAllowed&&map&&!r.enabled})[op];
       }else if(['status','verify','maps','download'].includes(op)){
         ok=connected&&(op==='status'||v.online)&&(op!=='download'||source.value);
-      }else if(op==='equipment_run')ok=!eq.hidden&&!!current()&&(current()[4]?v.online:canCheck);
-      else if(op==='device_history')ok=!eq.hidden;
-      else if(op==='review_effect')ok=!eq.hidden&&!eqHistory.hidden&&!!eqTicket.value&&ok&&v.stopped;
-      else if(op==='diagnose')ok=v.online&&!diagnosis.hidden;
+      }else if(op==='diagnose')ok=v.online&&!diagnosis.hidden;
       else if(op==='clear_errors')ok=ok&&v.stopped&&v.errors?.length&&!clearErrors.hidden;
       else if(op==='acquire')ok=writable&&v.online&&!own&&!v.owner;
       else if(op==='verify_obstacles')ok=ok&&!verifyObstacles.hidden&&v.stopped&&map===review.map_id&&has('maintenance');
       else if(op==='scan')ok=ok&&!scan.vehicle;
-      else if(op==='rawmaps')ok=ok&&!rawMaps.hidden&&['scanning','building'].includes(scan.state);
+      else if(op==='scan_sync')ok=ok&&!sync.hidden;
       else if(op==='verify_device')ok=ok&&!verifyDevice.hidden&&v.stopped&&
         v.station===data.device_intent.target&&
         (data.device_intent.action!=='single_test'||[0,4].includes(v.navigation));
@@ -399,9 +267,11 @@
       else if(['translate','rotate','arc','cancel_debug'].includes(op))
         ok=motionAllowed&&(op==='cancel_debug'||debugEmpty)&&has('manual_motion')&&!scan.vehicle&&Object.keys(data.vehicles).length===1;
       else if(op==='soft_reset')ok=ok&&has('reset');
+      else if(!['release','stop','soft_stop','fork_stop'].includes(op))ok=false;
       if(restricted&&['scan','jog','translate','rotate','arc'].includes(op))ok=false;
       if(review?.ticket&&!['stop','fork_stop','soft_stop','status','verify','verify_obstacles','diagnose','maps','acquire'].includes(op))ok=false;
-      b.disabled=pending||!ok;
+      binding.enabled=Boolean(!pending&&ok);
+      b.disabled=!binding.enabled;
     }
   }
 
@@ -438,22 +308,21 @@
     if(op==='fork')args.height=number(height);
     if(op==='soft_reset')args.confirm=true;
     if(op==='scan'&&car().spatial_maps&&scanMode.value)args.slam_type=Number(scanMode.value);
-    if(op==='rawmaps')args.ticket=data.scan.ticket;
     if(op==='verify_device')args.ticket=data.device_intent.ticket;
     if(op==='download')args.name=source.value;
     return args;
   }
   root.addEventListener('click',async event=>{
     const b=event.target.closest('[data-rk]');
-    if(!b||!data||pending||b.disabled)return;
-    const op=b.dataset.rk;
+    const binding=bindings.get(b);
+    if(!binding?.enabled||!data||pending||b.disabled||b.hidden)return;
+    const {op,action}=binding;
+    if(b.dataset.rk!==op||b.dataset.debugAction!==action)return;
     if(['release','disconnect','include','scan','soft_reset','fork','raise','lower','locate','locate_xy',
       'charge','stop_charge'].includes(op)&&!confirm('确认对 '+alias+'（'+name+'）执行「'+b.textContent+'」？'))return;
     pending=true;revision++;paint();show('等待控制器反馈…');
     try{
-      if(['equipment_run','device_history','review_effect'].includes(op)){
-        await equipmentAction(op);
-      }else if(op==='diagnose'){
+      if(op==='diagnose'){
         const reports={};
         for(const action of ['runtime','areas','ownership_history','brake','power_summary']){
           if(!car().operations?.includes(action))continue;
@@ -487,10 +356,9 @@
       }else{
         const r=await request('/api/field/controller',parameters(b,op));
         if(op==='maps'){choices(source,r.maps||[]);mapTools.hidden=!source.value;}
-        if(op==='scan')setMarkup(downloads,'');
         const notes={acquire:'已核实本服务持有控制权',release:'已确认控制权释放',scan:'控制器正在扫图',
           finish:'等待建图结果',result:'地图已存为草稿 #'+r.id+(r.representation?' · '+r.representation:''),
-          rawmaps:r.detail,verify_device:r.confirmed?'已核对调试终态与空载停靠':'未核实调试结果',
+          verify_device:r.confirmed?'已核对调试终态与空载停靠':'未核实调试结果',
           maps:'控制器地图 '+(r.maps||[]).length+' 张',download:'已保存地图 #'+r.id,
           jog:'限时点动请求已发送',stop:r.confirmed?'已确认停止点动并停稳':'尚未核实点动停止',
           soft_stop:r.confirmed?'已确认软急停和停稳':'软急停或停稳未核实，请立即现场核对',

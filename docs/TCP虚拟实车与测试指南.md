@@ -142,7 +142,9 @@ testroot=$(mktemp -d "$PWD/runtime/accept-XXXXXX")
 | 报文及缺失能力 | `python3 -B tools/robokit_protocol_trial.py "$testroot/protocol"` | 观察 current、legacy、对应负例，核对帧头、序号、原始请求和实际应答、推送、拒绝和设备状态。用 1509 区分已标定和未标定的设备。1668 分别读原图、识别区域及充电位识别图，按 11668 的二进制内容核对。另查 `shape-profiles/results.json`，两组对象一致且回读已核实，四组对象冲突或未声明时没有 4356 帧或票据 |
 | 普通继电器 | 同上，核对 `relay-profiles/results.json`、各组的 `http.jsonl`、`packets.jsonl`、`effects.jsonl` 及库中原票据 | 虚拟控制器默认省略可选的 `electric`。`--relay-feedback reported` 与额外加 `--omit electric` 两组都能用 1012 核实开关。仅应答、卡滞、数字冒充布尔和推送冲突四组均不得报已核实。一个票据只有一次 6003 写入。充电继电器和急停分开验证 |
 | 设备执行反馈 | `python3 -B tools/robokit_equipment_trial.py "$testroot/effects"`。查原结果可加 `--review`，不启动服务 | 两种独立清除配置、仅应答未执行、应答丢失、缺少观测和错应答号。核对车端观测、实际帧、原票据及独立设备记录。常规调度不启用声音协议 |
-| 原调试页面 | Windows 上以装有 Playwright 的 Python 执行 `python -B tools/robokit_equipment_browser.py runtime/equipment-ui-01` | 启动完整隔离服务，打开原 CAS，核实历史操作票与原库重启。每个目录只用一次 |
+| 原调试页面 | Windows 上以装有 Playwright 的 Python 执行 `python -B tools/robokit_equipment_browser.py runtime/equipment-ui-01` | 普通、货架、货物三种隔离配置均无设备核验及原始文件入口。核对陈旧按钮、错配动作不会发请求，再对照当前车辆、HTTP 请求和 TCP 实际收帧 |
+| 三维扫图 | `python -B tools/robokit_maplog_browser.py runtime/maplog-ui-01` | 配置可取件的虚拟车，验证实时预览、建图、地图导入导出与到站。CAS 不发原始扫描读取请求，不提供文件下载链接 |
+| 车辆与调度操作 | `python -B tools/robokit_vehicles_browser.py runtime/vehicles-ui-01`、`python -B tools/robokit_operator_browser.py runtime/actions-ui-01 --actions`、`python -B tools/robokit_operator_browser.py runtime/operator-ui-01`、`python -B tools/robokit_orders_browser.py runtime/orders-ui-01 --cases queue policy charging transfer reroute` | 分别使用新目录。核对车辆档案与切车、运动与停止、授权与恢复、充电、双车交接、改派和策略变更。结合任务终态及收发记录判读预期拒绝与主动取消 |
 | 具名动态障碍物 | `python3 -B tools/robokit_obstacle_trial.py "$testroot/obstacles"` | 7 组独立库，含车体坐标变换、地图矩形、双端重启、跨车改道、外部新增及具名解除，Windows 可加 `--edge` |
 | 服务器未授权或只读 | `python3 -B tools/robokit_permission_trial.py "$testroot/permissions"` | 对比 no-capability 和 read-only。配置拒绝，目标请求未发送，无写入记录或执行动作 |
 | 服务器允许但设备未安装 | `python3 -B tools/robokit_absent_trial.py "$testroot/absent"` | 观察 read、write、legacy 的 checks.json，核对控制器明确拒绝和服务存储状态。控制器仅在 TCP 写入成功后记录该帧。用写入前的 `tx_begin_ns` 核对所属请求窗口，保留写完后记日志的 `time_ns`，后者可晚于 HTTP 返回。旧记录仅有后者。两者均不替代服务器派单的实际输出时间 |
