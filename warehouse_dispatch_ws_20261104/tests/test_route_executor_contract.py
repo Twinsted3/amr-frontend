@@ -14,14 +14,16 @@ sys.path.insert(0, str(ROOT/'src/warehouse_sim'))
 from warehouse_sim.route_graph import RouteError, RouteGraph, occupied_cells
 from warehouse_sim.navigation_recovery import remaining_route
 from warehouse_sim.cycle_recovery import CycleMove
-from warehouse_sim.traffic_policy import STOP_FOOTPRINT_RADIUS, STOP_TOLERANCE, TrafficStops, next_segment, traffic_order, wait_cycles
+from warehouse_sim.traffic_policy import (STOP_FOOTPRINT_RADIUS, STOP_TOLERANCE, TrafficStops, next_segment,
+                                          passage_blockers, traffic_order, wait_cycles)
 
 tree = ast.parse((ROOT/'src/warehouse_sim/warehouse_sim/route_dispatcher.py').read_text(encoding='utf8'))
 definition = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'RouteDispatcher')
 namespace = dict(Node=object, math=math, time=__import__('time'), json=json,
                  String=NS,
                  RouteError=RouteError, occupied_cells=occupied_cells,
-                 next_segment=next_segment, traffic_order=traffic_order, wait_cycles=wait_cycles,
+                 next_segment=next_segment, passage_blockers=passage_blockers,
+                 traffic_order=traffic_order, wait_cycles=wait_cycles,
                  STOP_FOOTPRINT_RADIUS=STOP_FOOTPRINT_RADIUS, STOP_TOLERANCE=STOP_TOLERANCE,
                  remaining_route=remaining_route, FollowPath=NS(Result=NS(TF_ERROR=102)),
                  GoalStatus=NS(STATUS_SUCCEEDED=4,STATUS_CANCELED=5,STATUS_ABORTED=6))
@@ -33,6 +35,7 @@ class CallbackTests(unittest.TestCase):
     def setUp(self):
         self.node = RouteDispatcher.__new__(RouteDispatcher)
         n = self.node
+        n.workcell_holds = {}
         n.graph = RouteGraph(ROOT/'src/warehouse_sim/maps/warehouse.smap')
         n.traffic_stops = TrafficStops.load(n.graph.stations)
         n.active, n.failed, n.pending = {}, {}, []

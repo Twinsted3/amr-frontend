@@ -1,6 +1,7 @@
 """Run the laptop console using Python's standard library."""
 
 import argparse
+import sys
 import errno
 import json
 import os
@@ -33,7 +34,8 @@ MAP_CAPABILITIES = {'archive': True, 'versioned_save': True}
 PORTS = {'field': 8081, 'sim': 8082}
 DB_IDS = {'field': 0x414D5201, 'sim': 0x414D5202, 'lightweight': 0x414D5203,
           'field-fixture': 0x414D5204, 'field-gazebo': 0x414D5205, 'field-shadow': 0x414D5206,
-          'field-site': 0x414D5207, 'sim-jog': 0x414D5208}
+          'field-site': 0x414D5207, 'sim-jog': 0x414D5208, 'field-candidate': 0x414D5209,
+          'candidate-ledger': 0x414D520A}
 FIELD_DOMAINS = {'fixture': '68', 'gazebo': '69'}
 TASK_RECORDS_PATH = '/api/field/task-records'
 TASK_RECORD_PATH = re.compile(rf'{TASK_RECORDS_PATH}/({UUID})(/archive)?')
@@ -132,6 +134,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.server.fleet is None and simulation_route(path):
                 self.reply({'error': '接口不存在'}, 404)
+                return
+            if path == '/api/field/fleet' and getattr(self.server, 'candidate', None):
+                self.reply(self.server.candidate.snapshot())
                 return
             cas_task = CAS_TASK.fullmatch(path)
             if cas_task and not cas_task[3]:
@@ -249,6 +254,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({'error': '接口不存在'}, 404)
                 return
             page, record_id = find_page('/' if path == '/index.html' else path.rstrip('/') or '/', self.server.mode)
+            if path == '/tasks/fleet' and getattr(self.server, 'candidate', None):
+                page = ('candidate-fleet', 'tasks', '车队任务', '本机 ROS 2 虚拟车端联测')
             try:
                 with dispatch.lock:
                     if page[0] == 'map-detail':
@@ -299,6 +306,18 @@ class Handler(BaseHTTPRequestHandler):
             if debug:
                 status, result = self.server.vehicles.debug_control(int(debug[1]), body)
                 self.reply(result, status)
+                return
+            if path == '/api/field/fleet/tasks' and getattr(self.server, 'candidate', None):
+                try:
+                    result = self.server.candidate.request(body, received_ns)
+                    bridge = getattr(self.server,'candidate_bridge',None)
+                    if bridge:
+                        bridge.business_changed(result)
+                    self.reply(result)
+                except (KeyError, TypeError, AttributeError) as error:
+                    raise ValueError('任务缺少有效字段') from error
+                except RuntimeError as error:
+                    self.reply({'error': str(error)}, 503)
                 return
             cas_task = CAS_TASK.fullmatch(path)
             if cas_task:
@@ -436,6 +455,7 @@ def main():
     parser.add_argument('--field-ros', choices=(*FIELD_DOMAINS, 'shadow'),
                         help='启用隔离执行或只读 ROS 2 联调')
     parser.add_argument('--field-endpoints', type=Path, help='ROS 2 话题、动作和服务名 JSON 文件')
+    parser.add_argument('--candidate-fleet', type=Path, help='正式调度服务，使用独立本机 ROS 2 候选车端配置')
     parser.add_argument('--field-site-config', type=Path, help='现场单车适配器部署配置 JSON 文件')
     parser.add_argument('--field-warehouse', help='现场地图库的新图归属，仅用于后端部署')
     parser.add_argument('--field-vehicle', default='agv01', help='ROS 2 车辆展示编号')
@@ -450,6 +470,7 @@ def main():
     parser.add_argument('--ros-status-target', nargs=2, action='append', metavar=('VEHICLE_ID', 'LOCAL_PORT'),
                         default=[], help='仅接收该车号的 ROS 2 车况，可重复指定')
     parser.add_argument('--gazebo-url', help='已运行的 ROS/Gazebo 调度接口，例如 http://127.0.0.1:8866')
+    parser.add_argument('--workcell-demo', type=Path, help='仅轻量隔离测试使用的工位场景 JSON')
     parser.add_argument('--lightweight', action='store_true', help='启用控制台内置轻量仿真执行端')
     parser.add_argument('--resume-sim', action='store_true', help='从一致的轻量仿真检查点接续')
     parser.add_argument('--shared-vehicles', type=int, choices=(10, 100), help='启用共享路网的规模场景')
@@ -457,6 +478,9 @@ def main():
     parser.add_argument('--fleet-replay', type=Path, help='载入百台联测实际记录以供网页回放')
     parser.add_argument('--open-browser', action='store_true', help='启动后打开控制台')
     args = parser.parse_args()
+    if args.candidate_fleet and (args.mode != 'field' or args.field_site_config or args.field_ros
+                                 or args.debug_target or args.ros_status_target or args.vehicle_address_binding):
+        parser.error('候选车队使用独立 field 配置和本机 ROS 2 域')
     if args.debug_target and (args.mode != 'field' or args.field_ros or args.field_site_config):
         parser.error('--debug-target 需单独运行实车手动调试，不能与 --field-ros 或 --field-site-config 同时启用')
     if args.sim_debug_target and (args.mode != 'sim' or args.gazebo_url or args.lightweight or args.fleet_replay):
@@ -493,6 +517,8 @@ def main():
             parser.error(f'无法读取 ROS 2 接口配置：{error}')
     if args.mode == 'field' and args.gazebo_url is not None:
         parser.error('实车部署不接受仿真服务地址，请明确选择 --mode sim')
+    if args.workcell_demo and (not args.lightweight or args.shared_vehicles):
+        parser.error('--workcell-demo 仅用于独立轻量场景')
     if args.lightweight and (args.mode != 'sim' or args.gazebo_url is not None):
         parser.error('--lightweight 需搭配 --mode sim 且独立于 Gazebo')
     if (args.shared_vehicles or args.resume_sim) and not args.lightweight:
@@ -539,7 +565,7 @@ def main():
             address_bindings[key] = identity
         except ValueError as error:
             parser.error(f'--vehicle-address-binding 无效：{error}')
-    profile = ('field-site' if args.field_site_config else f'field-{args.field_ros}' if args.field_ros
+    profile = ('field-candidate' if args.candidate_fleet else 'field-site' if args.field_site_config else f'field-{args.field_ros}' if args.field_ros
                else 'lightweight' if args.lightweight else 'sim-jog' if sim_debug_targets else args.mode)
     default_file = (f'forklift-cross-100-{args.fleet_benchmark_seed}.sqlite3' if args.fleet_benchmark_seed is not None
                     else f'shared-{args.shared_vehicles}.sqlite3' if args.shared_vehicles else 'console.sqlite3')
@@ -573,7 +599,7 @@ def main():
                 simulation_db = db_path.with_suffix('.execution.sqlite3') if args.resume_sim else None
                 server.fleet = LightweightFleet(server.dispatch, db_path.parent / 'sessions',
                                                args.shared_vehicles, resume_db=simulation_db,
-                                               benchmark_seed=args.fleet_benchmark_seed)
+                                               benchmark_seed=args.fleet_benchmark_seed, workcell_demo=args.workcell_demo)
             else:
                 server.fleet = Fleet(args.gazebo_url, server.dispatch)
             server.telemetry = Telemetry(SAMPLE_DIR, identity_prefix=SAMPLE_PREFIX)
@@ -586,7 +612,22 @@ def main():
             server.fleet = server.telemetry = None
             server.vehicles = FieldVehicles(server.dispatch, debug_targets, ros_status_targets,
                                              address_bindings=address_bindings)
-            if args.field_site_config:
+            if args.candidate_fleet:
+                sys.path.insert(0, str(ROOT.parent / 'warehouse_dispatch_ws_20261104/src/warehouse_sim'))
+                sys.path.insert(0, str(ROOT.parent))
+                from warehouse_sim.candidate_ros import CandidateBridge, isolated_domain
+                from warehouse_sim.fleet_execution import FleetExecution
+
+                isolated_domain()
+                ledger = db_path.with_name(db_path.name + '.ledger')
+                claim_database(ledger, 'candidate-ledger')
+                server.candidate = FleetExecution(args.candidate_fleet, ledger)
+                try:
+                    server.candidate_bridge = CandidateBridge(server.candidate)
+                except Exception:
+                    server.candidate.close()
+                    raise
+            elif args.field_site_config:
                 from field.site_execution import load_site_config
                 from field.site_operations import SiteOperations
 
@@ -613,7 +654,7 @@ def main():
             site_lock.close()
         server.server_close()
         parser.error(str(error))
-    entry = 'fleet/replay' if replay else 'fleet' if server.fleet else ''
+    entry = 'tasks/fleet' if args.candidate_fleet else 'fleet/replay' if replay else 'fleet' if server.fleet else ''
     url = f'http://127.0.0.1:{server.server_port}/{entry}'
     print(f'AMR 控制台 {url}  mode={args.mode}  PID={os.getpid()}  数据库={db_path}', flush=True)
     if args.open_browser:
@@ -623,6 +664,9 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if getattr(server, 'candidate', None):
+            server.candidate_bridge.close()
+            server.candidate.close()
         if server.telemetry:
             server.telemetry.stop.set()
         if getattr(server.fleet, 'lightweight', False):

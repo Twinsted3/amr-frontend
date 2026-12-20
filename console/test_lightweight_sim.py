@@ -69,6 +69,18 @@ class LightweightConsoleTest(unittest.TestCase):
             'session': state['session'], 'connection': state['connection'], 'request': request,
         })
 
+    def test_vehicle_feedback_follows_simulator_clock_and_outages(self):
+        engine = self.server.fleet.execution
+        def fresh():
+            return self.call('/api/fleet/state')[1]['state']['robots']['SIM-001']['feedback_fresh']
+
+        self.assertTrue(fresh())
+        engine.feedback_unavailable.add('SIM-001')
+        self.assertFalse(fresh())
+        engine.feedback_unavailable.clear()
+        engine.tick += engine.fleet.freshness + 1
+        self.assertFalse(fresh())
+
     def test_rolling_batch_returns_durable_bookings_without_moving(self):
         self.assertEqual(self.fleet_request({'operation': 'set_rolling_admission', 'enabled': True})[0], 200)
         status, receipt = self.fleet_request({'operation': 'submit_batch', 'tasks': [

@@ -21,7 +21,7 @@ def generate_launch_description():
     root = Path(fixture['dispatch_smap']).parent
     demo = os.path.join(get_package_share_directory('warehouse_sim'), 'launch', 'demo.launch.py')
     robots = LaunchConfiguration('robots')
-    return LaunchDescription([
+    actions = [
         DeclareLaunchArgument('robots', default_value='1', choices=['1', '2']),
         DeclareLaunchArgument('gui', default_value='false'),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(demo), launch_arguments={
@@ -32,4 +32,11 @@ def generate_launch_description():
             'robots': ParameterValue(robots, value_type=int), 'database': str(root / 'actions.sqlite3'),
             'use_sim_time': True,
         }]),
-    ])
+    ]
+    if fixture.get('ordinary_transport'):
+        actions.append(Node(package='warehouse_sim', executable='fleet_scheduler', output='screen', parameters=[{
+            'robots': ParameterValue(robots, value_type=int), 'smap_path': fixture['dispatch_smap'],
+            'evidence_dir': str(root / 'events'), 'durable_db': str(root / 'dispatch.sqlite3'),
+            'demo_controls': True, 'feedback_handling': True, 'use_sim_time': True,
+        }]))
+    return LaunchDescription(actions)

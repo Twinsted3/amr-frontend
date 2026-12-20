@@ -134,6 +134,23 @@ class WorkloadChargingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare_charge_runs(baseline, {**optimized, 'measured_ticks': 2})
 
+    def test_metrics_pair_departure_with_previous_holder(self):
+        fleet = Fleet(self.small_graph, ['r'])
+        fleet.update('r','CP_06',.15,0.)
+        engine = SimpleNamespace(fleet=fleet,tick=0,soc={'r':.15},feedback_unavailable=set())
+        metrics = configure_charge_benchmark(engine,optimized=True,initial_soc={},station_groups={})
+        job = fleet.queue_autocharge('r','CP_06',0.)
+        job.state = 'DONE'
+        metrics.events[0].update(bay='CP_06',job=job.id)
+        fleet.chargers['CP_06'] = 'following'
+        engine.tick = 1
+        metrics.observe(engine)
+        self.assertNotIn('release_tick',metrics.events[0])
+        fleet.update('r','LM_DOCK_06',.8,2.)
+        engine.tick = 2
+        metrics.observe(engine)
+        self.assertEqual(metrics.events[0]['release_tick'],2)
+
     def test_released_vehicle_occupying_berth_is_available_for_business(self):
         fleet = Fleet(self.small_graph, ['r'])
         fleet.update('r', 'CP_06', .8, 0.)

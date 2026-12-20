@@ -23,4 +23,5 @@ PAGE_SCRIPTS = dict.fromkeys(
     ('field-tasks', 'maps', 'field-ros-debug', 'overview'),
     'field.js',
 )
+PAGE_SCRIPTS['candidate-fleet'] = 'candidate-fleet.js'
 PAGE_SCRIPTS['cas-tasks'] = 'cas-tasks.js'

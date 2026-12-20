@@ -52,7 +52,9 @@ class ExecutionStore:
                 self.db.execute('INSERT INTO metadata VALUES(?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body', (key, json.dumps(value, allow_nan=False)))
             self.db.execute('COMMIT')
         except BaseException:
-            self.db.execute('ROLLBACK'); raise
+            if self.db.in_transaction:
+                self.db.execute('ROLLBACK')
+            raise
 
     def metadata(self, key, default=None):
         row = self.db.execute('SELECT body FROM metadata WHERE key=?', (key,)).fetchone()

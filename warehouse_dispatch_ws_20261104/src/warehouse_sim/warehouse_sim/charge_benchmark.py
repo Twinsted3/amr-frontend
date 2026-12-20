@@ -43,6 +43,7 @@ def configure_charge_benchmark(execution, *, optimized, initial_soc, station_gro
     fleet.release_soc = NOMINAL_PACK['documented_soc_end']
     execution.soc.update(initial_soc)
     execution.modeled_tick_seconds = tick_seconds
+    fleet.plan_seconds_per_unit = tick_seconds
     execution.charge_gain_per_tick = {name: fleet.charger_rate(name) * tick_seconds for name in profiles}
     return FleetChargeMetrics(execution, tick_seconds=tick_seconds)
 
@@ -60,6 +61,15 @@ class FleetChargeMetrics:
         self.received_soc = 0.
         self.chargers_seen = set()
         self.post_charge_berth_ticks = 0
+        self.events, self.active = [], {}
+        for name,soc in self.initial_soc.items():
+            if soc < execution.fleet.low_soc:
+                self.open(name, self.start_tick, 'initial_low')
+
+    def open(self, name,tick,trigger):
+        e = dict(robot=name, demand_tick=tick, trigger=trigger, phases={})
+        self.events.append(e)
+        self.active[name] = e
 
     def observe(self, execution):
         if execution.tick != self.last_tick + 1 or execution.soc.keys() != self.initial_soc.keys():
@@ -91,8 +101,30 @@ class FleetChargeMetrics:
                 state = 'waiting'
             else:
                 continue
+            if name not in self.active and state != 'clearance':
+                self.open(name,execution.tick,job.charge_trigger if job and job.kind=='charge' else 'waiting')
+            if name in self.active:
+                event = self.active[name]
+                event['phases'][state] = event['phases'].get(state,0) + 1
+                if job and job.kind=='charge':
+                    event.update(bay=job.goals[0],job=job.id)
             counts[state] += 1
             self.vehicle_totals[name] += 1
+        for name,event in list(self.active.items()):
+            increase = execution.soc[name]-self.last_soc[name]
+            if increase>1e-10:
+                event.setdefault('first_gain_tick',execution.tick)
+                event['received_soc'] = event.get('received_soc',0.)+increase
+            # The next reservation can already own this bay. Pair departure with
+            # the old vehicle, never with a global instant of an unreserved bay.
+            if ('bay' in event and fleet.chargers.get(event['bay']) != name
+                    and name not in execution.feedback_unavailable
+                    and fleet.robots[name].station not in (None,event['bay'])
+                    and event['bay'] not in fleet.charger_occupancy.get(name,())):
+                j = fleet.jobs.get(event.get('job'))
+                if j and j.state == 'DONE':
+                    event['release_tick']=execution.tick
+                    del self.active[name]
         self.counts.update(counts)
         for state, count in counts.items():
             self.peaks[state] = max(self.peaks[state], count)
@@ -113,6 +145,12 @@ class FleetChargeMetrics:
             'fleet_size': len(self.initial_soc), 'measured_ticks': self.last_tick - self.start_tick,
             'tick_seconds': self.tick_seconds, 'battery_profile': dict(NOMINAL_PACK),
             'modeled_charge_soc_per_bay_tick': self.bays,
+            'events':self.events, 'final_soc_by_vehicle':dict(execution.soc),
+            'departure_pending':sum('release_tick' not in x for x in self.events),
+            'first_gain_pending':sum('first_gain_tick' not in x for x in self.events),
+            'mean_wait_lower_bound_s':(self.tick_seconds*sum(
+                x.get('first_gain_tick',execution.tick)-x['demand_tick'] for x in self.events)/len(self.events)
+                if self.events else None),
             'initial_soc_by_vehicle': self.initial_soc, 'initial_soc_mean': initial_mean,
             'final_soc_mean': final_mean, 'final_soc_min': min(execution.soc.values()),
             'final_below_low_soc': sum(soc < fleet.low_soc for soc in execution.soc.values()),

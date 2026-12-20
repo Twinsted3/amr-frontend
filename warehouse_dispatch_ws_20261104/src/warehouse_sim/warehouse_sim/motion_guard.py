@@ -4,25 +4,39 @@ This process uses wall time, including while /clock is paused. It is a simulatio
 watchdog, not a replacement for a physical emergency stop.
 """
 import json
+import math
 import time
 import rclpy
 from rclpy.node import Node
 from rclpy.clock import Clock, ClockType
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
+from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import String
 from warehouse_sim.domain_owner import DomainOwner
+from warehouse_sim.ap13_scene import selected_scene
+from warehouse_sim.route_graph import FORKLIFT_MODEL, forklift_footprint
 
 
 class MotionGuard(Node):
     def __init__(self):
         super().__init__('motion_guard')
         self.declare_parameter('robots', 4)
+        self.turn_radius = None
+        if (selected_scene() or {}).get('turns'):
+            # Margin for independent acceleration limits of simulated drive wheels.
+            self.turn_radius = forklift_footprint(FORKLIFT_MODEL).minimum_radius_m + .4
         self.owner=DomainOwner('motion_guard')
         self.names = [f'agv{i:02d}' for i in range(1, int(self.get_parameter('robots').value)+1)]
         self.allowed, self.lease_at, self.commands = set(), -1e30, {}
         self.pubs = {n:self.create_publisher(Twist, f'/{n}/cmd_vel', 1) for n in self.names}
         self.create_subscription(String, '/warehouse/motion_lease', self.lease, 10)
         self.subs = [self.create_subscription(Twist, f'/{n}/cmd_vel_nav', lambda m,n=n:self.command(n,m), 1) for n in self.names]
+        if self.turn_radius:
+            self.speed = {}
+            self.subs.extend(self.create_subscription(
+                Odometry, f'/{n}/odom', lambda m,n=n:self.observe_speed(n,m), qos_profile_sensor_data
+            ) for n in self.names)
         self.create_timer(.05, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def lease(self, msg):
@@ -33,7 +47,18 @@ class MotionGuard(Node):
         except (ValueError, KeyError, TypeError):
             self.allowed = set()
 
+    def observe_speed(self, name, msg):
+        self.speed[name] = time.monotonic(), msg.twist.twist.linear.x
+
     def command(self, name, msg):
+        if self.turn_radius:
+            at, measured = self.speed.get(name, (-1e30, 0.))
+            if time.monotonic() - at > .5 or not all(map(math.isfinite, (measured, msg.linear.x, msg.angular.z))):
+                msg = Twist()
+            # On startup the axle accelerates more slowly than the yaw controller.
+            # Bound curvature by actual as well as requested speed, including reversals.
+            limit = min(abs(msg.linear.x), abs(measured)) / self.turn_radius if msg.linear.x * measured > 0 else 0.
+            msg.angular.z = max(-limit, min(limit, msg.angular.z))
         self.commands[name] = (time.monotonic(), msg)
 
     def tick(self):

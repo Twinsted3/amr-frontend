@@ -390,6 +390,7 @@ function updateProperties() {
   $("#pathProperties").classList.toggle("hidden",!c);
   $("#stationGateway").checked=!!p?.navigationGateway;
   $("#selectionType").textContent=p?"站点":c?"路径":"未选择";
+  if (p) loadWorkcell(p);
   if (p) { $("#stationName").value=p.instanceName; $("#stationClass").value=p.className; $("#stationX").value=p.pos.x; $("#stationY").value=p.pos.y; $("#stationHeading").value=((p.dir||0)*180/Math.PI).toFixed(1); $("#stationIgnoreDir").checked=!!p.ignoreDir; }
   if (c) { const reverse=pathPair(c); $("#pathStart").value=c.startPos.instanceName; $("#pathEnd").value=c.endPos.instanceName; $("#pathDirection").value=reverse?"both":"forward"; $("#pathClass").value=c.className||"DegenerateBezier"; }
 }
@@ -401,6 +402,11 @@ function updateStation(field) {
     const old=p.instanceName, next=$("#stationName").value.trim();
     if (!next || (next!==old&&station(next))) { showToast("站点名称不能为空且不能重复",true); updateProperties(); undoStack.pop(); return; }
     p.instanceName=next; selection.name=next;
+    for (const point of points()) {
+      for (const key of ["maneuver","ingress","egress"]) {
+        if (point.workcell?.[key]) point.workcell[key] = point.workcell[key].map(n => n===old ? next : n);
+      }
+    }
     for (const c of curves()) { if(c.startPos.instanceName===old)c.startPos.instanceName=next;if(c.endPos.instanceName===old)c.endPos.instanceName=next;c.instanceName=`${c.startPos.instanceName}-${c.endPos.instanceName}`; }
   } else if (field==="class") p.className=$("#stationClass").value;
   else if (field==="gateway") p.navigationGateway=$("#stationGateway").checked;
@@ -474,7 +480,14 @@ async function save(use = false) {
   if (buttons[0].disabled) return;
   const name = window.prompt("请输入新地图名称", `${map.header.mapName}-新版`)?.trim();
   if (!name) return;
-  const document = {...map, header: {...map.header, mapName: name}};
+  const document = clone(map);
+  document.header.mapName = name;
+  if (points().some(p => p.workcell)) {
+    document.header.version = String(Date.now());
+    for (const point of document.advancedPointList) {
+      if (point.workcell) point.workcell.map_version = document.header.version;
+    }
+  }
   const pendingContent = JSON.stringify(map);
   buttons.forEach(button => button.disabled = true);
   $("#saveState").textContent = "正在保存…";
@@ -486,6 +499,7 @@ async function save(use = false) {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "保存失败");
     const changedWhileSaving = JSON.stringify(map) !== pendingContent;
+    if (!changedWhileSaving) map = document;
     map.header.mapName = result.name;
     editorMapId = result.id;
     const recordLabel = mapRecordLabel(result.id, result.version);
@@ -515,7 +529,7 @@ function download() { const blob=new Blob([JSON.stringify(map,null,2)+"\n"],{typ
 canvas.addEventListener("pointerdown",beginDrag);canvas.addEventListener("pointermove",moveDrag);canvas.addEventListener("pointerup",endDrag);canvas.addEventListener("pointercancel",endDrag);canvas.addEventListener("contextmenu",e=>e.preventDefault());
 canvas.addEventListener("wheel",event=>{event.preventDefault();const rect=canvas.getBoundingClientRect(),x=event.clientX-rect.left,y=event.clientY-rect.top,before=world(x,y),factor=Math.exp(-event.deltaY*.001);view.scale=Math.max(4,Math.min(500,view.scale*factor));view.x=x-before.x*view.scale;view.y=y+before.y*view.scale;draw();},{passive:false});
 window.addEventListener("resize",resize);window.addEventListener("beforeunload",e=>{if(dirty){e.preventDefault();e.returnValue="";}});
-window.addEventListener("keydown",event=>{if(["INPUT","SELECT"].includes(document.activeElement.tagName))return;if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==="s"){event.preventDefault();save();}else if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==="z"){event.preventDefault();event.shiftKey?redo():undo();}else if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==="y"){event.preventDefault();redo();}else if(event.key==="Delete"||event.key==="Backspace")removeSelection();else if(event.key.toLowerCase()==="v")setTool("select");else if(event.key.toLowerCase()==="s")setTool("station");else if(event.key.toLowerCase()==="p")setTool("path");else if(event.key.toLowerCase()==="h")setTool("pan");else if(event.key==="Escape"){pathStart=null;selection=null;setTool("select");updateProperties();}});
+window.addEventListener("keydown",event=>{if(["INPUT","SELECT","TEXTAREA"].includes(document.activeElement.tagName))return;if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==="s"){event.preventDefault();save();}else if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==="z"){event.preventDefault();event.shiftKey?redo():undo();}else if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==="y"){event.preventDefault();redo();}else if(event.key==="Delete"||event.key==="Backspace")removeSelection();else if(event.key.toLowerCase()==="v")setTool("select");else if(event.key.toLowerCase()==="s")setTool("station");else if(event.key.toLowerCase()==="p")setTool("path");else if(event.key.toLowerCase()==="h")setTool("pan");else if(event.key==="Escape"){pathStart=null;selection=null;setTool("select");updateProperties();}});
 document.querySelectorAll(".tool[data-tool]").forEach(b=>b.addEventListener("click",()=>setTool(b.dataset.tool)));
 $("#deleteBtn").addEventListener("click",removeSelection);$("#undoBtn").addEventListener("click",undo);$("#redoBtn").addEventListener("click",redo);$("#fitBtn").addEventListener("click",fitView);$("#saveBtn").addEventListener("click",()=>save());$("#saveUseBtn").addEventListener("click",()=>save(true));$("#downloadBtn").addEventListener("click",download);
 $("#toggleEntitiesBtn").addEventListener("click",()=>{showEntities=!showEntities;$("#toggleEntitiesBtn").textContent=showEntities?"隐藏实体参考":"显示实体参考";draw();});
@@ -533,3 +547,62 @@ $("#saveBtn").disabled = !versionedSave;
 $("#saveUseBtn").disabled = !versionedSave || !canUseMap;
 if (!versionedSave) showToast("当前服务版本较旧，请重启控制台后刷新", true);
 warehouseObstacles=data.warehouse_obstacles||[];slamBackground=data.slam_background||null;$("#toggleEntitiesBtn").hidden=!warehouseObstacles.length;if(slamBackground){slamImage=new Image();slamImage.onload=draw;slamImage.src=`${slamBackground.url}?v=${Date.now()}`;}$("#filePath").textContent=`SMAP: ${data.map_path}\n${mapRecordLabel(editorMapId, data.version)}`;$("#saveState").textContent="已载入";$("#saveState").className="status saved";resize();fitView();updateStats();renderAreas();updateHistoryButtons();}catch(error){$("#saveState").textContent="载入失败";showToast(error.message,true);}})();
+
+function loadWorkcell(p) {
+  const w = p.workcell || {};
+  $("#wcEnabled").checked = !!p.workcell;
+  $("#wcFields").classList.toggle("hidden", !p.workcell);
+  const {kind, adapter, maneuver, ingress, egress, pickup_height_m, dropoff_height_m, pallet,
+         payload_kg, timeout_s, recognition, map_version, ...extra} = w;
+  $("#wcKind").value = kind || "transfer";
+  $("#wcAdapter").value = adapter || "staged";
+  $("#wcManeuver").value = (maneuver || []).join(",");
+  $("#wcIngress").value = (ingress || []).join(",");
+  $("#wcEgress").value = (egress || []).join(",");
+  $("#wcPickup").value = pickup_height_m ?? "";
+  $("#wcDropoff").value = dropoff_height_m ?? "";
+  $("#wcPallet").value = pallet || "1000x1200";
+  $("#wcPayload").value = payload_kg ?? 2000;
+  $("#wcTimeout").value = timeout_s ?? 180;
+  $("#wcRecognize").checked = recognition ?? true;
+  $("#wcExtra").value = JSON.stringify({models:["SFL-CDD20-Y"], reference:"longitudinal_center",
+    position_m:0.35, heading_rad:0.35, fork_tolerance_m:0.015, fork_zero_m:0,
+    clearance_m:2.3, service_s:8, ...extra}, null, 2);
+}
+$("#wcEnabled").onchange = e => {
+  $("#wcFields").classList.toggle("hidden", !e.target.checked);
+  if (!e.target.checked && selectedStation()?.workcell) {
+    snapshot();
+    delete selectedStation().workcell;
+    markDirty();
+  }
+};
+$("#wcApply").onclick = () => {
+  const point = selectedStation();
+  if (!point) return;
+  const nodes = key => $(key).value.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+  try {
+    const maneuver = nodes("#wcManeuver"), ingress = nodes("#wcIngress"), egress = nodes("#wcEgress");
+    if (ingress.at(-1)!==point.instanceName || egress[0]!==point.instanceName) throw Error("请核对本站和进出方向");
+    const binding = {...JSON.parse($("#wcExtra").value), kind:$("#wcKind").value, adapter:$("#wcAdapter").value,
+      ingress, egress, ...(maneuver.length ? {maneuver} : {}),
+      pickup_height_m:$("#wcPickup").valueAsNumber, dropoff_height_m:$("#wcDropoff").valueAsNumber,
+      pallet:$("#wcPallet").value, payload_kg:$("#wcPayload").valueAsNumber, timeout_s:$("#wcTimeout").valueAsNumber,
+      recognition:$("#wcRecognize").checked, map_version:String(map.header.version ?? map.header.mapName)};
+    if (Object.values(binding).some(Number.isNaN)) throw Error("请填写叉高、载重及超时");
+    const changes = [];
+    for (const path of [maneuver, ingress, egress]) {
+      for (let i=1; i<path.length; ++i) {
+        const edge = curves().find(c => c.startPos.instanceName===path[i-1] && c.endPos.instanceName===path[i]);
+        if (!edge) throw Error("缺少有向曲线 " + path[i-1] + " → " + path[i]);
+        changes.push([edge, path===ingress]);
+      }
+    }
+    snapshot();
+    for (const [edge, reverse] of changes) edge.drive_reverse = reverse;
+    point.workcell = binding;
+    markDirty();
+    draw();
+    showToast("已写入工位和有向边行驶方向，请保存新版本");
+  } catch (error) { showToast(error.message, true); }
+};

@@ -78,6 +78,19 @@ class TrafficStops:
             raise ValueError(f"station reserved for traffic yielding: {', '.join(sorted(dedicated))}")
 
 
+def capacity_blockers(users, capacity, applicant):
+    """Occupants survive forecasts and lock expiry. Existing members can depart."""
+    return users if applicant not in users and len(users) >= capacity else ()
+
+
+def passage_blockers(applicant, swept, occupancy, limits=()):
+    """Evaluate one candidate prefix against the entire current geometry and capacity snapshot."""
+    blockers = {owner for owner, cells in occupancy if owner != applicant and not swept.isdisjoint(cells)}
+    for users, capacity in limits:
+        blockers.update(capacity_blockers(users, capacity, applicant))
+    return blockers
+
+
 def traffic_order(priority, waiting_since, now, overdue_after):
     """Let a prolonged waiter precede later traffic at the next safe grant."""
     since = now if waiting_since is None else waiting_since
@@ -147,7 +160,8 @@ def next_segment(graph, start, goal, waiting_points, reserved_nodes, reserved_ed
 
 
 def wait_cycles(waiting):
-    graph={n:set(w.get('blockers',())) & set(waiting) for n,w in waiting.items()}
+    names = set(waiting)
+    graph = {n: names.intersection(w.get('blockers', ())) for n, w in waiting.items()}
     index=0;indices={};low={};stack=[];on_stack=set();cycles=[]
     def visit(n):
         nonlocal index
