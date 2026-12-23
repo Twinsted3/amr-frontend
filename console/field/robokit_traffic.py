@@ -480,6 +480,45 @@ class Traffic:
         self.gate_conflicts[token] = self.deferred_conflicts[risk['id']] = risk
         return risk
 
+    def verified_aisle_neighbour(self, name, areas):
+        """Never assume a moving neighbour will have reached its gate.
+
+        Only an acknowledged empty approach with its entire segment still
+        covered is comparable to a stopped neighbour for this calculation.
+        The return must be disjoint from all those cells in vacate_idle.
+        """
+        row = self.pending_release.get(name, {})
+        if (row.get('vehicle') != name or row.get('map_id') != self.mid
+                or name in self.cycle_next or name in self.busy or name not in areas):
+            return False
+        if row.get('state') == 'holding':
+            return row.get('gate_receipt',{}).get('run') == self.run_id
+        if (
+            row.get('state') != 'executing' or row.get('kind') != 'move'
+            or not self.ordinary_stop(row) or not row.get('grant')
+            or row.get('cancel') or row.get('yield_order') or row.get('gate_detour')
+            or not row.get('goals') or row['goals'][-1] != row['gate']
+            or not row.get('legs') or row['leg'] != len(row['legs']) - 1
+            or not row.get('wire_sends') or not row.get('segments')
+            or len(row.get('progress', ())) != len(row['segments']) or 2 not in row['progress']
+            or any(s.get('operation') for s in row['segments'])
+        ):
+            return False
+        states = row['progress']
+        cursor = states.index(2)
+        if states != [4]*cursor+[2]+[1]*(len(states)-cursor-1):
+            return False
+        sent = row['wire_sends'][-1]
+        edges = row['legs'][-1]
+        return bool(
+            sent.get('vehicle') == name and sent.get('grant') == row['grant']
+            and sent.get('leg') == row['leg'] and sent.get('reply_ns')
+            and sent.get('task_id') == row['segments'][0]['task_id']
+            and edges and edges[-1][1] == row['gate']
+            and [(q['source_id'],q['id']) for q in row['segments']] == [tuple(e) for e in edges]
+            and self.route_area([edges]).issubset(areas[name])
+        )
+
     def prepare_gate_vacancies(self, jobs, idle, areas):
         """Give a ready exit precedence over new arrivals across the same aisle.
 
@@ -509,17 +548,14 @@ class Traffic:
             if owner not in blockers:
                 continue
             if len(blockers) > 1:
-                # A stopped neighbour can block the *requester's* aisle while
+                # A verified neighbour can block the *requester's* aisle while
                 # leaving the idle bay user's way home completely available.
                 # Check the bay as a separate resource. Never clear the aisle
                 # or give the waiting vehicle a permit through that neighbour.
                 if (self.controls['zones'] or self.barrier_cells or owner not in areas
                         or self.blocking(name,self.roads().stop_cells(target),areas) != [owner]):
                     continue
-                neighbours = [self.pending_release.get(n, {}) for n in blockers if n != owner]
-                if not all(r.get('state')=='holding' and r.get('map_id')==self.mid
-                           and r.get('gate_receipt',{}).get('run')==self.run_id
-                           and r.get('vehicle') not in self.cycle_next for r in neighbours):
+                if not all(self.verified_aisle_neighbour(n,areas) for n in blockers if n != owner):
                     continue
             risk = self.gate_idle_risk(j,[owner],legs[0],idle)
             if risk and len(blockers)>1:

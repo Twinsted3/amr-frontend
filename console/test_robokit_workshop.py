@@ -1173,6 +1173,44 @@ class WorkshopTests(unittest.TestCase):
         self.assertIn('V3', s.blocking('V12', approach, areas))
         self.assertEqual(request['state'], 'holding')
 
+        # V4 is still on BS003 to BS002 at the instant V11 parks.
+        # No part of that in-flight grant can be retired for this move.
+        s.cases.clear()
+        s.cycle_next.clear()
+        s.reservations.clear()
+        s.gate_conflicts.clear()
+        orders.clear()
+        s.cfg['holding_stations'] = ['BS002']
+        edge = ('BS003', 'BS002')
+        frame = dict(vehicle='V4', grant='next', leg=0, task_id='move', reply_ns=100)
+        inbound = dict(
+            kind='move',
+            state='executing',
+            map_id=2,
+            grant='next',
+            vehicle='V4',
+            leg=0,
+            gate='BS002',
+            goals=['BS002'],
+            legs=[[edge]],
+            progress=[2],
+            wire_sends=[frame],
+            segments=[dict(source_id='BS003', id='BS002', task_id='move')],
+        )
+        running = dict(areas, V4=s.roads().cells(*edge))
+        running.pop('V3')
+        for delta in (dict(reply_ns=None), dict(grant='old'), dict(leg=1), dict(task_id='other')):
+            s.pending_release['V4'] = dict(inbound, wire_sends=[dict(frame, **delta)])
+            self.assertFalse(s.prepare_gate_vacancies([request], idle, running))
+        s.pending_release['V4'] = inbound
+        self.assertFalse(s.verified_aisle_neighbour('V4', dict(running, V4=s.roads().stop_cells('BS002'))))
+        self.assertTrue(s.verified_aisle_neighbour('V4', running))
+        self.assertEqual(len(s.prepare_gate_vacancies([request], idle, running)), 1)
+        self.assertEqual([o['robot'] for o in orders], ['V11'])
+        self.assertTrue(next(iter(s.reservations.values())).isdisjoint(running['V4']))
+        self.assertEqual(inbound['state'], 'executing')
+        self.assertEqual(request['state'], 'holding')
+
     def test_secondary_advance_must_leave_adjacent_queue_a_return_window(self):
         from common.maps import parse_map
         from field.robokit_fleet import RoboKitFleet
