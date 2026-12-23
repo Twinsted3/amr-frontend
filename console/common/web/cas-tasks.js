@@ -639,8 +639,14 @@
         ['最新反馈', row.detail || row.reason]);
     }
     if(row.selection?.reason)labels.push(['选车依据',row.selection.reason]);
+    if(row.dependency)labels.push(['接续前单',row.dependency.id+' · '+row.dependency.end],
+      ['车端队列',row.dependency.released_ns?(row.dependency.cut?'已从前单截停点接续':'前单已结束，已接续'):
+        row.state==='cancelling'?'正在核对撤销和前单停车':
+        row.state==='accepted'&&row.dependency.confirmed_ns?'已核实受理，等待前单结束':'正在核实接续段']);
+    if(row.next_job)labels.push(['接续后单',row.next_job]);
     if(row.material_stage) {
       const stage=row.material_stage;
+      if(stage.forecast)labels.push(['接续估计','预计卸货后与 '+stage.forecast.waiting+' 争用通道，进场前复核']);
       labels.push(['实物前单',stage.job+' · 托盘 '+stage.tag],
         ['取货放行',stage.release?'已核实前车清场和取卸位':'仅授权空驶至 '+row.approach_stop+'，须核实前车清场和取卸位']);
     }

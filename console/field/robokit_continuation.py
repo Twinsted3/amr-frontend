@@ -256,9 +256,9 @@ class Continuations:
         return offer if not best or offer[0] < best[0] else None
 
     def attach(self, job, award, areas, bids, refusals, grant):
-        score, name, start, legs, cells, plan, head, p = award
+        _, name, start, legs, cells, plan, head, p = award
         self.record_selection(job, name, bids, refusals)
-        job['selection']['reason'] += f" · 接续 {head['id']}，预计 {score:.2f} s 完工"
+        job['selection']['reason'] += f" · 接续 {head['id']}"
         job.update(plan)
         job.update(
             vehicle=name,

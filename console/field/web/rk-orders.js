@@ -81,7 +81,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     // A legacy review stores two sample timestamps in observed, not tag IDs.
     return round+'货物归属 '+c.holder+(c.tag!=null?' · RFID '+c.tag:'');
   }
-  function detail(j){
+  function detail(j,summary=false){
     const list=[j.road_hold&&getState()?.road_holds?.[j.vehicle]?.job!==j.id?'原车已核实清场':j.detail];
     if(getState()?.vehicles?.[j.vehicle]?.soft&&['executing','paused'].includes(j.state))
       list.push(j.state==='paused'?'软急停生效，请核实后复位':'软急停生效，须先暂停队列');
@@ -91,12 +91,13 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(j.cut&&j.state==='paused') list.push('继续至 '+j.cut.target+' 停稳后核对');
     if(['executing','paused'].includes(j.state)&&!empty.includes(j.kind)&&j.kind!=='chain')
       list.push('须核实作业与退出，不能直接撤销或改派');
-    if(j.selection?.reason)list.push(j.selection.reason);
+    if(!summary&&j.selection?.reason)list.push(j.selection.reason);
     if(j.material_stage)list.push('托盘 '+j.material_stage.tag+' · '+j.material_stage.job+
       (j.material_stage.release?' 已核实清场及取卸位':' · 仅空驶至 '+j.approach_stop+'，未放行取货'));
     if(j.decision?.rank)list.push(j.decision.rank);
-    if(j.dependency)list.push('前单 '+j.dependency.id+(j.dependency.released_ns?' 已结束':'，连续路权保留中'));
-    if(j.selection?.chosen?.finish_s!=null)list.push('预计 '+j.selection.chosen.finish_s+' s');
+    if(!summary&&j.dependency)list.push('前单 '+j.dependency.id+(j.dependency.released_ns?
+      j.dependency.cut?' 已截停':' 已结束':'，连续路权保留中'));
+    if(!summary&&!j.selection?.reason&&j.selection?.chosen?.finish_s!=null)list.push('预计 '+j.selection.chosen.finish_s+' s');
     return list.filter(Boolean).join(' · ')||'—';
   }
   const stateName=j=>j.state==='awaiting_road'&&j.bay_stop?'等待驶离':labels[j.state]||j.state;
@@ -338,22 +339,59 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
   }
   $('rk-jobs').onclick=$('rk-records').onclick=act;
   $('rk-close-detail').onclick=()=>$('rk-detail').close();
+  function receiptTrace(j) {
+    const batches = j.wire_sends || [];
+    if (!batches.length && !j.dependency && !j.material_stage) return '';
+    let html='<h3>车辆受理与接续</h3>';
+    if (j.dependency) {
+      const dep = j.dependency;
+      const state = dep.released_ns ? dep.cut?'已从前单截停点接续':'已从前单接续' :
+        j.state==='cancelling'?'正在核对撤销和前单停车':
+        j.state==='accepted'&&dep.confirmed_ns?'已回读后单，等待前序终态':'正在核实车端队列';
+      html+='<p>前单 '+escape(dep.id)+' · 接续点 '+escape(dep.end)+' · '+state+'</p>';
+    }
+    if (j.material_stage) {
+      const stage=j.material_stage;
+      html+='<p>实物前单 '+escape(stage.job)+' · 托盘 '+escape(stage.tag)+' · '+
+        (stage.release ? '已核实卸货、驶离与库存' : '仅可空驶至 '+escape(j.approach_stop)+'，等待实物清场')+'</p>';
+      if (stage.forecast) {
+        html+='<p>选车时预计卸货后将与 '+escape(stage.forecast.waiting)+' 争用通道，进场前重新核对优先级。</p>';
+      }
+    }
+    if (batches.length) {
+      const status = {1:'排队',2:'执行',3:'暂停',4:'完成',5:'失败',6:'取消'};
+      const rows=batches.map(batch=>{
+        const current = batch.vehicle===j.vehicle && batch.grant && batch.grant===j.grant;
+        const states = batch.feedback_states || [];
+        const feedback = batch.feedback_ns && states.length && states.every(k=>[1,2,3,4].includes(k));
+        const evidence = batch.reply_ns ? '13066 成功应答' : feedback ? '按原段回读' : '待核实';
+        const readback = [...new Set(states.map(k=>status[k]||'未知'))].join('、');
+        return tr([batch.vehicle, current?'当前':'历史', batch.sequence??'—', batch.task_id, evidence, readback||'—']);
+      });
+      html+=table(['车辆','授权','请求序号','该批首段号','受理依据','首次回读'],rows);
+    }
+    return html;
+  }
   async function showTrace(id){
     try{
       const info=await request('/api/field/fleet/history?id='+encodeURIComponent(id));
       const j=info.jobs[0];
       if(!j)throw Error('未找到历史记录');
       $('rk-trace-title').textContent=id+' · '+stateName(j);
-      let html='<p>图版 #'+escape(j.map_id)+' · 修订 '+escape(j.revision??0)+' · '+escape(detail(j))+'</p>';
+      let html='<p>图版 #'+escape(j.map_id)+' · 修订 '+escape(j.revision??0)+' · '+escape(detail(j,true))+'</p>';
       if(j.selection){
         const pick=j.selection;
-        html+='<h3>选车依据 · 策略 #'+escape(pick.revision)+'</h3><p>'+escape(pick.basis.join('，'))+'</p>';
-        html+=table(['候选','行驶（m）','空驶（m）','预计剩余电量','专属排队单','代价'],
-          [pick.chosen,...pick.alternatives].map((v,i)=>tr([(i?'':'已选 ')+v.robot,v.distance_m,v.empty_m,
+        html+='<h3>选车依据 · 策略 #'+escape(pick.revision)+'</h3><p>'+escape([pick.rank, ...pick.basis].filter(Boolean).join(' · '))+'</p>';
+        const seconds=value=>Number.isFinite(value)?value.toFixed(2):'—';
+        html+=table(['候选','预计完工（秒）','前单剩余（秒）','行驶（m）','空驶（m）','预计剩余电量','专属排队单','代价'],
+          [pick.chosen,...pick.alternatives].map((v,i)=>tr([(i?'':'已选 ')+v.robot,seconds(v.finish_s),
+            v.after?seconds(v.remaining_s):'—',v.distance_m,v.empty_m,
             (v.predicted_soc*100).toFixed(1)+'%',v.queue,v.score])));
+        if (Number.isFinite(pick.chosen.finish_s)) html+='<p>预计完工时间从选车时起算，包含预计等待。</p>';
         const excluded=Object.entries(pick.excluded).map(([why,n])=>why+' '+n+' 台').join('，');
         if(excluded)html+='<p>已排除 '+escape(excluded)+'</p>';
       }
+      html+=receiptTrace(j);
       if(j.changes?.length)html+='<h3>任务变更</h3>'+table(['时间','操作','原车 / 目标','新车 / 目标','停车点'],
         j.changes.map(c=>tr([formatTime(c.at),titles[c.operation],(c.vehicle||c.before.robot||'自动')+' / '+c.before.target,
           (c.after.robot||'自动')+' / '+c.after.target,c.parked])));
@@ -384,6 +422,12 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       html+='<h3>最新事件</h3>'+table(['时间','车辆','状态','记录'],
         info.events.map(r=>tr([formatTime(r.at),r.vehicle,labels[r.event]||r.event,r.detail])));
       setMarkup($('rk-trace'),html);
+      for(const grid of $('rk-trace').querySelectorAll('table')) {
+        const heads=Array.from(grid.querySelectorAll('thead th'),th=>th.textContent);
+        for(const row of grid.querySelectorAll('tbody tr')) {
+          Array.from(row.cells).forEach((cell,i)=>{cell.dataset.rkLabel=heads[i]||'';});
+        }
+      }
       $('rk-raw').textContent=JSON.stringify(info,null,2);
       $('rk-detail').querySelector('details').open=false;
       $('rk-detail').showModal();

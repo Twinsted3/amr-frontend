@@ -33,6 +33,15 @@
 #rk-detail{width:min(980px,94vw)}#rk-detail>.rk-row{justify-content:space-between}
 #rk-trace td{white-space:normal;overflow-wrap:anywhere;max-width:260px}
 #rk-trace h3,#rk-detail details{font-size:14px;margin:16px 0 6px}
+@media (max-width:870px){
+  #rk-detail{padding:15px}
+  #rk-trace table,#rk-trace tbody{display:block;min-width:0}
+  #rk-trace thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  #rk-trace tr{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(135px,100%),1fr));border-top:1px solid #dce8f4;padding:6px 0}
+  #rk-trace td{display:block;min-width:0;max-width:none;padding:5px 8px;border:0}
+  #rk-trace td[data-rk-label]::before{content:attr(data-rk-label);display:block;color:#536e8a;font-size:12px;margin-bottom:3px}
+  #rk-trace td[data-rk-label*="段号"],#rk-trace td[data-rk-label="授权"]:has(+[data-rk-label="路线"]){grid-column:1/-1}
+}
 #rk-raw{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;background:#f3f6fa;padding:12px}
 #rk-change{display:grid;gap:16px}#rk-change p{margin:0;line-height:1.75}
 #rk-change label{justify-content:space-between}#rk-change .rk-row{justify-content:flex-end}
