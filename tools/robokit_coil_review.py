@@ -524,6 +524,28 @@ def review(root, folder):
                 owners[n] += 1
                 if row['state'] == 'succeeded':
                     dones[n] += 1
+        receipts = list(j.get('gate_receipts', ()))
+        if j.get('gate_receipt'):
+            receipts.append(j['gate_receipt'])
+        for r in receipts:
+            chain = {b['leg']: b for b in row['batches'] if b['grant'] == r['grant']}
+            segment = chain.get(r['leg'], {})
+            next_leg = chain.get(r['leg'] + 1)
+            times = [terminal.get(t) for t in r['ids']]
+            if not (
+                segment.get('vehicle') == r['vehicle']
+                and segment.get('ids') == r['ids']
+                and segment.get('ack')
+                and times
+                and all(times)
+                and max(times) <= r['ns']
+                and (not next_leg or next_leg.get('before_send') and r['ns'] <= next_leg['before_send'])
+                and r['map_id'] == j['map_id']
+                and roster['stations'][r['station']][1] == 'stop'
+            ):
+                checks.append([k, r.get('leg'), '普通等待线释放早于实际停车，或车、段、图版不一致'])
+        if receipts:
+            row['verified_stops'] = len(receipts)
         gate = j.get('approach_receipt')
         if gate and row['batches']:
             done = terminal.get(gate['ids'][-1])
@@ -598,6 +620,7 @@ def review(root, folder):
             at_gate_s='等待线停留 s',
             pallet_clear_ns='前单工位清场 ns',
             before_parking='收到时前车尚未停妥',
+            verified_stops='核实等候线停车次数',
             material_wait_ms='收单后等待前单实物 ms',
             after_clear_ms='实物可用后至作业通道确认 ms',
             gate_before_material_ms='车库段真实确认早于实物清场 ms',

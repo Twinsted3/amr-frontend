@@ -126,13 +126,29 @@ class Following:
         ):
             return stops
         homes = self.cfg['zoning']['homes']
-        entrances = {e for n in blockers if n in homes for e in self.roads().outgoing.get(homes[n], ())}
-        return set(stops).difference(entrances)
+        legal = set(stops)
+        for n in blockers:
+            if n not in homes or not self.workshop_match(n, job['spec']['target']):
+                continue
+            intended = getattr(self, 'pending_release', {}).get(n)
+            if (
+                intended
+                and (intended['spec'].get('exit') or intended['spec']['target']) != job['spec']['target']
+            ):
+                continue
+            try:
+                # Preserve the *path* from the shared destination to the
+                # preceding user's home. Its last crossing alone is insufficient.
+                paths = self.route_edges(job['spec']['target'], homes[n])
+            except ValueError:
+                return set()
+            legal.difference_update(edge['to'] for edge in paths)
+        return legal
 
     def withdraw_gate(self, job, risk, areas, idle):
         """Recover a stopped queue that has already closed its leader's home.
 
-        Only return across one verified empty edge to a previously occupied
+        Only retrace the last empty advance within the same aisle to a previously occupied
         approved waiting point. Prove all three paths against the current map
         before signing that first step. No later movement is authorized here.
         """
@@ -169,7 +185,6 @@ class Following:
             or owner in self.busy
             or owner in self.cycle_next
             or not self.supports('yield', owner)
-            or roads.outgoing.get(home) != [gate]
             or previous['gate'] != gate
             or previous['grant'] != job['grant']
             or previous['map_id'] != self.mid
@@ -178,21 +193,37 @@ class Following:
             or job['goals'][-2:] != [back, gate]
             or back not in self.cfg['holding_stations']
             or self.workshop_role(back) != 'stop'
-            or len(job['segments']) != 1
-            or job['progress'] != [4]
-            or job['segments'][0].get('operation')
-            or (job['segments'][0]['source_id'], job['segments'][0]['id']) != (back, gate)
-            or (gate, back) not in roads.edges
+            or not job['segments']
+            or job['progress'] != [4] * len(job['segments'])
+            or any(s.get('operation') for s in job['segments'])
+            or job['segments'][0]['source_id'] != back
+            or job['segments'][-1]['id'] != gate
             or not self.workshop_match(name, back)
         ):
             return
-        claim = roads.cells(gate, back)
+        nodes = [gate] + [s['source_id'] for s in reversed(job['segments'])]
+        retreat = list(zip(nodes, nodes[1:]))
+        if (
+            len(nodes) != len(set(nodes))
+            or not all(
+                n in self.cfg['holding_stations']
+                and self.workshop_role(n) == 'stop'
+                and self.workshop_match(name, n)
+                for n in nodes
+            )
+            or any(a['id'] != b['source_id'] for a, b in zip(job['segments'], job['segments'][1:]))
+            or any(edge not in roads.edges for edge in retreat)
+        ):
+            return
+        claim = self.route_area([retreat])
         if self.blocking(name, claim, areas):
             return
         try:
             out, road, meters = self.route(target, [home])
             tail, path, length = self.route(back, [target])
         except ValueError:
+            return
+        if roads.stop_cells(gate).isdisjoint(road):
             return
         after = dict(areas)
         after[name] = roads.stop_cells(back)
@@ -205,7 +236,7 @@ class Following:
         after[owner] = roads.stop_cells(home)
         if self.blocking(name, path, after):
             return
-        return ([[(gate, back)]], claim, back), roads.edges[gate, back]['length'] + length
+        return ([retreat], claim, back), sum(roads.edges[e]['length'] for e in retreat) + length
 
     def next_clear_window(self, j, edges, areas, blockers, moving):
         if (

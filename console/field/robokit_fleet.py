@@ -1020,6 +1020,8 @@ class RoboKitFleet(
 
     def dispatch_leg(self, j, u, batch=None):
         j.pop('rearmost',None)
+        if j.get('gate_receipt'):
+            j.setdefault('gate_receipts',[]).append(j.pop('gate_receipt'))
         self.check_workshop_grant(j, u.name)
         k = j['leg']
         segments = [dict(source_id=a, id=b, task_id=uid()) for a, b in j['legs'][k]]
@@ -1357,7 +1359,10 @@ class RoboKitFleet(
             return
         if j['state'] == 'holding':
             self.holding_pose(j, u, p)
-            return
+            # On recovery, reconstruct the proof through the ordinary two-stop,
+            # active-pose and segment checks below before retiring old cells.
+            if not self.ordinary_stop(j) or j.get('gate_receipt',{}).get('run')==self.run_id:
+                return
         if j['state'] == 'awaiting_receipt':
             require(self.at(p, j['spec']['target']) and stationary(p) and idle_queue(p), '人工工位状态已变化')
             return
@@ -1624,6 +1629,15 @@ class RoboKitFleet(
                 j['gate_stop']=dict(station=end,vehicle=u.name,map_id=self.mid,grant=j['grant'],
                                     observed=p['create_on'],ids=[s['task_id'] for s in j['segments']],
                                     ns=time.perf_counter_ns())
+            if self.ordinary_stop(j):
+                self.check_intent(j, k, j['segments'])
+                self.verify_fleet_control(u.name, self.roads().stop_cells(end))
+                require(self.at(position,end) and all(x==4 for x in states)
+                        and not any(m.get('operation') for m in j['segments']),
+                        '等候线清场缺少原段空驶、定位或完成证据')
+                j['gate_receipt']=dict(vehicle=u.name, station=end, grant=j['grant'], map_id=self.mid, leg=k,
+                    ids=[m['task_id'] for m in j['segments']], ns=time.perf_counter_ns(), run=self.run_id,
+                    observed=p['create_on'], position=[position['x'],position['y']], pushed=[p['x'],p['y']])
             if 'windows' in j:
                 # Do not shrink a moving robot's envelope. At this point all current IDs are
                 # terminal and two fresh stops, location, load, reach and active map agree.
@@ -1748,6 +1762,12 @@ class RoboKitFleet(
         self.monitor_obstacles(jobs)
         return idle, areas
 
+    def ordinary_stop(self, job):
+        return (self.lab and self.cfg.get('zoning') and job['kind'] in EMPTY
+                and not any(job.get(k) for k in ('windows','rotation_id','dependency','next_job','cut','change'))
+                and job.get('gate') in self.cfg.get('holding_stations',())
+                and self.workshop_role(job['gate']) == 'stop')
+
     def holding_pose(self, j, u, p):
         require(
             self.supports('holding', u.name)
@@ -1793,6 +1813,8 @@ class RoboKitFleet(
         self.gate_conflicts = {k:v for k,v in getattr(self,'gate_conflicts',{}).items() if k[0] in active}
         moving={x['vehicle'] for x in jobs if x.get('vehicle') and x['state']=='executing'}
         for j in self.gate_queue(jobs):
+            if self.ordinary_stop(j) and j.get('gate_receipt',{}).get('run') != self.run_id:
+                continue
             name = j['vehicle']
             target = j['spec']['target']
             plan = j.get('windows')
@@ -2068,6 +2090,7 @@ class RoboKitFleet(
         self.requested_stops=self.parking_requests(jobs) if self.cfg.get('zoning') else {}
         self.prepare_sections(jobs)
         self.admit_sections(jobs,areas,waits)
+        self.pending_release = {j['vehicle']:j for j in jobs if j.get('vehicle')}
         self.admit_gates(jobs, areas, waits, idle)
         moving = {
             j['vehicle']
@@ -2105,7 +2128,6 @@ class RoboKitFleet(
                     available.append(j)
         pending = available
         self.busy_heads = {j['vehicle']: j for j in jobs if self.appendable(j)}
-        self.pending_release = {j['vehicle']:j for j in jobs if j.get('vehicle')}
         self.prepare_selection(pending, jobs, idle)
         if self.material_holds:
             pending.sort(key=lambda row: row['id'] in self.material_holds)

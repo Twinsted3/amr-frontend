@@ -893,6 +893,94 @@ class WorkshopTests(unittest.TestCase):
         self.assertEqual(row['grant'], 'original')
         self.assertEqual(row['spec']['target'], 'GW05')
 
+    def test_stationary_gate_release_requires_strictly_bound_sensor_proof(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan, yield_stations=['GW01'], holding_stations=['GS007', 'GS008', 'GS009'])
+        s.busy, s.barrier_cells, s.cases, s.cycle_next, s.reservations = set(), set(), {}, {}, {}
+        s.controls, s.run_id = dict(zones={}), 'run'
+        s.supports = lambda *args: True
+        s.performance = {'V78': {}}
+        s.conflicts, s.gate_conflicts, s.deferred_conflicts = {}, {}, {}
+        roads = s.roads()
+        xy = list(roads.stations['GS009'])
+        commands = [
+            dict(source_id='GS007', id='GS008', task_id='a'),
+            dict(source_id='GS008', id='GS009', task_id='b'),
+        ]
+        path = [(v['source_id'], v['id']) for v in commands]
+        receipt = dict(
+            vehicle='V77',
+            station='GS009',
+            grant='g1',
+            map_id=2,
+            leg=1,
+            ids=['a', 'b'],
+            ns=37,
+            run='run',
+            observed='pushed',
+            position=xy,
+            pushed=xy,
+        )
+        job = dict(
+            id='peak-V77',
+            kind='move',
+            state='holding',
+            spec=dict(target='GW01', robot='V77'),
+            vehicle='V77',
+            start='A77',
+            leg=1,
+            map_id=2,
+            legs=[[('A77', 'GS007')], path],
+            goals=['GS007', 'GS009'],
+            gate='GS009',
+            grant='g1',
+            segments=commands,
+            progress=[4, 4],
+            stopped_ns=18,
+            completed_legs=[[dict(task_id='original')]],
+            advances=[dict(gate='GS009', from_gate='GS007', grant='g1', map_id=2, ids=['original'])],
+        )
+        self.assertTrue(s.ordinary_stop(job))
+        owner = roads.stop_cells('GS007')
+        self.assertFalse(owner.isdisjoint(roads.held(job)))
+        job['gate_receipt'] = receipt
+        self.assertEqual(roads.held(job), roads.stop_cells('GS009'))
+        self.assertTrue(owner.isdisjoint(roads.held(job)))
+        self.assertFalse(owner.isdisjoint(roads.held(dict(job, state='executing'))))
+        for delta in (
+            dict(grant='forged'),
+            dict(station='GS008'),
+            dict(leg=0),
+            dict(map_id=9),
+            dict(ids=['a']),
+            dict(observed=None),
+            dict(position=[xy[0] + 1, xy[1]]),
+            dict(pushed=[float('nan'), xy[1]]),
+        ):
+            with self.assertRaises(ValueError):
+                roads.held(dict(job, gate_receipt=dict(receipt, **delta)))
+        with self.assertRaises(ValueError):
+            roads.held(dict(job, progress=[4, 2]))
+        allowed = s.safe_approach_stops(job, ['V78'], s.cfg['holding_stations'])
+        self.assertEqual(set(allowed), {'GS007'})
+        idle = {'V78': dict(current_station='GW01', battery_level=0.9)}
+        seq = s.route('GS009', ['GW01'])[0][0]
+        risk = s.gate_idle_risk(job, ['V78'], seq, idle)
+        areas = {'V78': roads.stop_cells('GW01'), 'V77': roads.held(job)}
+        plan, cost = s.withdraw_gate(job, risk, areas, idle)
+        self.assertEqual(plan[0], [[('GS009', 'GS008'), ('GS008', 'GS007')]])
+        self.assertGreater(cost, s.route('GS007', ['GW01'])[2])
+        self.assertIsNone(s.withdraw_gate(job, risk, dict(areas, V80=roads.stop_cells('GS008')), idle))
+        for change in (dict(progress=[4, 6]), dict(segments=[dict(commands[0], id='GS010'), commands[1]])):
+            self.assertIsNone(s.withdraw_gate(dict(job, **change), risk, areas, idle))
+
     def test_projection_and_stock(self):
         w = WorkshopAccess()
         stock = dict(self.plan['initial_stock'])

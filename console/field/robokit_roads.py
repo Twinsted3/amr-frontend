@@ -206,6 +206,27 @@ class Roads:
             return self.stop_cells(job['gate'])
         if 'windows' in job:
             return self.window_hold(job)
+        if job.get('state')=='holding' and job.get('gate_receipt'):
+            proof=job['gate_receipt']
+            node=job['gate']
+            require(job['kind'] in ('move','return','standby') and self.roles.get(node)=='stop'
+                    and node==proof.get('station')==job['goals'][-1]==current[-1][1]
+                    and job['leg']==proof.get('leg')==len(legs)-1
+                    and proof.get('vehicle')==job['vehicle'] and proof.get('grant')==job['grant']
+                    and proof.get('map_id')==job['map_id'] and proof.get('ns',0)>0
+                    and proof.get('run') and proof.get('observed')
+                    and proof.get('ids')==[s['task_id'] for s in job['segments']]
+                    and job['progress']==[4]*len(job['segments'])
+                    and not any(s.get('operation') for s in job['segments'])
+                    and all((a,b) in self.edges for a,b in current)
+                    and current[0][0]==(job['goals'][-2] if job['leg'] else job['start'])
+                    and all(a[1]==b[0] for a,b in zip(current,current[1:])),
+                    '当前等候线未通过原车、原授权、逐段停车核对')
+            for k in ('position','pushed'):
+                xy=proof.get(k)
+                require(isinstance(xy,list) and len(xy)==2 and all(type(x) in (float,int) for x in xy)
+                        and math.dist(xy,self.stations[node])<=.08,'等候线实停坐标与停车点不符')
+            return self.stop_cells(node)
         if job.get('approach_stop'):
             node = job['approach_stop']
             require(job['kind']=='transport' and legs[0][-1][1]==node==job['goals'][0]
