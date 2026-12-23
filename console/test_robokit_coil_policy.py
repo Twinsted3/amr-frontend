@@ -303,6 +303,79 @@ class WorkshopStrategy(unittest.TestCase):
         terminal.clear()
         self.assertTrue(check([proof])[1])
 
+        terminal.update(leave=345, garage=171)
+        stage = dict(
+            job='out',
+            grant='q',
+            vehicle='V1',
+            map_id=3,
+            assigned='V2',
+            authority='new',
+            segment='load-off',
+            observed_ns=152,
+            source='B',
+            target='A',
+            tag=7,
+            release=proof,
+            bins=[381, 389],
+            rechecked_ns=390,
+        )
+        gate = dict(grant='new', vehicle='V2', station='S', ids=['garage'], stopped_ns=172, released_ns=395)
+        request = dict(
+            job,
+            vehicle='V2',
+            grant='new',
+            stock_moves=[['B', 'A', 7]],
+            cleared_before_park=[proof],
+            material_stage=stage,
+            approach_receipt=gate,
+            approach_stop='S',
+            completed_legs=[[dict(task_id='garage', source_id='H', id='S')]],
+        )
+        start = dict(
+            vehicle='V2',
+            grant='new',
+            leg=0,
+            ids=['garage'],
+            commit_ns=153,
+            before_send=157,
+            enter=158,
+            ack=160,
+            captured_moves=True,
+        )
+        control = dict(
+            vehicle='V2',
+            grant='new',
+            leg=1,
+            ids=['start'],
+            commit_ns=397,
+            before_send=400,
+            enter=402,
+            ack=407,
+            captured_moves=True,
+        )
+        tasks['back'] = dict(batches=[start, control])
+
+        def garage(ticket):
+            observed = []
+            r = stock_timeline(
+                ticket, start, {'out': head}, tasks, raw, terminal, observed, {'S': ['B', 'stop']}
+            )
+            return r, observed
+
+        records, failed = garage(request)
+        self.assertFalse(failed)
+        self.assertEqual((records[0]['next_receipt_ns'], records[0]['work_ack_ns']), (158, 407))
+        for patch in [
+            dict(material_stage=dict(stage, tag=8)),
+            dict(material_stage=dict(stage, bins=[])),
+            dict(approach_receipt=dict(gate, released_ns=300)),
+            dict(completed_legs=[[dict(task_id='garage', id='S', operation='ForkLoad')]]),
+        ]:
+            self.assertTrue(garage(dict(request, **patch))[1])
+        tasks['back']['batches'].pop()
+        self.assertTrue(garage(request)[1])
+
     def test_time_quote(self):
         self.assertGreater(straight(36, 1.8), 20)
         profile = dict(acceleration=0.55, braking=0.75, bend=0.68, radius=1.3, pivot=0.55)

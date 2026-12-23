@@ -237,8 +237,13 @@ class WorkshopTests(unittest.TestCase):
         s.conflicts, s.arrival = {}, SimpleNamespace(set=lambda: None)
         spec = dict(type='transport', robot='V1', pickup='BP01', target='BP02', exit='A1')
         job = dict(
-            id='replacement', state='queued', spec=spec, auto_park=True, goals=['BP01','BP02','A1'],
-            kind='transport', original_spec={k:v for k,v in spec.items() if k!='exit'},
+            id='replacement',
+            state='queued',
+            spec=spec,
+            auto_park=True,
+            goals=['BP01', 'BP02', 'A1'],
+            kind='transport',
+            original_spec={k: v for k, v in spec.items() if k != 'exit'},
         )
         command = dict(operation='reassign', new_robot='V2', revision=2)
         for row, op in [(dict(job, auto_park=False), command), (job, dict(command, new_robot='V41'))]:
@@ -247,7 +252,7 @@ class WorkshopTests(unittest.TestCase):
         self.assertEqual(job['goals'][-1], 'A1')
         s.propose_change(job, command)
         self.assertEqual(job['spec'], dict(spec, robot='V2', exit='A2'))
-        self.assertEqual(job['goals'], ['BP01','BP02','A2'])
+        self.assertEqual(job['goals'], ['BP01', 'BP02', 'A2'])
         self.assertNotIn('exit', job['original_spec'])
         self.assertEqual(job['changes'][0]['before'], spec)
         self.assertEqual(job['changes'][0]['after'], job['spec'])
@@ -491,6 +496,145 @@ class WorkshopTests(unittest.TestCase):
         ):
             w.db.execute('UPDATE rk_cargo SET evidence=? WHERE leg=2', (json.dumps(dict(exit, **change)),))
             self.assertEqual(ready(parent), [])
+
+    def test_pending_pallet_only_licenses_independent_garage_travel(self):
+        w = WorkshopAccess()
+        w.cfg, w.lab, w.mid, w.busy, w.waiting = dict(zoning=self.plan), True, 2, set(), {}
+        w.policy = dict(mode='adaptive')
+        first = dict(vehicle='V1', grant='parent', leg=0, task_id='first', reply_ns=123)
+        parent = dict(
+            id='out',
+            kind='transport',
+            vehicle='V1',
+            grant='parent',
+            map_id=2,
+            state='executing',
+            stock_moves=[['BP01', 'BP02', 1001]],
+            dock_steps=[{}, {}],
+            wire_sends=[first],
+            leg=0,
+        )
+        child = dict(
+            id='back',
+            kind='transport',
+            state='queued',
+            stock_moves=[['BP02', 'BP01', 1001]],
+            stock_after=['out'],
+            spec=dict(pickup='BP02', target='BP01'),
+            dock_heights=[1],
+            auto_park=True,
+            map_id=2,
+        )
+        from field.robokit_policy import checked_policy
+
+        w.policy = checked_policy({'mode': 'adaptive'})
+        ordinary = dict(child, created=0, priority=0)
+        unopposed = {'out': dict(parent, auto_park=True)}
+        self.assertIsNone(w.pending_pallet(ordinary, unopposed))
+        peer = dict(
+            id='peer',
+            state='awaiting_road',
+            leg=0,
+            approach_stop='BL0',
+            kind='transport',
+            vehicle='V11',
+            created=0,
+            priority=0,
+        )
+        self.assertEqual(w.pending_pallet(ordinary, dict(unopposed, peer=peer))['competing'], ['peer'])
+        self.assertIsNone(w.pending_pallet(ordinary, dict(unopposed, peer=dict(peer, vehicle='V41'))))
+        proposed = w.pending_pallet(child, {'out': parent})
+        self.assertEqual((proposed['segment'], proposed['tag']), ('first', 1001))
+        for delta in (
+            dict(state='unknown'),
+            dict(state='paused'),
+            dict(leg=1),
+            dict(vehicle='V2'),
+            dict(wire_sends=[]),
+            dict(wire_sends=[dict(first, reply_ns=None)]),
+            dict(grant='stale'),
+            dict(stock_after=['earlier']),
+            dict(stock_moves=[['BP01', 'BP02', 1002]]),
+            dict(map_id=3),
+            dict(exchange={'robot': 'V10'}),
+            dict(cancel=True),
+            dict(custody=dict(tag=1002, state='aboard')),
+        ):
+            self.assertIsNone(w.pending_pallet(child, {'out': dict(parent, **delta)}), delta)
+        for delta in (
+            dict(auto_park=False),
+            dict(stock_after=['out', 'other']),
+            dict(spec=dict(robot='V2')),
+            dict(vehicle='V2'),
+            dict(interruptions=[{}]),
+            dict(waiting_for='power'),
+        ):
+            self.assertIsNone(w.pending_pallet(dict(child, **delta), {'out': parent}), delta)
+        w.lab = False
+        self.assertIsNone(w.pending_pallet(child, {'out': parent}))
+        w.lab = True
+        proposed.update(assigned='V2', authority='child')
+        child.update(
+            leg=0,
+            grant='child',
+            vehicle='V2',
+            state='awaiting_road',
+            material_stage=proposed,
+            approach_stop='BS002',
+            goals=['BS002', 'BT02'],
+            legs=[[('A2', 'BS002')], [('BS002', 'BS001')]],
+            dock_steps=[dict(motion='staging'), dict(motion='approach')],
+        )
+        w.check_material_stage(child, 'V2')
+        for delta in (
+            dict(leg=1),
+            dict(map_id=3),
+            dict(dependency={'id': 'out'}),
+            dict(cargo_tag=1001),
+            dict(legs=[[('A2', 'BP01'), ('BP01', 'BS002')], [('BS002', 'BS001')]]),
+        ):
+            with self.assertRaises(ValueError):
+                w.check_material_stage(dict(child, **delta), 'V2')
+        w.workshop_stock = lambda: {'BP02': 1001}
+        self.assertIsNone(w.material_release(child, {'out': parent}))
+        held = dict(
+            state='at_station',
+            tag=1001,
+            holder='BP02',
+            vehicle='V1',
+            observed=[],
+            cleared_ns=200,
+            grant='parent',
+            map_id=2,
+        )
+        done = dict(parent, state='succeeded', complete_ns=202, custody=held)
+        permit = w.material_release(child, {'out': done})
+        self.assertEqual(permit['verified_ns'], 202)
+        for delta in (
+            dict(state='cancelled'),
+            dict(complete_ns=199),
+            dict(custody=dict(held, tag=1002)),
+            dict(custody=dict(held, holder='V1')),
+            dict(grant='stale'),
+            dict(map_id=9),
+        ):
+            self.assertIsNone(w.material_release(child, {'out': dict(done, **delta)}), delta)
+        w.workshop_stock = lambda: {'BP02': 1001, 'BP01': 999}
+        self.assertIsNone(w.material_release(child, {'out': done}))
+        proposed.update(release=permit, bins=[211, 212], rechecked_ns=214)
+        child.update(
+            leg=1, approach_receipt=dict(grant='child', vehicle='V2', station='BS002', released_ns=220)
+        )
+        w.check_material_stage(child, 'V2')
+        for delta in (
+            dict(bins=[]),
+            dict(rechecked_ns=201),
+            dict(rechecked_ns=221),
+            dict(release=dict(permit, station='BP01')),
+            dict(release=dict(permit, tag=999)),
+        ):
+            with self.assertRaises(ValueError):
+                w.check_material_stage(dict(child, material_stage=dict(proposed, **delta)), 'V2')
 
     def test_pre_pickup_transfer_needs_real_failure_empty_queue_and_original_stock(self):
         from types import SimpleNamespace

@@ -198,7 +198,7 @@ class CargoOperations(ProfiledDocks):
             or j.get('change') or j.get('cut') or j.get('cancel') or j.get('interruption')
             or j.get('exchange') or j.get('cycle_pallet') or j.get('bay_pair') or j.get('rotation_id')
             or j.get('from_clearance') or j.get('next_job') or j.get('dependency')
-            or j.get('blocked_send') or j.get('missing')
+            or j.get('blocked_send') or j.get('missing') or j.get('material_stage')
             or steps[0]['stage'] != 'approach' or steps[0].get('motion') not in ('approach','staging')
             or any(m.get('operation') or m.get('recognize') for m in j['segments'])
             or len(j['segments']) != len(states)

@@ -69,6 +69,10 @@ class ApproachGrants:
                 and self.workshop_match(name, early[0][0])
             ):
                 continue
+            if job.get('id') in getattr(self, 'material_holds', {}) and any(
+                self.workshop_role(b) not in ('stop', 'gate') and b not in ('YOUT', 'GEXT') for _, b in early
+            ):
+                continue
             if checks:
                 claim = tuple(roads.cells(a, b) for a, b in early) + (roads.stop_cells(parking),)
                 if checks.blocked(name, claim):
@@ -115,6 +119,9 @@ class ApproachGrants:
         rank = business_rank(job, clock, self.policy)[0]
         for other in peers:
             if other['state'] != 'awaiting_road' or other['id'] == job['id'] or other.get('bay_stop'):
+                continue
+            if other.get('material_stage') and not other['material_stage'].get('release'):
+                # A truck waiting for physical stock cannot claim its parent's workcells.
                 continue
             prior = business_rank(other, clock, self.policy)[0]
             if rank[:2] < prior[:2]:
@@ -219,11 +226,18 @@ class ApproachGrants:
                 j['received_ns'],
             )
         )
+        by_id = {j['id']: j for j in jobs}
         for j in waiting:
             if j.get('rotation_id') and not self.ready_dock_cycle(j, jobs):
                 continue
             name = j['vehicle']
             u = self.units[name]
+            stage = j.get('material_stage')
+            if stage:
+                release = self.material_release(j, by_id)
+                if not release:
+                    self.waiting[j['id']] = '空载停稳，等待 ' + stage['job'] + ' 卸货并清场'
+                    continue
             claim = self.work_exits[name]
             blockers = self.blocking(name, claim, areas)
             paired = self.pair_candidate(j, jobs, areas, blockers, claim) if blockers else None
@@ -233,6 +247,18 @@ class ApproachGrants:
                 continue
             self.recheck_approach(j, u, u.observe(), active=True)
             self.verify_fleet_control(name, claim)
+            if stage:
+                try:
+                    bins = [
+                        self.bin_state(u, stage['source'], True),
+                        self.bin_state(u, stage['target'], False),
+                    ]
+                except (OSError, ValueError) as exc:
+                    self.waiting[j['id']] = '待料停点未获放行，' + str(exc)
+                    continue
+                stage.update(bins=bins, release=release, rechecked_ns=time.perf_counter_ns())
+                if not release.get('parked'):
+                    j['cleared_before_park'] = [release]
             j['approach_receipt']['released_ns'] = time.perf_counter_ns()
             j.setdefault('completed_legs', []).append(j['segments'])
             j['leg'] = 1

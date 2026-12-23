@@ -2078,10 +2078,27 @@ class RoboKitFleet(
             and self.plan_energy(idle, areas, pending)
         ):
             pending = [j for j in self.open_jobs() if j['state'] == 'queued']
-        pending = self.available_orders(pending, jobs)
+        available = self.available_orders(pending, jobs)
+        # In the isolated shop, a pending physical return may have a real
+        # garage approach independent of the first truck. Keep stock validation
+        # unchanged, and give ready traffic first choice of vehicles and routes.
+        self.material_holds = {}
+        if self.lab and self.cfg.get('zoning', {}).get('initial_stock') and not self.barrier_cells:
+            by_id = {j['id']:j for j in jobs}
+            ready_ids = {j['id'] for j in available}
+            for j in pending:
+                if j['id'] in ready_ids or j.get('waiting_for'):
+                    continue
+                ticket = self.pending_pallet(j, by_id)
+                if ticket:
+                    self.material_holds[j['id']] = ticket
+                    available.append(j)
+        pending = available
         self.busy_heads = {j['vehicle']: j for j in jobs if self.appendable(j)}
         self.pending_release = {j['vehicle']:j for j in jobs if j.get('vehicle')}
         self.prepare_selection(pending, jobs, idle)
+        if self.material_holds:
+            pending.sort(key=lambda row: row['id'] in self.material_holds)
         self.prepare_quotes(pending,idle)
         self.latest_obstructions = {}
         self.grant_pending(pending, idle, areas, moving, stops, waits)
@@ -2134,6 +2151,7 @@ class RoboKitFleet(
             if j['kind'] == 'charge' and j['goals'][0] in self.controls['chargers']:
                 self.waiting[j['id']] = '充电桩已隔离，等待复核或取消未发任务'
                 continue
+            material = getattr(self, 'material_holds', {}).get(j['id'])
             bids, refusals = [], Counter()
             occupied_by = set()
             offers = []
@@ -2205,13 +2223,14 @@ class RoboKitFleet(
                     refusals[reason] += 1
                     continue
                 blockers = checks.blocked(name,cells) if checks else self.blocking(name, cells, areas)
-                if not blockers:
+                if not blockers and not material:
                     cooperation=self.preserve_departure(j,name,legs,cells,distance,areas,idle)
                     if cooperation:
                         legs,cells,distance,plan['cooperation']=cooperation
                         metrics=self.projected(name,planned,legs,distance)
-                if blockers:
-                    self.record_conflict(j, name, blockers, legs[0])
+                if blockers or material:
+                    if blockers:
+                        self.record_conflict(j, name, blockers, legs[0])
                     exclusions = self.routing_exclusions(name, areas)
                     replacement = None
                     # A retired or parked vehicle has no proof of future departure.
@@ -2220,6 +2239,8 @@ class RoboKitFleet(
                               if set(blockers) <= moving else None)
                     if staged:
                         early, permit, plan = staged
+                        if material:
+                            plan['material_stage'] = material
                         replacement = (early,permit,distance)
                         planned = dict(j, **plan)
                     if self.supports('detour', name) and self.cfg.get('reroute', True) and j['kind'] in EMPTY:
@@ -2239,10 +2260,10 @@ class RoboKitFleet(
                     if replacement:
                         metrics = self.projected(name, planned, replacement[0], replacement[2])
                     if not replacement or p['battery_level'] < metrics[2] + 0.2:
-                        if not replacement and checks:
+                        if not replacement and checks and not material:
                             self.after_clearance_bid(estimates,planned,name,start,legs,distance,metrics,
                                                      p['battery_level'],blockers,quotation_ns)
-                        reason = '等待清场 ' + ','.join(blockers)
+                        reason = ('等待清场 ' + ','.join(blockers) if blockers else '实物未清场且无独立车库停点')
                         occupied_by.update(blockers)
                         refusals[reason] += 1
                         if selected:
@@ -2255,9 +2276,11 @@ class RoboKitFleet(
                 )
                 bids.append(proposal)
                 if self.cfg.get('append_routes') and self.policy['mode'] not in ('classic', 'distance'):
-                    self.price_quote(planned, legs, metrics, proposal,
-                                     delay=self.conflict_delay(blockers,at_ns=quotation_ns)
-                                     if planned.get('approach_stop') else 0.)
+                    pending_cars = set(blockers)
+                    if material:
+                        pending_cars.add(material['vehicle'])
+                    delay = self.conflict_delay(pending_cars, at_ns=quotation_ns) if planned.get('approach_stop') else 0.
+                    self.price_quote(planned, legs, metrics, proposal, delay=delay)
                 if planned.get('approach_stop'):
                     delayed[name] = proposal, blockers
                 cost = proposal['score']
@@ -2271,7 +2294,7 @@ class RoboKitFleet(
                 assigned = next((o for o in offers if o[1]==joint['robot']), None)
                 if assigned and not assigned[5]:
                     best=assigned
-            successor = self.offer_append(j, areas, bids, refusals, best)
+            successor = None if material else self.offer_append(j, areas, bids, refusals, best)
             if successor:
                 self.attach(j, successor, areas, bids, refusals, uid())
                 continue
@@ -2310,6 +2333,9 @@ class RoboKitFleet(
             if j.get('approach_stop'):
                 self.work_exits[name]=self.route_area(legs[1:])
             self.record_selection(j, name, bids, refusals)
+            if material:
+                require(j.get('material_stage') and j.get('approach_stop'), '准备接货必须分段授权')
+                j['selection']['reason'] += ' · 仅进车库等候点，待前车实物清场复核'
             if j.get('cooperation'):
                 j['selection']['reason']+=' · 留出 '+','.join(j['cooperation']['vehicles'])+' 出库通道'
             if joint:
@@ -2376,6 +2402,8 @@ class RoboKitFleet(
             moving.add(name)
             self.pending_release[name]=j
             j.update(vehicle=name, start=start, legs=legs, leg=0, grant=uid())
+            if material:
+                j['material_stage'].update(assigned=name, authority=j['grant'])
             self.dispatch_leg(j, self.units[name], batch)
         self.flush_grants(batch)
 

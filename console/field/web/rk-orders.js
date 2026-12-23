@@ -92,6 +92,8 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(['executing','paused'].includes(j.state)&&!empty.includes(j.kind)&&j.kind!=='chain')
       list.push('须核实作业与退出，不能直接撤销或改派');
     if(j.selection?.reason)list.push(j.selection.reason);
+    if(j.material_stage)list.push('托盘 '+j.material_stage.tag+' · '+j.material_stage.job+
+      (j.material_stage.release?' 已核实清场及取卸位':' · 仅空驶至 '+j.approach_stop+'，未放行取货'));
     if(j.decision?.rank)list.push(j.decision.rank);
     if(j.dependency)list.push('前单 '+j.dependency.id+(j.dependency.released_ns?' 已结束':'，连续路权保留中'));
     if(j.selection?.chosen?.finish_s!=null)list.push('预计 '+j.selection.chosen.finish_s+' s');

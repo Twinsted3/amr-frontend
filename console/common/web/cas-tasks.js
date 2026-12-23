@@ -243,6 +243,10 @@
       return ['issue', '状态待核'];
     }
     if (row.state==='awaiting_road' && row.bay_stop) return ['running','等待驶离'];
+    if (row.material_stage && !row.material_stage.release) {
+      if (row.state==='executing') return ['running','空载接近'];
+      if (row.state==='awaiting_road') return ['running','等待放行'];
+    }
     return groups[row.state] || ['issue', '待确认'];
   }
 
@@ -598,6 +602,11 @@
         ['最新反馈', row.detail || row.reason]);
     }
     if(row.selection?.reason)labels.push(['选车依据',row.selection.reason]);
+    if(row.material_stage) {
+      const stage=row.material_stage;
+      labels.push(['实物前单',stage.job+' · 托盘 '+stage.tag],
+        ['取货放行',stage.release?'已核实前车清场和取卸位':'仅授权空驶至 '+row.approach_stop+'，须核实前车清场和取卸位']);
+    }
     if(row.custody)labels.push(['实物归属',row.custody.holder||'待核实'],['托盘标签',row.custody.tag]);
     if(row.bypassed_parking)labels.push(['清场后接续',row.successor+' · 未经过 '+row.bypassed_parking]);
     if(row.from_clearance)labels.push(['前单清场点',row.from_clearance.station]);

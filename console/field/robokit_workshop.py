@@ -194,6 +194,237 @@ class WorkshopAccess:
             verified_ns=held['cleared_ns'],
         )
 
+    def pending_pallet(self, job, by_id):
+        """A real empty approach may overlap another truck's delivery.
+
+        Only a single, already assigned, matching pallet transfer qualifies.
+        Never let a queued promise, a chain of promises or an unverified receipt
+        authorize movement. The child's first grant ends in the garage.
+        """
+        parents = job.get('stock_after', ())
+        if (
+            not self.lab
+            or not self.cfg.get('zoning', {}).get('initial_stock')
+            or len(parents) != 1
+            or len(job.get('stock_moves', ())) != 1
+            or job['kind'] != 'transport'
+            or not job.get('dock_heights')
+            or job.get('spec', {}).get('robot')
+            or not job.get('auto_park')
+            or job['state'] != 'queued'
+            or job.get('vehicle')
+            or job.get('grant')
+            or self.policy['mode'] not in ('adaptive', 'balanced')
+        ):
+            return
+        parent = by_id.get(parents[0])
+        if not parent or (
+            parent.get('state') not in ('executing', 'awaiting_road')
+            or not parent.get('grant')
+            or not parent.get('vehicle')
+            or not parent.get('dock_steps')
+            or parent['kind'] != 'transport'
+            or parent.get('stock_after')
+            or parent.get('vehicle') in self.busy
+            or parent['map_id'] != self.mid
+            or job['map_id'] != self.mid
+            or parent['leg'] >= len(parent['dock_steps']) - 1
+            or parent.get('bay_stop')
+            or parent['leg']
+            and parent['state'] == 'awaiting_road'
+            or any(
+                row.get(key)
+                for row in (parent, job)
+                for key in (
+                    'cycle_pallet',
+                    'refill_for',
+                    'waiting_for',
+                    'retired',
+                    'dependency',
+                    'next_job',
+                    'exchange',
+                    'interruption',
+                    'interruptions',
+                    'cancel',
+                    'change',
+                    'changes',
+                    'cut',
+                    'blocked_send',
+                    'missing',
+                    'rotation_id',
+                    'material_stage',
+                    'yield_order',
+                )
+            )
+        ):
+            return
+        src, dst, tag = job['stock_moves'][0]
+        if not tag or parent.get('stock_moves') != [[dst, src, tag]]:
+            return
+        # An uncongested automatic truck can take the return at its clearance
+        # point without a second empty trip. Leave that choice to direct_job.
+        # An explicit parking destination, interlocked exit or an earlier truck
+        # already at the same production entrance takes that shortcut away.
+        competing = []
+        if parent.get('auto_park') and not parent.get('bay_pair'):
+            import time
+            from field.robokit_policy import business_rank
+
+            now = time.time()
+            rank = business_rank(job, now, self.policy)[0][:2]
+            competing = [
+                row['id']
+                for row in by_id.values()
+                if row['id'] not in (parent['id'], job['id'])
+                and row.get('approach_stop')
+                and not row.get('leg')
+                and row.get('state') in ('executing', 'awaiting_road')
+                and row.get('vehicle')
+                and self.workshop_match(row['vehicle'], src)
+                and not row.get('material_stage')
+                and business_rank(row, now, self.policy)[0][:2] <= rank
+            ]
+            if not competing:
+                return
+        seen = parent.get('custody') or {}
+        if seen and (seen.get('tag') != tag or seen.get('state') not in ('aboard', 'at_station')):
+            return
+        first = next(
+            (
+                e
+                for e in parent.get('wire_sends', ())
+                if e['leg'] == 0
+                and e['grant'] == parent['grant']
+                and e['vehicle'] == parent['vehicle']
+                and (e.get('reply_ns') or e.get('feedback_ns'))
+            ),
+            None,
+        )
+        if first is None:
+            return
+        return dict(
+            job=parent['id'],
+            vehicle=parent['vehicle'],
+            grant=parent['grant'],
+            map_id=self.mid,
+            source=src,
+            target=dst,
+            tag=tag,
+            segment=first['task_id'],
+            observed_ns=first.get('reply_ns') or first['feedback_ns'],
+            competing=competing,
+        )
+
+    def material_release(self, job, by_id):
+        stage = job['material_stage']
+        identity = stage['job']
+        parent = by_id.get(identity)
+        if not parent:
+            with self.dispatch.lock:
+                raw = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (identity,)).fetchone()
+            parent = json.loads(raw[0]) if raw else None
+        src, dst, tag = stage['source'], stage['target'], stage['tag']
+        if (
+            not parent
+            or not self.lab
+            or not self.cfg.get('zoning', {}).get('initial_stock')
+            or not tag
+            or job.get('stock_after') != [identity]
+            or job.get('stock_moves') != [[src, dst, tag]]
+            or parent.get('stock_moves') != [[dst, src, tag]]
+            or stage.get('map_id') != job['map_id']
+            or job['map_id'] != self.mid
+            or parent.get('map_id') != self.mid
+            or parent.get('vehicle') == job['vehicle']
+        ):
+            return
+        if parent['state'] == 'executing':
+            proof = self.released_pallet(parent)
+            if not proof:
+                return
+        elif parent['state'] == 'succeeded' and parent.get('complete_ns'):
+            held = parent.get('custody') or {}
+            if not (
+                parent.get('grant') == held.get('grant')
+                and parent.get('vehicle') == held.get('vehicle')
+                and held.get('state') == 'at_station'
+                and held.get('holder') == src
+                and held.get('observed') == []
+                and held.get('tag') == tag
+                and held.get('cleared_ns')
+                and held['cleared_ns'] <= parent['complete_ns']
+                and held.get('map_id') == self.mid
+            ):
+                return
+            proof = dict(
+                job=identity,
+                vehicle=parent['vehicle'],
+                grant=parent['grant'],
+                map_id=self.mid,
+                source=dst,
+                station=src,
+                tag=tag,
+                verified_ns=parent['complete_ns'],
+                parked=True,
+            )
+        else:
+            return
+        if self.stock_available(job, set(by_id) - {identity}):
+            return proof
+
+    def check_material_stage(self, job, name):
+        stage = job.get('material_stage')
+        if not stage:
+            return
+        require(
+            self.lab
+            and self.cfg.get('zoning', {}).get('initial_stock')
+            and job['kind'] == 'transport'
+            and job.get('approach_stop')
+            and job['dock_steps'][0].get('motion') == 'staging'
+            and job.get('stock_after') == [stage['job']]
+            and stage['vehicle'] != name
+            and stage.get('assigned') == name == job['vehicle']
+            and stage.get('authority') == job['grant']
+            and stage.get('segment')
+            and stage.get('observed_ns')
+            and job['map_id'] == stage['map_id'] == self.mid
+            and job['stock_moves'] == [[stage['source'], stage['target'], stage['tag']]]
+            and job['spec']['pickup'] == stage['source']
+            and job['spec']['target'] == stage['target']
+            and job['dock_steps'][1]['motion'] == 'approach'
+            and not job.get('dependency')
+            and job['goals'][0] == job['legs'][0][-1][1] == job['approach_stop']
+            and job['legs'][1][0][0] == job['approach_stop']
+            and all(
+                self.workshop_role(b) in ('stop', 'gate') or b in ('YOUT', 'GEXT') for a, b in job['legs'][0]
+            ),
+            '待料空驶超出车库或绑定信息不符',
+        )
+        if job['leg'] == 0:
+            require(not stage.get('release') and not job.get('cargo_tag'), '取货条件未核清前只允许首段空驶')
+            return
+        release = stage.get('release') or {}
+        receipt = job.get('approach_receipt') or {}
+        require(
+            release.get('job') == stage['job']
+            and release.get('tag') == stage['tag']
+            and release.get('vehicle') != name
+            and release.get('map_id') == self.mid
+            and release.get('station') == stage['source']
+            and release.get('source') == stage['target']
+            and release.get('grant')
+            and release.get('verified_ns')
+            and release['verified_ns'] <= stage.get('rechecked_ns', 0) <= receipt.get('released_ns', 0)
+            and receipt.get('grant') == job['grant']
+            and receipt.get('vehicle') == name
+            and receipt.get('station') == job['approach_stop']
+            and len(stage.get('bins', ())) == 2
+            and all(type(x) is int and x > 0 for x in stage['bins'])
+            and stage['bins'][0] < stage['bins'][1],
+            '前单卸货、驶离和新车取卸口复核未通过，禁止进入生产通道',
+        )
+
     def available_orders(self, pending, jobs):
         waiting = [j for j in pending if not j.get('waiting_for')]
         active = {j['id'] for j in jobs}
@@ -460,6 +691,7 @@ class WorkshopAccess:
         return dict(job, spec=dict(spec, exit=chosen), goals=job['goals'][:-1] + [chosen], **data)
 
     def check_workshop_grant(self, j, name):
+        self.check_material_stage(j, name)
         policy = self.cfg.get('zoning')
         if not policy:
             return

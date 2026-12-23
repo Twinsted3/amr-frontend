@@ -137,6 +137,8 @@ class Interruptions:
             self.suspend_interrupted(j, u, meta)
 
     def suspend_interrupted(self, j, u, meta):
+        if j.get('material_stage'):
+            meta['material_stage'] = j.pop('material_stage')
         j.setdefault('interruptions', []).append(meta)
         if j.get('dock_order'):
             j.update(j.pop('dock_order'))
