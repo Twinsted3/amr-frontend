@@ -47,6 +47,40 @@ class WorkshopStrategy(unittest.TestCase):
         self.assertFalse(control_in_time(t0, None, border))
         self.assertFalse(control_in_time(t0, border, t0 - 1))
 
+    def test_idle_release_matches_the_observed_occupant_not_only_the_waiting_order(self):
+        from robokit_coil_audit import release_for_obstruction
+
+        risk = dict(
+            phase='held_destination',
+            job='peak-V23',
+            owner='V21',
+            blockers=['V21'],
+            target='BW07',
+            map_id=2,
+            detected_ns=10,
+        )
+        case = dict(kind='idle_release', cause='peak-V22', map_id=2, current_blocker='V21', yield_job='exit')
+        first = dict(job='exit', source='BW07', vehicle='V21', feedback_ns=23, motion_ns=28, output_ns=20)
+        sent = {'V21': [4, 20], 'V22': [15]}
+        self.assertTrue(release_for_obstruction(risk, case, first, sent))
+        self.assertTrue(release_for_obstruction(dict(risk, store='BW07', target='door'), case, first, sent))
+        self.assertFalse(release_for_obstruction(risk, case, first, {'V21': [14, 20]}))
+        self.assertFalse(
+            release_for_obstruction(
+                risk, dict(case, cause=risk['job'], current_blocker='V22'), dict(first, vehicle='V22'), sent
+            )
+        )
+        for k, v in (
+            ('source', 'BW06'),
+            ('vehicle', 'V22'),
+            ('feedback_ns', None),
+            ('motion_ns', None),
+            ('job', 'other'),
+            ('output_ns', 9),
+        ):
+            self.assertFalse(release_for_obstruction(risk, case, dict(first, **{k: v}), sent), k)
+        self.assertFalse(release_for_obstruction(risk, dict(case, map_id=1), first, sent))
+
     def test_queue_estimate_uses_live_intersecting_work_once_and_preserves_permits(self):
         import copy
         from types import SimpleNamespace

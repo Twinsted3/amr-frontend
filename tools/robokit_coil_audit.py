@@ -49,6 +49,35 @@ def control_in_time(detected_ns, output_ns, confirmation_ns):
     )
 
 
+def release_for_obstruction(risk, case, first, issued):
+    """A later occupant of the same stall cannot resolve an earlier conflict.
+
+    Two stopped applicants can be delayed by the *same* idle owner. Accept
+    that departure for both only when its location matches and the owner
+    has received no other instructions since the risk was detected.
+    """
+    owner = risk.get('owner')
+    station = risk.get('store') or risk.get('target')
+    if (
+        risk.get('phase') != 'held_destination'
+        or not owner
+        or not station
+        or risk.get('blockers') != [owner]
+        or case.get('kind') != 'idle_release'
+        or case.get('map_id') != risk.get('map_id')
+        or case.get('current_blocker') != owner
+        or case.get('yield_job') != first.get('job')
+        or first.get('vehicle') != owner
+        or not first.get('feedback_ns')
+        or not first.get('motion_ns')
+        or first.get('source') != station
+        or not first.get('output_ns')
+        or first['output_ns'] < risk['detected_ns']
+    ):
+        return False
+    return not any(risk['detected_ns'] <= t < first['output_ns'] for t in issued.get(owner, ()))
+
+
 def calibrated_submission(ms, clocks, remote, lo, hi):
     """Timestamp at submission, retaining the full observed drift for the 1 s test.
 
@@ -477,6 +506,11 @@ def audit(root):
     # A plan or database transition without independent enqueue/feedback is not an output.
     evidence = {x['id']: x for x in dispatch}
     controls = defaultdict(list)
+    departures, issued = defaultdict(list), defaultdict(list)
+    for group in batches.values():
+        for batch in group:
+            if batch.get('issued'):
+                issued[batch['vehicle']].append(batch['issued'])
     for case in cases:
         identity = case['id']
         members = [case['cause']] if case.get('kind') == 'idle_release' else list(case['jobs'].values())
@@ -512,6 +546,7 @@ def audit(root):
                     vehicle=chosen['vehicle'],
                     grant=chosen['grant'],
                     segment=chosen['ids'][0],
+                    source=by_task[chosen['ids'][0]][2]['source_id'],
                     yield_job=row.get('yield_order') == identity,
                     output_ns=chosen['issued'],
                     accepted_ns=chosen['enter'],
@@ -646,6 +681,8 @@ def audit(root):
             case['all_clear_ms'] = (
                 duration(case.get('last_ns'), case['first_ns']) if case['phase'] == 'resolved' else None
             )
+            if case.get('kind') == 'idle_release':
+                departures[first['vehicle']].append((case, first))
             for k in members:
                 controls[k].append((identity, first))
     for c in conflicts:
@@ -659,7 +696,14 @@ def audit(root):
         c['effective_job'] = key if b else None
         c['effective_action'] = c.get('action')
         c['effective_segment'] = b['ids'][0] if b else None
-        for identity, control in controls.get(key, []):
+        matches = controls.get(key, [])
+        if c.get('phase') == 'held_destination':
+            matches = [
+                (case['id'], departure)
+                for case, departure in departures.get(c.get('owner'), ())
+                if release_for_obstruction(c, case, departure, issued)
+            ]
+        for identity, control in matches:
             if t0 <= control['output_ns'] < (c['output_ns'] or math.inf):
                 c.update(
                     case_id=identity,
