@@ -105,7 +105,9 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       const buttons=active?acts(j).map(op=>'<button data-job="'+escape(j.id)+'" data-act="'+op+'">'+titles[op]+'</button>').join(''):'';
       const route=j.gate&&j.leg===0?[j.gate,j.spec.target]:[...j.goals];
       if (j.auto_park && !j.vehicle && route.at(-1)===j.spec.exit) route[route.length-1]='自动停靠';
-      const received=!!j.wire_sends?.some(x=>x.reply_ns||x.feedback_ns);
+      const received=!!(j.grant && j.vehicle && j.wire_sends?.some(x=>
+        x.grant===j.grant && x.vehicle===j.vehicle &&
+        (x.reply_ns || x.feedback_ns && x.feedback_states?.length && x.feedback_states.every(k=>[1,2,3,4].includes(k)))));
       return '<tr data-order="'+escape(j.id)+'" data-received="'+received+'"><td>'+escape(j.id)+'<small>'+escape(names[j.kind]||j.kind)+
         ' · '+(j.urgent?'插队':j.priority===100?'紧急':j.priority===-100?'低':'普通')+'</small></td>'+
         [j.vehicle||j.spec.robot||'自动',route.join(' → '),stateName(j)+(received?' · 已回证':'')+

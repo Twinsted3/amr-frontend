@@ -10,6 +10,12 @@
       <button type="button" id="cas-task-new" class="primary" disabled>新建任务</button>
       <button type="button" id="cas-task-refresh" disabled>刷新</button></div>
   </div>
+  <div id="cas-task-origin" class="cas-task-origin" role="group" aria-label="任务来源" hidden>
+    <button type="button" data-cas-origin="business" aria-pressed="true">业务单 <strong>—</strong></button>
+    <button type="button" data-cas-origin="system" aria-pressed="false">系统任务 <strong>—</strong></button>
+    <button type="button" data-cas-origin="all" aria-pressed="false">全部 <strong>—</strong></button>
+    <span id="cas-task-extra"></span>
+  </div>
   <div class="cas-task-stats" id="cas-task-stats" aria-label="路径任务统计" inert data-cas-init>
     <button type="button" data-cas-filter="total" aria-pressed="false">
       <span class="cas-task-stat-icon" aria-hidden="true">
@@ -36,9 +42,9 @@
       <span class="cas-task-stat-value"><strong data-cas-stat="pending">—</strong>待分配</span>
     </button>
   </div>
-  <p id="cas-task-archive" hidden>此页列出草稿、进行中的订单和近期已结记录。更早的订单请在<a href="/tasks/fleet#rk-history">车队历史</a>按单号查询。</p>
+  <p id="cas-task-archive" hidden>当前统计含草稿、在办和近期已结任务。更早的订单请在<a href="/tasks/fleet#rk-history">车队历史</a>按单号查询。</p>
   <form class="cas-task-filters" id="cas-task-filters" aria-label="筛选任务" inert data-cas-init>
-    <label><span class="cas-task-visually-hidden">任务搜索</span><input name="search" type="search" maxlength="100" placeholder="搜索任务编号、名称或类型"></label>
+    <label><span class="cas-task-visually-hidden">任务搜索</span><input name="search" type="search" maxlength="100" placeholder="搜索编号、名称、车号或站点"></label>
     <label><span class="cas-task-visually-hidden">任务状态</span><select name="state">
       <option value="">全部状态</option><option value="pending">待执行</option><option value="running">进行中</option>
       <option value="paused">已暂停</option><option value="completed">已完成</option>

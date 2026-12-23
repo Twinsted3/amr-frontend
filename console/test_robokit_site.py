@@ -295,11 +295,29 @@ class SiteTests(unittest.TestCase):
         self.assertTrue(summary['more'])
         self.assertEqual([j['id'] for j in summary['jobs']], [f'history-{n}' for n in range(4095, 3995, -1)])
         self.assertTrue(all(j['archived'] and not j['confirmed'] for j in summary['jobs']))
+        older=self.site.history({'view':['tasks'],'limit':['100'],'before':[str(summary['before'])]})
+        self.assertEqual([j['id'] for j in older['jobs']], [f'history-{n}' for n in range(3995,3895,-1)])
         self.assertNotIn('archived', self.site.history({'id': ['history-1']})['jobs'][0])
         for query in ({'view': ['tasks'], 'id': ['history-1']}, {'view': ['other']},
                       {'view': ['tasks', 'tasks']}, {'view': ['tasks'], 'limit': ['101']}):
             with self.assertRaises(ValueError):
                 self.site.history(query)
+
+    def test_archive_distinguishes_support_and_checks_current_vehicle_receipt(self):
+        from field.robokit_orders import summary_order
+        sent=dict(grant='old',vehicle='V1',reply_ns=10)
+        row=dict(vehicle='V11',grant='new',spec=dict(target='A11'),wire_sends=[sent])
+        summary=lambda **extra:summary_order(json.dumps(dict(row,**extra)))
+        self.assertFalse(summary()['confirmed'])
+        self.assertFalse(summary(grant='old')['confirmed'])
+        self.assertFalse(summary(vehicle='V1')['confirmed'])
+        self.assertTrue(summary(vehicle='V1',grant='old')['confirmed'])
+        feedback=dict(grant='new',vehicle='V11',feedback_ns=13)
+        self.assertFalse(summary(wire_sends=[dict(feedback,feedback_states=[4,5,6])])['confirmed'])
+        self.assertTrue(summary(wire_sends=[dict(feedback,feedback_states=[4,2,1])])['confirmed'])
+        self.assertIsNone(summary()['system_task'])
+        self.assertEqual(summary(yield_order='other')['system_task'],'腾位')
+        self.assertEqual(summary(energy={'reason':'low'})['system_task'],'补能')
 
     def test_state_poll_starts_at_latest_valid_terminal_event(self):
         self.recent_history(True)

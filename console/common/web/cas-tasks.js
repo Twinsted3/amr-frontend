@@ -39,14 +39,17 @@
   let mode = query.get('tab') === 'chain' ? 'chain' : 'path';
   let requested = query.get('task');
   let records = {path: [], chain: []}, live = {}, nativeMap = {};
-  let archive = {jobs: []}, archiveError = '', archiveKey = '';
+  let archive = {jobs: []}, archiveError = '', archiveKey = '', origin = 'business';
   const closed = new Set(['succeeded','cancelled','rejected','failed']);
   let recordErrors = {path: '', chain: ''}, liveError = '', readWarning = '';
   const stateUnavailable = '调度状态暂不可用，列表仅供查看。请等待自动更新或点击刷新。';
   const draftUnavailable = '草稿列表未更新，请刷新后再操作。';
   const readTimeout = '读取超时，请点击刷新。';
   let draftKey, batch = null, batchVersion = 0;
-  const submitted = ids => window.dispatchEvent(new CustomEvent('amr-submit',{detail:ids}));
+  const submitted = ids => {
+    if (origin==='system') origin='business';
+    window.dispatchEvent(new CustomEvent('amr-submit',{detail:ids}));
+  };
   let page = 1, editing = null, editRequest = 0, mapSelection = null, stations = [];
   let filtersApplied = {}, busy = false, refreshPending = false, refreshStored = false, loaded = false;
 
@@ -107,11 +110,22 @@
     }
     if (!force && key===archiveKey) return;
     try {
-      const page = await readList('/api/field/fleet/history?view=tasks&limit=100');
-      if (!Array.isArray(page.jobs) || page.jobs.some(j=>!j.archived || !closed.has(j.state))) {
-        throw new Error('订单归档数据不完整');
+      const jobs = [];
+      let cursor = null, more = false;
+      // Auto-vacating a full batch can add nearly one support order per truck.
+      // Bound the recent window and follow the stable row cursor, never a page offset.
+      for (let i=0; i<2; i++) {
+        const result = await readList('/api/field/fleet/history?view=tasks&limit=100'+
+          (cursor?'&before='+encodeURIComponent(cursor):''));
+        if (!Array.isArray(result.jobs) || result.jobs.some(j=>!j.archived || !closed.has(j.state))) {
+          throw new Error('订单归档数据不完整');
+        }
+        jobs.push(...result.jobs);
+        cursor=result.before;
+        more=result.more;
+        if (!more || !cursor) break;
       }
-      archive = page;
+      archive = {jobs, more};
       archiveError = '';
     } catch (error) {
       archiveError = '部分已结记录未读到，请刷新。' + error.message;
@@ -191,13 +205,19 @@
     return station ? {station} : null;
   }
 
+  function supportTask(row) {
+    if (row.system_task) return row.system_task;
+    return row.energy ? '补能' : row.yield_order || row.relocation ? '腾位' : '';
+  }
+
   function liveRecords() {
     if(live.profile==='rk') {
       // In-flight data always wins, including an order with a protected stop.
       const jobs = new Map(archive.jobs.map(j=>[j.id,j]));
       for (const j of live.tasks) jobs.set(j.id,j);
       return [...jobs.values()].filter(j=>j.kind!=='chain').map(j=>({
-        ...j,bucket:'native',token:'native:'+j.id,taskName:j.id,robot:j.vehicle||j.spec.robot,
+        ...j,bucket:'native',token:'native:'+j.id,robot:j.vehicle||j.spec.robot,
+        taskName:supportTask(j) ? '自动'+supportTask(j)+' · '+(j.vehicle||j.spec.robot||'待定')+' → '+j.spec.target : j.id,
         waypoint:j.spec.work?.via||[],taskType:j.kind==='charge'?'charging':j.kind,
         startPos:slot(j.spec.pickup||j.start),endPos:slot(j.spec.target),endPoint:j.spec.exit,
         pry:j.priority===100?'high':j.priority===-100?'low':'medium',created_at:j.created?new Date(j.created*1000).toISOString():''
@@ -359,7 +379,9 @@
         '"' + (blocked ? ' disabled title="' + escape(blocked) + '"' : '') + '>' + label + '</button>';
     }).join('');
     const compact = steps ? [3] : [2, 7, 8, 9, 10];
-    const confirmed = row.archived ? row.confirmed : row.wire_sends?.some(x=>x.reply_ns||x.feedback_ns);
+    const confirmed = row.archived ? row.confirmed : row.grant && row.vehicle && row.wire_sends?.some(x=>
+      x.grant===row.grant && x.vehicle===row.vehicle &&
+      (x.reply_ns || x.feedback_ns && x.feedback_states?.length && x.feedback_states.every(k=>[1,2,3,4].includes(k))));
     return '<tr data-order="'+escape(row.id)+'" data-received="'+!!confirmed+'">' + values.map((value, index) => {
       const classes = index === 0 ? ' class="cas-task-id" title="' + escape(value) + '"'
         : compact.includes(index) ? ' class="cas-task-nowrap"' : '';
@@ -399,10 +421,25 @@
   }
 
   function draw() {
-    const listed = rows();
+    const allRows = rows();
     const archiveIssue = mode==='path' ? archiveError : '';
     const incomplete = !sim && Boolean(recordErrors[mode] || liveError || archiveIssue);
     const countsReady = loaded && !incomplete;
+    const system = mode==='path' && live.workshop ? allRows.filter(supportTask) : [];
+    const split = system.length>0;
+    el('origin').hidden=!split;
+    if (split) {
+      const totals = {system:system.length, business:allRows.length-system.length, all:allRows.length};
+      for (const button of el('origin').querySelectorAll('[data-cas-origin]')) {
+        const key=button.dataset.casOrigin;
+        button.setAttribute('aria-pressed',String(key===origin));
+        button.querySelector('strong').textContent=countsReady?totals[key]:'—';
+      }
+      const active=system.filter(r=>!closed.has(r.state)).length;
+      const issues=system.filter(r=>status(r)[0]==='issue').length;
+      el('extra').textContent=countsReady ? '系统自动补能与腾位 · '+active+' 笔在办'+(issues?' · '+issues+' 笔异常或待核':'') : '';
+    }
+    const listed=!split || origin==='all'?allRows:origin==='system'?system:allRows.filter(row=>!supportTask(row));
     el('table').setAttribute('aria-busy', String(!loaded));
     for (const button of root.querySelectorAll('[data-cas-kind]')) {
       button.setAttribute('aria-pressed', String(button.dataset.casKind === mode));
@@ -464,7 +501,7 @@
       readWarning = '';
     }
     if (requested && mode === 'path') {
-      const row = listed.find(item => item.id === requested);
+      const row = allRows.find(item => item.id === requested);
       if (row && !el('form-dialog').open) {
         requested = null;
         view(row);
@@ -937,6 +974,15 @@
   }
 
   root.addEventListener('click', event => {
+    const scope=event.target.closest('[data-cas-origin]');
+    if (scope) {
+      origin=scope.dataset.casOrigin;
+      page=1;
+      filters.reset();
+      filtersApplied={};
+      draw();
+      return;
+    }
     const summary=event.target.closest('[data-cas-filter]');
     if(summary){
       const key=summary.dataset.casFilter;

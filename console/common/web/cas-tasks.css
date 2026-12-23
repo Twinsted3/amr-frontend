@@ -34,6 +34,28 @@
   color: #fff;
   font-weight: 600;
 }
+.cas-task-origin {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  color: #d9edff;
+}
+.cas-task-origin > button {
+  color: #eaf4ff;
+  border: 1px solid #83b5df;
+  border-radius: 4px;
+  background: transparent;
+  padding: 6px 14px;
+  min-height: 32px;
+}
+.cas-task-origin > button strong { margin-left: 4px; font-variant-numeric: tabular-nums; }
+.cas-task-origin > button:hover { background:#155d9c; }
+.cas-task-origin > button[aria-pressed="true"] { background: #fff; color: #125ca4; border-color: #fff; }
+#cas-task-extra { margin-left: 8px; }
+#cas-task-archive { color: #e0f0ff; margin: 0; font-size: 13px; }
+#cas-task-archive a { color: white; text-decoration: underline; text-underline-offset: 3px; }
 .cas-task-stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

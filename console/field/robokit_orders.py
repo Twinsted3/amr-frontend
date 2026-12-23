@@ -23,6 +23,17 @@ def public_order(job):
     return job
 
 
+def received_by_current_vehicle(job):
+    """A retired or replaced member's reply is not a receipt for the current vehicle."""
+    return bool(job.get('grant') and job.get('vehicle') and any(
+        s.get('grant') == job['grant'] and s.get('vehicle') == job['vehicle']
+        and (s.get('reply_ns') or (
+            s.get('feedback_ns') and s.get('feedback_states')
+            and all(k in (1, 2, 3, 4) for k in s['feedback_states'])
+        )) for s in job.get('wire_sends', ())
+    ))
+
+
 def summary_order(raw):
     """Read-only CAS list row. Keep large wire, grant and path evidence in the detail view."""
     job = public_order(json.loads(raw))
@@ -35,7 +46,8 @@ def summary_order(raw):
         summary,
         archived=True,
         spec={k: v for k, v in job.get('spec', {}).items() if k in ('pickup', 'target', 'robot', 'exit', 'work')},
-        confirmed=any(s.get('reply_ns') or s.get('feedback_ns') for s in job.get('wire_sends', [])),
+        system_task='补能' if job.get('energy') else '腾位' if job.get('yield_order') or job.get('relocation') else None,
+        confirmed=received_by_current_vehicle(job),
         selection=dict(reason=(job.get('selection') or {}).get('reason')),
     )
 
@@ -53,16 +65,18 @@ class OrderOperations:
         limit = int(params.get('limit', 25))
         require(limit <= 100, '每页最多 100 条')
         if 'view' in params:
-            require(params['view'] == 'tasks' and params.keys() <= {'view', 'limit'}, '摘要仅限最近已结订单')
+            require(params['view'] == 'tasks' and params.keys() <= {'view', 'limit','before'}, '摘要仅限最近已结订单')
             # Same rowid walk as the legacy snapshot fallback. Never load all closed jobs
             # into every control-page poll. Decode outside the dispatch lock.
+            sql = "SELECT seq,body FROM rk_jobs NOT INDEXED WHERE state IN ('cancelled','succeeded','failed','rejected')"
+            args = []
+            if 'before' in params:
+                sql += ' AND seq<?'
+                args.append(int(params['before']))
             with self.dispatch.lock:
-                rows = self.db.execute(
-                    "SELECT body FROM rk_jobs NOT INDEXED "
-                    "WHERE state IN ('cancelled','succeeded','failed','rejected') ORDER BY seq DESC LIMIT ?",
-                    (limit + 1,),
-                ).fetchall()
-            return dict(jobs=[summary_order(r[0]) for r in rows[:limit]], more=len(rows) > limit)
+                rows = self.db.execute(sql+' ORDER BY seq DESC LIMIT ?', (*args,limit+1)).fetchall()
+            return dict(jobs=[summary_order(r[1]) for r in rows[:limit]], more=len(rows)>limit,
+                        before=rows[limit-1][0] if len(rows)>limit else None)
         clauses = []
         values = []
         if 'before' in params:
