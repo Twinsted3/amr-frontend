@@ -395,6 +395,46 @@ class Traffic:
             and self.blocking(actor,mask,areas)==[name]
         )
 
+    def approach_store(self, job, name, edges, blockers, areas):
+        """A waiting inbound truck never acquires the active store or its exit.
+
+        Allow only the first real link from this truck's own stall. The
+        standby's complete return to its own home must remain independently
+        feasible. The two marked stores share a throat but not a destination.
+        """
+        target = job['spec']['target']
+        if (not self.lab or not self.cfg.get('zoning') or self.controls['zones']
+                or job['kind'] not in ('move','return') or len(blockers)!=1
+                or job.get('yield_order') or job.get('rotation_id') or job.get('dependency')
+                or job.get('change') or job.get('cut') or not edges
+                or self.workshop_role(target)!='store'):
+            return
+        other = blockers[0]
+        leader = self.pending_release.get(other, {})
+        homes = self.cfg['zoning']['homes']
+        store = leader.get('spec',{}).get('target')
+        roads = self.roads()
+        source, node = edges[0]
+        if (leader.get('state')!='standby' or leader.get('kind')!='standby'
+                or leader.get('map_id') != self.mid or leader.get('vehicle')!=other
+                or not leader.get('parked_at') or not leader.get('grant')
+                or store==target or self.workshop_role(store)!='store'
+                or other not in homes or other in self.busy or other in self.cycle_next
+                or not self.supports('yield',other) or homes.get(name)!=source
+                or not self.workshop_match(name,target) or edges[-1][1]!=target
+                or not roads.stall_exit(edges[:1]) or node not in self.cfg['holding_stations']):
+            return
+        try:
+            _, back, _ = self.route(store,[homes[other]])
+        except ValueError:
+            return
+        claim = roads.cells(source,node)
+        if (not back.isdisjoint(claim) or self.blocking(name,claim,areas)
+                or self.blocking(other,back,areas) or self.route_area([edges]).isdisjoint(areas[other])):
+            return
+        return [edges[:1]], claim, dict(leader=leader['id'], grant=leader['grant'], station=store,
+                                         vehicle=other, gate=node, target=target, map_id=self.mid)
+
     def gate_idle_risk(self, job, blockers, edges, idle):
         """One new resource conflict when an already stopped applicant needs a vacated bay.
 
@@ -411,11 +451,16 @@ class Traffic:
             return
         owner = blockers[0]
         target = job['spec']['target']
+        parked = idle.get(owner,{}).get('current_station')
+        entry = job.get('store_approach') or {}
+        door = (entry.get('station') == parked and parked and entry.get('target') == target
+                and entry.get('vehicle') == owner and entry.get('map_id') == self.mid
+                and self.workshop_role(parked)=='store' and self.workshop_role(target)=='store'
+                and not self.route_area([edges]).isdisjoint(self.roads().stop_cells(parked)))
         if (
-            target not in self.cfg.get('yield_stations',())
+            not (door or target in self.cfg.get('yield_stations',()) and parked==target)
             or owner == job['vehicle'] or owner not in idle
             or owner in self.busy or owner in self.cycle_next
-            or idle[owner]['current_station'] != target
             or job['gate'] != job['segments'][-1]['id'] or job['gate'] != job['goals'][-1]
             or not edges or edges[0][0] != job['gate'] or edges[-1][1] != target
             or not self.workshop_match(owner, target) or not self.workshop_match(job['vehicle'],target)
@@ -430,6 +475,7 @@ class Traffic:
             id=key(), run=self.run_id, detected_ns=stamp, confirmed_ns=stamp, map_id=self.mid,
             job=job['id'], blockers=[owner], candidate=job['vehicle'], via=edges, phase='held_destination',
             owner=owner, gate=job['gate'], authority=job['grant'], target=target, stopped_ns=job['stopped_ns'],
+            store=parked if door else None,
         )
         self.gate_conflicts[token] = self.deferred_conflicts[risk['id']] = risk
         return risk
@@ -465,9 +511,11 @@ class Traffic:
                         or not self.supports('yield',name)):
                     continue
                 parked = idle[name]['current_station']
-                if job['state']=='holding' and (not pause or parked!=desired):
-                    continue
-                if not (pause and parked==desired) and not self.waiting_door(
+                if job['state']=='holding':
+                    if not (pause and parked==desired or risk.get('store')==parked
+                            and job.get('store_approach',{}).get('vehicle')==name):
+                        continue
+                elif not (pause and parked==desired) and not self.waiting_door(
                         job,name,parked,risk,idle,areas,active):
                     continue
                 home=self.cfg['zoning']['homes'][name]

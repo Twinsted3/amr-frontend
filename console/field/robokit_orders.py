@@ -271,6 +271,8 @@ class OrderOperations:
                 'cut',
                 'cancel',
                 'gate',
+                'store_approach',
+                'gate_receipt',
                 'windows',
                 'cleared_windows',
                 'advances',

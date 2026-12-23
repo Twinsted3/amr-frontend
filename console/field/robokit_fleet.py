@@ -2288,6 +2288,11 @@ class RoboKitFleet(
                         prefix = self.roads().approach(legs[0], choices, exclusions, name)
                         if prefix:
                             replacement = (*prefix, distance)
+                    if not replacement and stops and self.supports('holding', name) and j['kind'] in EMPTY:
+                        safe = self.approach_store(j, name, legs[0], blockers, areas)
+                        if safe:
+                            entry, area, plan['store_approach'] = safe
+                            replacement = (entry, area, distance)
                     if replacement and not checks and self.blocking(name, replacement[1], areas):
                         replacement = None
                     if replacement:

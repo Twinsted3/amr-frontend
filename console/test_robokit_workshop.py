@@ -981,6 +981,72 @@ class WorkshopTests(unittest.TestCase):
         for change in (dict(progress=[4, 6]), dict(segments=[dict(commands[0], id='GS010'), commands[1]])):
             self.assertIsNone(s.withdraw_gate(dict(job, **change), risk, areas, idle))
 
+    def test_active_store_preserves_exit_and_only_allows_own_stall_approach(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan, holding_stations=['GS001', 'GS002', 'GS003'], yield_stations=[])
+        s.busy, s.barrier_cells, s.cases, s.cycle_next, s.reservations = set(), set(), {}, {}, {}
+        s.controls, s.run_id = dict(zones={}), 'door'
+        s.performance = {'V71': {}}
+        s.conflicts, s.gate_conflicts, s.deferred_conflicts = {}, {}, {}
+        s.supports = lambda *args: True
+        lead = dict(
+            id='a',
+            vehicle='V71',
+            state='standby',
+            kind='standby',
+            map_id=2,
+            parked_at=10,
+            grant='prior',
+            spec=dict(target='GIN'),
+        )
+        s.pending_release = {'V71': lead}
+        req = dict(id='b', kind='move', state='queued', spec=dict(target='GOUT'))
+        units = {'V71': s.roads().stop_cells('GIN'), 'V72': s.roads().stop_cells('A72')}
+        route = s.route('A72', ['GOUT'])[0][0]
+        path, mask, proof = s.approach_store(req, 'V72', route, ['V71'], units)
+        self.assertEqual(path, [[('A72', 'GS002')]])
+        self.assertTrue(mask.isdisjoint(s.route('GIN', ['A71'])[1]))
+        self.assertFalse(s.approach_store(req, 'V73', route, ['V71'], units))
+        self.assertFalse(s.approach_store(req, 'V72', route, ['V71', 'V31'], units))
+        for station in ('GS001', 'GS002'):
+            blocked = dict(units, V73=s.roads().stop_cells(station))
+            self.assertFalse(s.approach_store(req, 'V72', route, ['V71'], blocked))
+        for delta in (dict(state='unknown'), dict(grant=None), dict(map_id=1), dict(parked_at=None)):
+            s.pending_release = {'V71': dict(lead, **delta)}
+            self.assertFalse(s.approach_store(req, 'V72', route, ['V71'], units))
+        s.pending_release = {'V71': lead}
+        held = dict(
+            req,
+            vehicle='V72',
+            state='holding',
+            gate='GS002',
+            stopped_ns=40,
+            map_id=2,
+            store_approach=proof,
+            goals=['GS002'],
+            grant='next',
+            segments=[dict(task_id='a1', id='GS002')],
+            progress=[4],
+        )
+        self.assertFalse(s.gate_idle_risk(held, ['V71'], route[1:], {}))
+        still = {'V71': dict(current_station='GIN', battery_level=0.86)}
+        self.assertFalse(s.gate_idle_risk(dict(held, store_approach=None), ['V71'], route[1:], still))
+        risk = s.gate_idle_risk(held, ['V71'], route[1:], still)
+        self.assertEqual(risk['store'], 'GIN')
+        waits = {'V72': dict(job='b', blockers=['V71'], gate_risk=risk)}
+        s.submit = lambda *args, **kw: None
+        units['V72'] = s.roads().stop_cells('GS002')
+        self.assertFalse(s.vacate_idle([held], {}, units, waits))
+        self.assertEqual(len(s.vacate_idle([held], still, units, waits)), 1)
+        self.assertEqual(next(iter(s.cases.values()))['plan'][0]['target'], 'A71')
+
     def test_projection_and_stock(self):
         w = WorkshopAccess()
         stock = dict(self.plan['initial_stock'])
