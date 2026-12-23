@@ -281,19 +281,13 @@ class Controller(Motion, Vehicle):
         if 'reject-once' in self.faults:
             self.faults.remove('reject-once')
             return dict(ret_code=40003)
-        if (
-            isinstance(moves, list)
-            and moves
-            and all(
-                isinstance(x, dict) and isinstance(x.get('task_id'), str) and x['task_id'] in self.history
-                for x in moves
-            )
+        # 3066 requires unique task IDs. A previous receipt is queried via
+        # 1110. Replaying all or part of a batch cannot yield a fresh 13066.
+        if isinstance(moves, list) and any(
+            isinstance(m, dict) and isinstance(m.get('task_id'), str)
+            and (m['task_id'] in self.history or m['task_id'] in self.commands)
+            for m in moves
         ):
-            if all(
-                self.history[m['task_id']] in (1, 2, 3, 4) and self.commands.get(m['task_id']) == m
-                for m in moves
-            ):
-                return {'ret_code': 0}
             return {'ret_code': 40003}
         if (
             not self.reloc_status

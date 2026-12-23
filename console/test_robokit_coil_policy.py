@@ -16,6 +16,46 @@ from robokit_coil_safety import spacing, separation
 
 class WorkshopStrategy(unittest.TestCase):
 
+    def test_confirmation_requires_a_fresh_matching_admission_for_each_13066(self):
+        from robokit_coil_audit import controller_receipts
+
+        a = dict(vehicle='V1', ids=['a', 'b'], accepted_ns=11)
+        ok = dict(vehicle='V1', ids=a['ids'], op=3066, reply=13066, received_ns=10,
+                  start_ns=12, sent_ns=13, ret_code=0)
+        for bad in [
+            dict(ok, ids=['b', 'a']), dict(ok, ids=['a']), dict(ok, vehicle='V2'),
+            dict(ok, ids=['a', 'a']), dict(ok, received_ns=12), dict(ok, start_ns=10),
+            dict(ok, ret_code=False), dict(ok, ret_code=None),
+        ]:
+            with self.subTest(bad=bad):
+                errors = []
+                self.assertFalse(controller_receipts([a], [bad], errors)[1])
+                self.assertTrue(errors)
+        errors = []
+        _, ack, _ = controller_receipts([a, dict(a, ids=['c', 'b'])], [ok, ok], errors)
+        self.assertEqual(ack, {'a': ok})
+        self.assertEqual(len(errors), 2)
+
+    def test_lost_answer_waits_for_all_original_segment_ids_on_the_same_vehicle(self):
+        from robokit_coil_audit import controller_receipts
+
+        a = dict(vehicle='V1', ids=['a', 'b'], accepted_ns=11)
+        status = dict(vehicle='V1', ids=a['ids'], op=1110, reply=11110, ret_code=0,
+                      states=[4, 2], start_ns=20, sent_ns=21)
+        samples = [
+            dict(status, start_ns=10, sent_ns=10),
+            dict(status, vehicle='V2', start_ns=13, sent_ns=14),
+            dict(status, ids=['a'], states=[2], start_ns=14, sent_ns=16),
+            dict(status, states=[4, 6], start_ns=16, sent_ns=17),
+            dict(status, states=[4, True], start_ns=17, sent_ns=18),
+            dict(status, sent_ns=27), status,
+        ]
+        errors = []
+        _, ack, fallback = controller_receipts([a], samples, errors)
+        self.assertFalse(errors)
+        self.assertFalse(ack)
+        self.assertEqual(fallback, {'a': status})
+
     def test_return_buffer_needs_an_independent_completion_before_early_release(self):
         from robokit_coil_timeline import return_clearance
 

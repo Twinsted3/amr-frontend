@@ -195,6 +195,53 @@ def packets(root, errors):
     return {v[0]['task_id']: v for v in received.values()}, sent
 
 
+def controller_receipts(admissions, replies, errors):
+    """Join each 13066 to one fresh admission, keeping full 1110 replies for lost answers."""
+    accepted, ack, other = {}, {}, {}
+    seen = set()
+    for event in admissions:
+        ids = event['ids']
+        if not ids or len(set(ids)) != len(ids) or not seen.isdisjoint(ids):
+            errors.append([event['vehicle'], '空批或段号重复入队', ids])
+            continue
+        seen.update(ids)
+        accepted[ids[0]] = event
+    for event in replies:
+        if type(event.get('ret_code')) is not int:
+            errors.append([event['vehicle'], '应答缺少有效返回码'])
+            continue
+        if event['ret_code']:
+            continue
+        ids = event['ids']
+        if event['op'] == 3066 and event['reply'] == 13066:
+            key = ids[0] if ids else None
+            item = accepted.get(key)
+            if (
+                not item or item['ids'] != ids or item['vehicle'] != event['vehicle']
+                or not event['received_ns'] <= item['accepted_ns'] <= event['start_ns'] <= event['sent_ns']
+            ):
+                errors.append([event['vehicle'], '13066 无本次完整入队', ids])
+            elif key in ack:
+                errors.append([event['vehicle'], '同一入队重复成功应答', ids])
+            else:
+                ack[key] = event
+        if event['op'] == 1110 and event['reply'] == 11110:
+            states = dict(zip(ids, event['states']))
+            if len(states) != len(ids) or len(ids) != len(event['states']):
+                errors.append([event['vehicle'], '1110 段号重复或状态缺失', ids])
+                continue
+            for key in ids:
+                item = accepted.get(key)
+                if (
+                    item and event['vehicle'] == item['vehicle']
+                    and item['accepted_ns'] <= event['start_ns'] <= event['sent_ns']
+                    and all(type(states.get(k)) is int and states[k] in (1, 2, 3, 4) for k in item['ids'])
+                    and (key not in other or event['sent_ns'] < other[key]['sent_ns'])
+                ):
+                    other[key] = event
+    return accepted, ack, other
+
+
 def audit(root):
     root = Path(root).resolve()
     errors = []
@@ -213,21 +260,9 @@ def audit(root):
     for k in set(submits) - by_id.keys():
         errors.append([k, '页面已提交但无服务记录'])
     request, transmitted = packets(root, errors)
-    accepted, ack, other = {}, {}, {}
-    for event in records(root.glob('run-*/accepted-*.jsonl')):
-        key = event['ids'][0]
-        if key in accepted:
-            errors.append([key, '重复入队'])
-        accepted[key] = event
-    for event in records(root.glob('run-*/replies-*.jsonl')):
-        if event.get('ret_code'):
-            continue
-        if event['op'] == 3066 and event['reply'] == 13066:
-            ack.setdefault(event['ids'][0], event)
-        if event['op'] == 1110 and event['reply'] == 11110:
-            for k, v in zip(event['ids'], event['states']):
-                if v in (1, 2, 3, 4):
-                    other.setdefault(k, event)
+    accepted, ack, other = controller_receipts(
+        records(root.glob('run-*/accepted-*.jsonl')), records(root.glob('run-*/replies-*.jsonl')), errors
+    )
     by_task, outstanding, motions, effects = {}, set(), defaultdict(dict), []
     batches = defaultdict(list)
     for key, vehicle, mid, grant, leg, body in intents:

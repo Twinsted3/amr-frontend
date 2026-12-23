@@ -19,6 +19,61 @@ from field.robokit_intake import parse_row
 from field.robokit_site import configuration as checked
 from field.robokit_workshop import validate_workshop, WorkshopAccess
 from sim.robokit_controller import Controller
+from test_robokit_wire import WireRig
+
+
+class DirectedRouteTests(WireRig):
+    def test_one_way_and_replay_are_checked_at_the_controller(self):
+        from common.maps import parse_map, shortest_edges
+        from field.robokit_evidence import statuses
+        from field.robokit_tcp import Rejected
+        from robokit_scenarios import Plan
+        from robokit_trial import wait
+
+        p = Plan('oneway')
+        for i, key in enumerate(['A1', 'S', 'T']):
+            p.point(key, i * 3, 0)
+        p.chain('A1', 'S', 'T', one_way=True)
+        doc = p.document()
+        graph = parse_map(doc)
+        self.assertEqual([e['to'] for e in shortest_edges(graph, 'A1', 'T')], ['S', 'T'])
+        self.assertRaisesRegex(ValueError, '有向路径', shortest_edges, graph, 'T', 'S')
+
+        call = self.connect()
+        u = self.peer
+        with u.lock:
+            u.maps['oneway'] = doc
+            u.load_map('oneway')
+            u.station, u.reloc_status = 'A1', 1
+            u.x, u.y = u.points['A1']
+            u.append_routes = True
+        a = dict(task_id='lane-a', source_id='A1', id='S')
+        b = dict(task_id='lane-b', source_id='S', id='T')
+        backward = dict(task_id='lane-c', source_id='T', id='S')
+
+        def rejected(moves, code):
+            with self.assertRaises(Rejected) as result:
+                call(3066, {'move_task_list': moves})
+            self.assertEqual((result.exception.kind, result.exception.code), (3066, code))
+
+        rejected([a, b], 40020)
+        call(4005, {'nick_name': 'tester'})
+        rejected([a, b, backward], 40001)
+        rejected([a, dict(b, method='backward')], 40001)
+        self.assertFalse(statuses(call(1110)))
+        self.assertEqual(call(1004)['current_station'], 'A1')
+        call(3066, {'move_task_list': [a, b]})
+        finished = {'lane-a': 4, 'lane-b': 4}
+        wait(lambda: statuses(call(1110, {'task_ids': list(finished)})) == finished, 6)
+        rejected([backward], 40001)
+        for batch in ([b, a], [b, b], [b], [a, b]):
+            with self.subTest(ids=[item['task_id'] for item in batch]):
+                rejected(batch, 40003)
+        self.assertEqual(call(1004)['current_station'], 'T')
+        self.assertEqual(statuses(call(1110, {'task_ids': list(finished)})), finished)
+        with u.lock:
+            self.assertFalse(u.queue)
+            self.assertEqual(u.history, {'lane-a': 4, 'lane-b': 4})
 
 
 class ContinuationTests(unittest.TestCase):
@@ -45,7 +100,7 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(u.enqueue(self.next), {'ret_code': 0})
         self.assertEqual(u.history, {'a': 2, 'b': 1, 'c': 1})
         self.assertEqual((u.queue[:-1], list(u.track), u.phase, u.x, u.y), saved)
-        self.assertEqual(u.enqueue(self.next), {'ret_code': 0})
+        self.assertEqual(u.enqueue(self.next), {'ret_code': 40003})
         self.assertEqual(len(u.queue), 3)
         u.advance(12)
         self.assertEqual(u.phase['name'], 'aligning')
