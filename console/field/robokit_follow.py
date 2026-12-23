@@ -117,6 +117,96 @@ class Following:
             )
         return queue
 
+    def safe_approach_stops(self, job, blockers, stops):
+        """Leave each preceding user's only way into its home bay available."""
+        if (
+            not self.cfg.get('zoning')
+            or job.get('yield_order')
+            or job['spec']['target'] not in self.cfg.get('yield_stations', ())
+        ):
+            return stops
+        homes = self.cfg['zoning']['homes']
+        entrances = {e for n in blockers if n in homes for e in self.roads().outgoing.get(homes[n], ())}
+        return set(stops).difference(entrances)
+
+    def withdraw_gate(self, job, risk, areas, idle):
+        """Recover a stopped queue that has already closed its leader's home.
+
+        Only return across one verified empty edge to a previously occupied
+        approved waiting point. Prove all three paths against the current map
+        before signing that first step. No later movement is authorized here.
+        """
+        name, gate, target = job['vehicle'], job['gate'], job['spec']['target']
+        if (
+            not self.lab
+            or job['kind'] not in ('move', 'return')
+            or not risk
+            or job.get('windows')
+            or job.get('rotation_id')
+            or job.get('yield_order')
+            or job.get('dependency')
+            or job.get('cut')
+            or job.get('change')
+            or not job.get('advances')
+            or job['leg'] >= 62
+            or job['leg'] != len(job['advances'])
+            or risk['authority'] != job['grant']
+            or risk['gate'] != gate
+            or risk['candidate'] != name
+            or risk['target'] != target
+            or any(a.get('withdraw_for') for a in job['advances'])
+            or name in self.cycle_next
+        ):
+            return
+        owner = risk['owner']
+        home = self.cfg['zoning']['homes'][owner]
+        roads = self.roads()
+        previous = job['advances'][-1]
+        back = previous['from_gate']
+        if (
+            owner not in idle
+            or idle[owner]['current_station'] != target
+            or owner in self.busy
+            or owner in self.cycle_next
+            or not self.supports('yield', owner)
+            or roads.outgoing.get(home) != [gate]
+            or previous['gate'] != gate
+            or previous['grant'] != job['grant']
+            or previous['map_id'] != self.mid
+            or job['map_id'] != self.mid
+            or previous.get('ids') != [s['task_id'] for s in job['completed_legs'][-1]]
+            or job['goals'][-2:] != [back, gate]
+            or back not in self.cfg['holding_stations']
+            or self.workshop_role(back) != 'stop'
+            or len(job['segments']) != 1
+            or job['progress'] != [4]
+            or job['segments'][0].get('operation')
+            or (job['segments'][0]['source_id'], job['segments'][0]['id']) != (back, gate)
+            or (gate, back) not in roads.edges
+            or not self.workshop_match(name, back)
+        ):
+            return
+        claim = roads.cells(gate, back)
+        if self.blocking(name, claim, areas):
+            return
+        try:
+            out, road, meters = self.route(target, [home])
+            tail, path, length = self.route(back, [target])
+        except ValueError:
+            return
+        after = dict(areas)
+        after[name] = roads.stop_cells(back)
+        if (
+            self.blocking(owner, road, after)
+            or idle[owner]['battery_level']
+            < 0.2 + max(0.0005, self.performance[owner].get('empty_soc_per_m', 0.0005)) * meters
+        ):
+            return
+        after[owner] = roads.stop_cells(home)
+        if self.blocking(name, path, after):
+            return
+        return ([[(gate, back)]], claim, back), roads.edges[gate, back]['length'] + length
+
     def next_clear_window(self, j, edges, areas, blockers, moving):
         if (
             not self.cfg.get('zoning')
@@ -130,7 +220,10 @@ class Following:
             return
         name = j['vehicle']
         granted = self.roads().approach(
-            edges, self.cfg.get('holding_stations', []), self.routing_exclusions(name, areas), name
+            edges,
+            self.safe_approach_stops(j, blockers, self.cfg.get('holding_stations', [])),
+            self.routing_exclusions(name, areas),
+            name,
         )
         if not granted or self.blocking(name, granted[1], areas):
             return

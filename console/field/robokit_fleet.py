@@ -1788,7 +1788,9 @@ class RoboKitFleet(
         )
         return p
 
-    def admit_gates(self, jobs, areas, waits):
+    def admit_gates(self, jobs, areas, waits, idle=None):
+        active = {j['grant'] for j in jobs if j['state']=='holding'}
+        self.gate_conflicts = {k:v for k,v in getattr(self,'gate_conflicts',{}).items() if k[0] in active}
         moving={x['vehicle'] for x in jobs if x.get('vehicle') and x['state']=='executing'}
         for j in self.gate_queue(jobs):
             name = j['vehicle']
@@ -1811,10 +1813,16 @@ class RoboKitFleet(
                 legs, claim, cost = self.route(j['gate'], [target])
             blockers = self.blocking(name, claim, areas)
             advance=None if j.get('rotation_id') else self.next_clear_window(j,legs[0],areas,blockers,moving)
+            withdrawal = None
             if blockers and not advance:
-                waits[name] = dict(blockers=blockers, job=j['id'])
-                self.waiting[j['id']] = '等待线 ' + j['gate'] + ' 已停稳，等待清场 ' + ','.join(blockers)
-                continue
+                risk = self.gate_idle_risk(j, blockers, legs[0], idle or {})
+                withdrawal = self.withdraw_gate(j, risk, areas, idle) if risk else None
+                if withdrawal:
+                    advance, cost = withdrawal
+                else:
+                    waits[name] = dict(blockers=blockers, job=j['id'], gate_risk=risk)
+                    self.waiting[j['id']] = '等待线 ' + j['gate'] + ' 已停稳，等待清场 ' + ','.join(blockers)
+                    continue
             try:
                 p = self.confirm_gate(j)
                 require(p['battery_level'] >= 0.2 + self.projected(name, j, legs, cost)[2], '等待线剩余电量不足')
@@ -1827,6 +1835,8 @@ class RoboKitFleet(
                 self.check_intent(j,j['leg'],j['segments'])
                 j.setdefault('advances',[]).append(dict(gate=node,from_gate=j['gate'],grant=j['grant'],
                            map_id=j['map_id'],push=p['create_on'],stopped_ns=stamp,ids=[s['task_id'] for s in j['segments']]))
+                if withdrawal:
+                    j['advances'][-1].update(withdraw_for=risk['owner'],obstruction=risk['id'])
                 j['gate']=node
             if plan:
                 j['cleared_windows'][-1]['next_decision_ns'] = stamp
@@ -2058,7 +2068,7 @@ class RoboKitFleet(
         self.requested_stops=self.parking_requests(jobs) if self.cfg.get('zoning') else {}
         self.prepare_sections(jobs)
         self.admit_sections(jobs,areas,waits)
-        self.admit_gates(jobs, areas, waits)
+        self.admit_gates(jobs, areas, waits, idle)
         moving = {
             j['vehicle']
             for j in jobs
@@ -2103,7 +2113,7 @@ class RoboKitFleet(
         self.latest_obstructions = {}
         self.grant_pending(pending, idle, areas, moving, stops, waits)
         created = self.cycle_report(jobs, idle, areas, waits)
-        created.update(self.vacate_idle(jobs,idle,areas))
+        created.update(self.vacate_idle(jobs,idle,areas,waits))
         if created and self.can_run() and not self.deferred_path:
             self.admit_new_yields(created, moving, stops)
 
@@ -2252,7 +2262,8 @@ class RoboKitFleet(
                         and j['kind'] in EMPTY
                         and set(blockers) <= moving
                     ):
-                        prefix = self.roads().approach(legs[0], stops, exclusions, name)
+                        choices = self.safe_approach_stops(j, blockers, stops)
+                        prefix = self.roads().approach(legs[0], choices, exclusions, name)
                         if prefix:
                             replacement = (*prefix, distance)
                     if replacement and not checks and self.blocking(name, replacement[1], areas):

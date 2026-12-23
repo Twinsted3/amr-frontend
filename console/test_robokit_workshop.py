@@ -774,6 +774,125 @@ class WorkshopTests(unittest.TestCase):
         plan = next(iter(s.cases.values()))['plan'][0]
         self.assertEqual((plan['start'], plan['edges'][0]), ('GIN', ('GIN', 'G0')))
 
+    def test_held_order_clears_only_its_confirmed_idle_destination(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan, yield_stations=['BW01'])
+        s.busy, s.barrier_cells, s.cases, s.cycle_next, s.reservations = set(), set(), {}, {}, {}
+        s.controls, s.run_id = dict(zones={}), 'trial'
+        s.performance = {'V10': dict(empty_speed_mps=1.8)}
+        s.conflicts, s.gate_conflicts, s.deferred_conflicts, s.latest_obstructions = {}, {}, {}, {}
+        s.supports = lambda *args: True
+        idle = {'V10': dict(current_station='BW01', battery_level=0.75)}
+        areas = {'V10': s.roads().stop_cells('BW01'), 'V9': s.roads().stop_cells('BS009')}
+        row = dict(
+            id='peak-V9',
+            spec=dict(robot='V9', target='BW01'),
+            kind='move',
+            state='holding',
+            vehicle='V9',
+            map_id=2,
+            gate='BS009',
+            grant='original',
+            stopped_ns=6,
+            leg=0,
+            goals=['BS009'],
+            progress=[4],
+            segments=[dict(task_id='v9', id='BS009')],
+        )
+        edges = s.route('BS009', ['BW01'])[0][0]
+        for other in (dict(state='executing'), dict(map_id=1), dict(rotation_id='ring'), dict(progress=[3])):
+            self.assertIsNone(s.gate_idle_risk(dict(row, **other), ['V10'], edges, idle))
+        self.assertIsNone(s.gate_idle_risk(row, ['V10', 'V8'], edges, idle))
+        self.assertIsNone(s.gate_idle_risk(row, ['V10'], edges, {}))
+        self.assertIsNone(s.gate_idle_risk(row, ['V10'], edges, {'V10': dict(current_station='BW02')}))
+        risk = s.gate_idle_risk(row, ['V10'], edges, idle)
+        self.assertEqual(risk, s.gate_idle_risk(row, ['V10'], edges, idle))
+        self.assertEqual(len(s.deferred_conflicts), 1)
+        issued = []
+        s.submit = lambda orders, *args, **kwargs: issued.extend(orders)
+        waits = {'V9': dict(blockers=['V10'], job=row['id'], gate_risk=risk)}
+        self.assertFalse(s.vacate_idle([row], idle, areas))
+        self.assertFalse(s.vacate_idle([dict(row, grant='stale')], idle, areas, waits))
+        self.assertFalse(s.vacate_idle([dict(row, gate='BS008')], idle, areas, waits))
+        self.assertFalse(s.vacate_idle([row], idle, dict(areas, V8=s.roads().stop_cells('BS011')), waits))
+        booked = dict(id='pinned', state='queued', kind='move', spec=dict(robot='V10', target='BW02'))
+        self.assertFalse(s.vacate_idle([row, booked], idle, areas, waits))
+        self.assertFalse(issued)
+        self.assertEqual(len(s.vacate_idle([row], idle, areas, waits)), 1)
+        self.assertFalse(s.vacate_idle([row], idle, areas, waits))
+        self.assertEqual([(o['robot'], o['target']) for o in issued], [('V10', 'A10')])
+        case = next(iter(s.cases.values()))
+        self.assertEqual([case['cause'], case['first_ns']], [row['id'], risk['detected_ns']])
+
+    def test_driveway_advance_and_recovery_keep_the_original_grant(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan, yield_stations=['GW05'], holding_stations=['GS101', 'GS102'])
+        s.busy, s.barrier_cells, s.cases, s.cycle_next, s.reservations = set(), set(), {}, {}, {}
+        s.controls, s.run_id = dict(zones={}), 'test'
+        s.performance = {'V81': dict(empty_speed_mps=1.8)}
+        s.conflicts, s.gate_conflicts, s.deferred_conflicts = {}, {}, {}
+        s.supports = lambda *args: True
+        idle = {'V81': dict(current_station='GW05', battery_level=0.95)}
+        row = dict(
+            id='wait',
+            kind='move',
+            state='holding',
+            vehicle='V82',
+            spec=dict(target='GW05'),
+            map_id=2,
+            gate='GS101',
+            grant='original',
+            stopped_ns=4,
+            leg=1,
+            goals=['GS102', 'GS101'],
+            segments=[dict(task_id='now', source_id='GS102', id='GS101')],
+            progress=[4],
+            completed_legs=[[dict(task_id='previous')]],
+            advances=[dict(from_gate='GS102', gate='GS101', map_id=2, grant='original', ids=['previous'])],
+        )
+        stops = s.safe_approach_stops(row, ['V81'], ['GS101', 'GS102'])
+        self.assertEqual(set(stops), {'GS102'})
+        areas = {'V81': s.roads().stop_cells('GW05'), 'V82': s.roads().stop_cells('GS101')}
+        seq = s.route('GS101', ['GW05'])[0][0]
+        risk = s.gate_idle_risk(row, ['V81'], seq, idle)
+        (legs, claim, node), cost = s.withdraw_gate(row, risk, areas, idle)
+        self.assertEqual(legs, [[('GS101', 'GS102')]])
+        self.assertEqual(node, 'GS102')
+        self.assertGreater(cost, s.route('GS102', ['GW05'])[2])
+        self.assertEqual(claim, s.roads().cells('GS101', 'GS102'))
+        self.assertIsNone(s.withdraw_gate(row, risk, dict(areas, V83=s.roads().stop_cells(node)), idle))
+        self.assertIsNone(s.withdraw_gate(row, risk, dict(areas, V83=s.roads().stop_cells('GL1')), idle))
+        self.assertIsNone(
+            s.withdraw_gate(row, risk, areas, {'V81': dict(current_station='GW05', battery_level=0.2)})
+        )
+        for delta in (
+            dict(map_id=1),
+            dict(progress=[3]),
+            dict(kind='transport'),
+            dict(grant='old'),
+            dict(completed_legs=[[dict(task_id='wrong')]]),
+            dict(dependency={'id': 'next'}),
+            dict(advances=[dict(row['advances'][0], withdraw_for='V81')]),
+            dict(segments=[dict(row['segments'][0], operation='ForkLoad')]),
+        ):
+            self.assertIsNone(s.withdraw_gate(dict(row, **delta), risk, areas, idle), delta)
+        self.assertEqual(row['grant'], 'original')
+        self.assertEqual(row['spec']['target'], 'GW05')
+
     def test_projection_and_stock(self):
         w = WorkshopAccess()
         stock = dict(self.plan['initial_stock'])

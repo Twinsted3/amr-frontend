@@ -41,13 +41,17 @@ class Traffic:
                 '限流或桩位配置与生效图版不符',
             )
             self.conflicts = {}
-            for k, body in self.db.execute(
+            self.gate_conflicts = {}
+            for k, state, body in self.db.execute(
                 """
-                SELECT j.id,c.body FROM rk_jobs j INNER JOIN rk_conflicts c ON j.id=c.job
-                WHERE j.state='queued' ORDER BY c.rowid"""
+                SELECT j.id,j.state,c.body FROM rk_jobs j INNER JOIN rk_conflicts c ON j.id=c.job
+                WHERE j.state IN ('queued','holding') ORDER BY c.rowid"""
             ):
                 saved = json.loads(body)
-                if 'decided_ns' not in saved and not saved.get('retired'):
+                if saved.get('phase') == 'held_destination':
+                    if state == 'holding':
+                        self.gate_conflicts[saved['authority'], saved['gate'], saved['owner']] = saved
+                elif state == 'queued' and 'decided_ns' not in saved and not saved.get('retired'):
                     self.conflicts[k] = saved
         self.reservations = {}
         self.cycle_next = {}
@@ -391,7 +395,46 @@ class Traffic:
             and self.blocking(actor,mask,areas)==[name]
         )
 
-    def vacate_idle(self,jobs,idle,areas):
+    def gate_idle_risk(self, job, blockers, edges, idle):
+        """One new resource conflict when an already stopped applicant needs a vacated bay.
+
+        Its clock starts at the first verified idle obstruction, even when the
+        owner's way home is not available yet. Preserve it through restarts.
+        """
+        if (
+            not self.lab or not self.cfg.get('zoning') or len(blockers) != 1
+            or job['state'] != 'holding' or job['kind'] not in EMPTY
+            or job.get('map_id') != self.mid or not job.get('grant') or not job.get('stopped_ns')
+            or not job.get('segments') or job.get('progress') != [4] * len(job['segments'])
+            or any(job.get(k) for k in ('rotation_id','yield_order','change','cut','dependency','windows'))
+        ):
+            return
+        owner = blockers[0]
+        target = job['spec']['target']
+        if (
+            target not in self.cfg.get('yield_stations',())
+            or owner == job['vehicle'] or owner not in idle
+            or owner in self.busy or owner in self.cycle_next
+            or idle[owner]['current_station'] != target
+            or job['gate'] != job['segments'][-1]['id'] or job['gate'] != job['goals'][-1]
+            or not edges or edges[0][0] != job['gate'] or edges[-1][1] != target
+            or not self.workshop_match(owner, target) or not self.workshop_match(job['vehicle'],target)
+        ):
+            return
+        token = (job['grant'], job['gate'], owner)
+        known = self.gate_conflicts.get(token)
+        if known:
+            return known
+        stamp = time.perf_counter_ns()
+        risk = dict(
+            id=key(), run=self.run_id, detected_ns=stamp, confirmed_ns=stamp, map_id=self.mid,
+            job=job['id'], blockers=[owner], candidate=job['vehicle'], via=edges, phase='held_destination',
+            owner=owner, gate=job['gate'], authority=job['grant'], target=target, stopped_ns=job['stopped_ns'],
+        )
+        self.gate_conflicts[token] = self.deferred_conflicts[risk['id']] = risk
+        return risk
+
+    def vacate_idle(self,jobs,idle,areas,waits=None):
         """Free a requested shared pause bay. Never move active standby, pending or unknown vehicles."""
         if not self.cfg.get('zoning') or not self.lab:
             return set()
@@ -399,17 +442,31 @@ class Traffic:
         active = {j['id'] for j in jobs}
         result=set()
         for job in jobs:
-            if (job['state']!='queued' or job.get('vehicle') or job.get('yield_order')
-                    or job.get('energy') or job.get('waiting_for') or job['id'] not in self.conflicts):
+            if job.get('yield_order') or job.get('energy') or job.get('waiting_for'):
+                continue
+            if job['state']=='holding':
+                wait = (waits or {}).get(job['vehicle'], {})
+                risk = wait.get('gate_risk')
+                if (not risk or wait['job'] != job['id'] or risk['job'] != job['id']
+                    or risk['authority'] != job['grant'] or risk['gate'] != job['gate']
+                    or risk['candidate'] != job['vehicle'] or risk['target'] != job['spec']['target']
+                    or wait['blockers'] != [risk['owner']] or job['vehicle'] in self.cycle_next):
+                    continue
+                candidates=wait['blockers']
+            elif job['state']=='queued' and not job.get('vehicle') and job['id'] in self.conflicts:
+                risk=self.conflicts[job['id']]
+                candidates=self.latest_obstructions.get(job['id'],())
+            else:
                 continue
             desired = job['goals'][-1] if job.get('exchange') else job['spec'].get('exit') or job['spec']['target']
             pause = desired in self.cfg.get('yield_stations',())
-            risk=self.conflicts[job['id']]
-            for name in self.latest_obstructions.get(job['id'],()):
+            for name in candidates:
                 if (name not in idle or name in booked or name in self.cycle_next or name in self.busy
                         or not self.supports('yield',name)):
                     continue
                 parked = idle[name]['current_station']
+                if job['state']=='holding' and (not pause or parked!=desired):
+                    continue
                 if not (pause and parked==desired) and not self.waiting_door(
                         job,name,parked,risk,idle,areas,active):
                     continue
@@ -434,6 +491,7 @@ class Traffic:
                 item=dict(id=key(),kind='idle_release',phase='rotating',cause=job['id'],
                           members=[name],jobs={name:order},specs={order:req},detected_ns=stamp,
                           first_ns=risk['detected_ns'],current_blocker=name,run=self.run_id,map_id=self.mid,
+                          obstruction=risk.get('id'), phase_at_detection=job['state'],
                           reason='已核实闲车停稳、空载及回库路线，为在等业务腾出共用停位或入口',
                           sequence=[order],plan=[dict(vehicle=name,start=parked,target=home,edges=legs[0])],
                           yield_job=order,yield_jobs=[order],last_ns=stamp)
