@@ -376,6 +376,66 @@ class WorkshopStrategy(unittest.TestCase):
         tasks['back']['batches'].pop()
         self.assertTrue(garage(request)[1])
 
+    def test_shared_entrance_needs_motion_proof_before_the_first_truck_leaves(self):
+        from unittest.mock import patch
+        from robokit_coil_review import return_windows
+
+        def permits(k, peer, leave):
+            return dict(
+                id=k,
+                grant=k,
+                vehicle=k,
+                map_id=2,
+                state='succeeded',
+                legs=[[['A', 'B']], [['B', 'C']], [['C', 'D']], [['D', 'E']], [['E', 'C']], [['C', 'B']]],
+                bay_pair=dict(
+                    id='two',
+                    other=peer,
+                    other_car=peer,
+                    other_grant=peer,
+                    grant=k,
+                    map_id=2,
+                    entry='second',
+                    paired_ns=10,
+                    path=[['C', 'B']],
+                    station='E',
+                    released_ns=leave,
+                ),
+                bay_stop=dict(ns=leave - 1, ids=[k + '3']),
+            )
+
+        a, b = permits('first', 'second', 65), permits('second', 'first', 110)
+        tasks, begin, end = {}, {}, {}
+        for j, t in [(a, 65), (b, 110)]:
+            k = j['id']
+            tasks[k] = dict(batches=[])
+            for i, stamp in [(1, 12), (3, t - 12), (4, t + 1), (5, t + 12)]:
+                uid = k + str(i)
+                tasks[k]['batches'].append(
+                    dict(grant=k, leg=i, ids=[uid], before_send=stamp, enter=stamp + 1, ack=stamp + 2)
+                )
+                begin[uid], end[uid] = stamp + 3, stamp + 8
+        points = [dict(instanceName=name, pos=dict(x=i * 10.0, y=0.0)) for i, name in enumerate('ABCDE')]
+
+        def issues():
+            found = []
+            with patch('robokit_coil_review.read', return_value=dict(advancedPointList=points)):
+                (pair,) = return_windows(Path('.'), {'first': a, 'second': b}, tasks, end, begin, found)
+            self.assertEqual(pair['entry']['job'], 'second')
+            return found
+
+        self.assertFalse(issues())
+        end['second1'] = 66
+        self.assertIn('重叠入口', str(issues()))
+        del end['second1']
+        self.assertTrue(issues())
+        end['second1'] = 20
+        tasks['second']['batches'][0]['before_send'] = 9
+        self.assertIn('进入作业通道', str(issues()))
+        tasks['second']['batches'][0]['before_send'] = 12
+        b['bay_pair']['entry'] = 'first'
+        self.assertIn('借用方', str(issues()))
+
     def test_time_quote(self):
         self.assertGreater(straight(36, 1.8), 20)
         profile = dict(acceleration=0.55, braking=0.75, bend=0.68, radius=1.3, pivot=0.55)

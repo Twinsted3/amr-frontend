@@ -94,6 +94,30 @@ def reserve_pair(jobs, areas, roads):
 
 
 class BayInterlock:
+
+    def independent_transfers(self, a, b):
+        stations, tags = set(), set()
+        for row in (a, b):
+            movements = row.get('stock_moves', ())
+            if len(movements) != 1 or len(movements[0]) != 3 or row.get('rotation_id'):
+                return False
+            source, target, tag = movements[0]
+            if (
+                not tag
+                or tag in tags
+                or source == target
+                or (source, target) != (row['spec'].get('pickup'), row['spec']['target'])
+                or not stations.isdisjoint((source, target))
+                or any(
+                    not self.workshop_match(row['vehicle'], n) for n in (source, target, row['spec']['exit'])
+                )
+                or any(n in row.get('stock_after', ()) for n in (a['id'], b['id']))
+            ):
+                return False
+            stations.update((source, target))
+            tags.add(tag)
+        return a['vehicle'] != b['vehicle'] and a['goals'][-1] != b['goals'][-1]
+
     def pair_candidate(self, j, jobs, areas, blockers, claim):
         if (
             not self.lab
@@ -109,7 +133,6 @@ class BayInterlock:
             or not j.get('approach_receipt')
             or j['dock_steps'][1].get('motion') != 'approach'
             or j['dock_steps'][2]['stage'] != 'pickup'
-            or any(x.get('bay_pair') for x in jobs)
         ):
             return
         a = next((r for r in jobs if r.get('vehicle') == blockers[0]), None)
@@ -120,14 +143,29 @@ class BayInterlock:
             or not pairable(a)
             or a['map_id'] != self.mid
             or j['map_id'] != self.mid
-            or a['dock_steps'][a['leg']]['stage'] not in ('pickup', 'travel')
+            or a['dock_steps'][a['leg']]['stage'] not in ('pickup', 'travel', 'dropoff')
+            or a['leg'] > len(a['legs']) - 3
+            or a.get('bay_stop')
+            or a.get('rotation_id')
+            or j.get('rotation_id')
             or not a.get('progress')
             or 2 not in a['progress']
         ):
             return
         groups = self.cfg['zoning']['stations']
-        if {groups[r['spec']['target']][0] for r in (j, a)} != {'B', 'Y'}:
+        colors = {groups[r['spec']['target']][0] for r in (j, a)}
+        if len(colors) == 1 and colors <= {'B', 'Y', 'G'}:
+            # A single colour may have multiple disjoint workcells but a
+            # common empty return. Never overlap the same pallet or bay.
+            if not self.independent_transfers(a, j):
+                return
+        elif colors != {'B', 'Y'}:
             return
+        for peer in jobs:
+            if peer.get('bay_pair'):
+                held = areas.get(peer.get('vehicle'))
+                if not held or not held.isdisjoint(claim) or not held.isdisjoint(areas[a['vehicle']]):
+                    return
         # The running car must already be off the entire second route.
         # Its current pickup, loaded travel, dropoff, egress and parking
         # remain exclusive. The second car's post-entry work must also
@@ -142,6 +180,8 @@ class BayInterlock:
             not active.isdisjoint(claim)
             or not tail.isdisjoint(next_area)
             or tail.isdisjoint(claim)
+            or len(colors) == 1
+            and tail.isdisjoint(self.route_area([j['legs'][-1]]))
             or not active.issubset(areas[a['vehicle']])
             or not tail.issubset(areas[a['vehicle']])
         ):
@@ -165,6 +205,7 @@ class BayInterlock:
                 turn=j['goals'][-2],
                 park=j['goals'][-1],
                 paired_ns=stamp,
+                entry=b['id'],
                 path=[list(edge) for edge in j['legs'][-1]],
             )
         # This update and the entering car's first permission past its

@@ -1685,6 +1685,93 @@ class WorkshopTests(unittest.TestCase):
         old['state'] = 'executing'
         self.assertIsNone(w.earlier_at_gate(job, {'red'}, clock=22))
 
+    def test_disjoint_pallet_bays_can_overlap_but_neither_returns_on_the_others_permit(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+        from field.robokit_roads import CellMask
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures, s.busy = {}, [], set()
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan)
+        s.controls, s.barrier_cells, s.reservations, s.deferred_path = dict(zones={}), set(), {}, None
+        roads = s.roads()
+
+        def request(n, gate, source, target, tag, park, active=None):
+            spec = dict(pickup=source, target=target, exit=park)
+            row = dict(
+                id='order-' + n,
+                kind='transport',
+                vehicle=n,
+                grant='g-' + n,
+                map_id=2,
+                spec=spec,
+                stock_moves=[[source, target, tag]],
+                dock_heights=[0.1, 0.3],
+                goals=[source, target, park],
+                phases=['pickup', 'dropoff', 'exit'],
+                auto_park=True,
+            )
+            legs, _, _, plan = s.planned_route(gate, row)
+            start = self.plan['homes'][n]
+            row.update(plan)
+            row['goals'].insert(0, gate)
+            row['dock_steps'].insert(0, dict(motion='staging', stage='approach'))
+            row['phases'].insert(0, 'approach')
+            row.update(
+                state='executing' if active else 'awaiting_road',
+                leg=active or 0,
+                legs=s.route(start, [gate])[0] + legs,
+                approach_stop=gate,
+                progress=[2] if active else [4],
+                approach_receipt=dict(station=gate),
+            )
+            return row
+
+        blue = request('V11', 'BL0', 'BP01', 'BP02', 1001, 'BW06', 3)
+        other = request('V21', 'BL1', 'BP07', 'BP08', 1004, 'BW07')
+        crossed = request('V51', 'YL0', 'YP01', 'YP02', 1006, 'YW05')
+        green = request('V91', 'GL1', 'GP03', 'GP04', 1011, 'GW06', 5)
+        side = request('V81', 'GS101', 'GP06', 'GP05', 1012, 'GW02')
+        blocked = request('V73', 'GS003', 'GP02', 'GP01', 1010, 'GW01')
+
+        def examine(a, b, extras=(), extra_areas=None):
+            n = a['vehicle']
+            areas = {
+                n: s.route_area(a['legs'][a['leg'] :]),
+                b['vehicle']: roads.stop_cells(b['approach_stop']),
+            }
+            areas.update(extra_areas or {})
+            claim = s.route_area(b['legs'][1:])
+            blockers = s.blocking(b['vehicle'], claim, areas)
+            return s.pair_candidate(b, [a, b, *extras], areas, blockers, claim), areas, claim
+
+        self.assertIsNone(examine(blue, crossed)[0])
+        self.assertIsNone(examine(green, blocked)[0])
+        self.assertIsNone(examine(blue, dict(other, stock_moves=[['BP07', 'BP08', 1001]]))[0])
+        self.assertIsNone(examine(blue, dict(other, stock_after=[blue['id']]))[0])
+        self.assertIsNone(examine(blue, dict(other, vehicle='V51'))[0])
+        self.assertIsNone(examine(dict(blue, leg=6), other)[0])
+        self.assertIsNone(examine(dict(blue, state='unknown'), other)[0])
+        self.assertIsNone(examine(blue, other, extra_areas={'V10': roads.stop_cells('BL0')})[0])
+        chosen, masks, crossing = examine(blue, other)
+        self.assertIs(chosen, blue)
+        s.bind_bays(blue, other, masks, crossing)
+        masks['V21'] = crossing
+        self.assertEqual(blue['bay_pair']['id'], other['bay_pair']['id'])
+        self.assertNotIn('released_ns', blue['bay_pair'])
+        self.assertEqual(blue['bay_pair']['entry'], other['id'])
+        self.assertTrue(masks['V11'].isdisjoint(masks['V21']))
+        for n, r in [('V11', blue), ('V21', other)]:
+            self.assertTrue(s.route_area([r['legs'][-1]]).issubset(CellMask.combine(masks.values())))
+        self.assertIsNone(examine(blue, other)[0])
+        self.assertIs(examine(green, side, [blue, other], masks)[0], green)
+        # Unknown or intersecting third-party shadows must never be borrowed.
+        self.assertIsNone(examine(green, side, [blue, other], {})[0])
+        self.assertIsNone(examine(green, side, [blue, other], dict(masks, V21=roads.stop_cells('GL1')))[0])
+
     def test_loan_keeps_both_exits_out_of_every_third_grant(self):
         from field.robokit_bays import reserve_pair
         from field.robokit_roads import CellMask

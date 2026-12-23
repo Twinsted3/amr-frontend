@@ -240,6 +240,53 @@ def return_windows(root, jobs, tasks, terminal, begin, issues):
                     shared=shared,
                 )
             )
+        # A later entrant can use the first truck's protected return only
+        # before it is issued. Check the actual inbound traversals as well
+        # as the two return windows, without the scheduler's occupancy grid.
+        entrant = a['bay_pair'].get('entry') or b['bay_pair'].get('entry')
+        if entrant:
+            incoming, prior = (a, b) if a['id'] == entrant else (b, a)
+            own, original = incoming['bay_pair'], prior['bay_pair']
+            if (
+                entrant != incoming['id']
+                or own.get('entry') != entrant
+                or original.get('entry') != entrant
+                or own['paired_ns'] != original['paired_ns']
+            ):
+                issues.append([token, '共用出口借用方身份不符'])
+            entry = (
+                next(
+                    (
+                        row
+                        for row in tasks[entrant]['batches']
+                        if row['grant'] == own['grant'] and row['leg'] == 1
+                    ),
+                    {},
+                )
+                if entrant in tasks
+                else {}
+            )
+            ids = entry.get('ids', ())
+            path = incoming['legs'][1]
+            if (
+                len(ids) != len(path)
+                or not entry.get('ack')
+                or not entry.get('before_send')
+                or own['paired_ns'] > entry['before_send']
+            ):
+                issues.append([token, '进入作业通道前缺配对或逐段回证'])
+            shared = []
+            for edge, ident in zip(path, ids):
+                if not any(common(edge, other) for other in original['path']):
+                    continue
+                start, end = begin.get(ident), terminal.get(ident)
+                release = original.get('released_ns')
+                shared.append(dict(edge=edge, id=ident, move=start, end=end))
+                if release and (not start or not end or not own['paired_ns'] <= start <= end <= release):
+                    issues.append([token, ident, '先车获准驶离前未核实后车通过重叠入口'])
+            pair['entry'] = dict(
+                job=entrant, other=prior['id'], shared=shared, release=original.get('released_ns')
+            )
         windows = sorted(pair['windows'], key=lambda x: x['release'] or math.inf)
         if windows[1]['release']:
             first = max((s['end'] or 0 for s in windows[0]['shared']), default=0)
