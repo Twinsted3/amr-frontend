@@ -109,6 +109,35 @@ class WorkshopTests(unittest.TestCase):
         cls.shop = Workshop(SOURCE)
         cls.plan = cls.shop.policy()
 
+    def test_green_lanes_refine_only_opposite_directed_straights_and_outer_links(self):
+        import copy
+        from robokit_coil_review import divided_edges, apart_at_lane
+
+        doc = self.shop.document()
+        pts = {p['instanceName']: (p['pos']['x'], p['pos']['y']) for p in doc['advancedPointList']}
+        sides = divided_edges(doc, pts)
+        self.assertEqual(len(sides), 6)
+        east, west = doc['coil']['lanes']['paths']
+        for e in zip(east, east[1:]):
+            for w in zip(west, west[1:]):
+                self.assertTrue(apart_at_lane(e, w, pts, sides))
+            self.assertFalse(apart_at_lane(e, e, pts, sides))
+            self.assertFalse(apart_at_lane(e, e[::-1], pts, sides))
+        self.assertTrue(apart_at_lane(('GWA', 'GW06'), ('GEA', 'GEB'), pts, sides))
+        self.assertFalse(apart_at_lane(('GWA', 'GEA'), ('GEA', 'GEB'), pts, sides))
+        self.assertFalse(apart_at_lane(('GL0', 'GL1'), ('GL0', 'GEXT'), pts, sides))
+        self.assertFalse(apart_at_lane(('GWD', 'GWC'), ('GEC', 'GED'), pts, {}))
+        self.assertFalse(apart_at_lane(('GWA', 'GW06'), ('GEA', 'GEB'), dict(pts, GW06=pts['GEA']), sides))
+        self.assertFalse(divided_edges(doc, dict(pts, GWB=pts['GEB'])))
+        altered = copy.deepcopy(doc)
+        altered['coil']['lanes']['width'] = 4.9
+        self.assertFalse(divided_edges(altered, pts))
+        altered = copy.deepcopy(doc)
+        altered['advancedCurveList'].append(
+            dict(startPos=dict(instanceName='GWC'), endPos=dict(instanceName='GEC'), drive_reverse=False)
+        )
+        self.assertFalse(divided_edges(altered, pts))
+
     def test_layout_access(self):
         counts = self.shop.audit()['roles']
         self.assertEqual((counts['work'], counts['home'], counts['wait'], counts['plug']), (24, 100, 20, 20))

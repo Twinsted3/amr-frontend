@@ -165,6 +165,97 @@ def window_info(root, names, group, events):
     )
 
 
+def divided_edges(doc, points):
+    """Independently certify both directed strips before refining a box intersection.
+
+    Do not import the planner or its permissions. Each straight or taper
+    must remain on its own side of the centre line. At slope <= .30 a
+    1.75 m overhang plus .58 half width and .02 fillet allowance project
+    to at most 1.125 m, below the 1.25 m offset. Turning at the portals
+    stays subject to the full 4.8 m test.
+    """
+    data = (doc.get('coil') or {}).get('lanes') or {}
+    paths = [['GEA', 'GEB', 'GEC', 'GED'], ['GWD', 'GWC', 'GWB', 'GWA']]
+    if (
+        data.get('width') != 5.0
+        or data.get('paths') != paths
+        or not isinstance(data.get('axis'), (float, int))
+    ):
+        return {}
+    axis = data['axis']
+    nodes = {p['instanceName']: p for p in doc['advancedPointList']}
+    if not math.isfinite(axis):
+        return {}
+    links = {
+        (r['startPos']['instanceName'], r['endPos']['instanceName']): r for r in doc['advancedCurveList']
+    }
+    sides = {}
+    for line, sign in zip(paths, (-1, 1)):
+        route = set(zip(line, line[1:]))
+        for node in line:
+            meta = nodes.get(node, {})
+            if (
+                node not in points
+                or meta.get('role') != 'road'
+                or meta.get('zone') != 'G'
+                or not meta.get('ignoreDir')
+            ):
+                return {}
+            offset = sign * (points[node][1] - axis)
+            if node in line[1:-1]:
+                if not math.isclose(offset, 1.25, abs_tol=1e-6) or any(
+                    node in pair and pair not in route for pair in links
+                ):
+                    return {}
+            elif not 3.4 < offset < 3.6:
+                return {}
+        for a, b in route:
+            dx = points[b][0] - points[a][0]
+            if (
+                (b, a) in links
+                or links.get((a, b), {}).get('drive_reverse') is not False
+                or not -sign * dx >= 7.9
+                or not abs(points[b][1] - points[a][1]) <= 0.30 * abs(dx)
+            ):
+                return {}
+            sides[a, b] = sign
+    return sides
+
+
+def apart_at_lane(a, b, points, sides):
+    """Require strictly separated directed streets or an exterior portal link.
+
+    For an exterior approach the entire straight must be outside the
+    mouth, and the nearest point on the opposite taper must exceed the
+    original clearance distance. Shared nodes always remain conflicts.
+    """
+    if not sides or set(a).intersection(b):
+        return False
+    left, right = sides.get(tuple(a)), sides.get(tuple(b))
+    if left and right:
+        return left != right
+    if not left and not right:
+        return False
+    path, external = (a, b) if left else (b, a)
+    sign = left or right
+    portals = {'GWD', 'GWA'} if sign < 0 else {'GEA', 'GED'}
+    for node, other in (external, external[::-1]):
+        if node not in portals:
+            continue
+        x, y = points[node]
+        xx, yy = points[other]
+        start, end = [points[n] for n in path]
+        # The portal is on the far side of the mouth. The external edge
+        # leads away both laterally and along the lane's horizontal axis.
+        if (yy - y) * sign > 0 or any((xx - x) * (p[0] - x) > 0 for p in (start, end)):
+            continue
+        u, v = end[0] - start[0], end[1] - start[1]
+        f = min(1, max(0, ((x - start[0]) * u + (y - start[1]) * v) / (u * u + v * v)))
+        if math.hypot(x - start[0] - u * f, y - start[1] - v * f) > 4.8:
+            return True
+    return False
+
+
 def return_windows(root, jobs, tasks, terminal, begin, issues):
     """Check actual departure grants and traversals without importing the planner or virtual vehicles."""
     groups = defaultdict(list)
@@ -174,10 +265,9 @@ def return_windows(root, jobs, tasks, terminal, begin, issues):
             groups[permit['id']].append(item)
     if not groups:
         return []
-    pts = {
-        p['instanceName']: (p['pos']['x'], p['pos']['y'])
-        for p in read(root / 'demo.smap')['advancedPointList']
-    }
+    doc=read(root/'demo.smap')
+    pts={p['instanceName']: (p['pos']['x'],p['pos']['y']) for p in doc['advancedPointList']}
+    separated=divided_edges(doc,pts)
 
     def box(edge):
         return tuple((min(a, b), max(a, b)) for a, b in zip(pts[edge[0]], pts[edge[1]]))
@@ -185,7 +275,12 @@ def return_windows(root, jobs, tasks, terminal, begin, issues):
     def common(a, b):
         # Reference envelopes use conservative axis bounds on each straight
         # workshop return. Count the entire edge if the bounds can meet.
-        return math.hypot(*(max(0, lo - y, x - hi) for (lo, hi), (x, y) in zip(box(a), box(b)))) <= 4.8
+        if math.hypot(*(max(0, lo - y, x - hi) for (lo, hi), (x, y) in zip(box(a), box(b)))) > 4.8:
+            return False
+        if apart_at_lane(a,b,pts,separated):
+            pair['separate_lanes'].append([a,b])
+            return False
+        return True
 
     pairs = []
     for token, group in groups.items():
@@ -193,7 +288,7 @@ def return_windows(root, jobs, tasks, terminal, begin, issues):
             issues.append([token, '缺少共用出口的另一张原单'])
             continue
         a, b = group
-        pair = dict(id=token, windows=[])
+        pair = dict(id=token, windows=[], separate_lanes=[])
         for j, other in ((a, b), (b, a)):
             k = j['id']
             p = j['bay_pair']
