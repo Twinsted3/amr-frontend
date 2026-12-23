@@ -25,7 +25,9 @@ def measure(root, seconds):
             events[row['vehicle']].append(row)
     observations = list(records(root.glob('run-*/measure/host.jsonl')))
     assert observations and observations[-1]['ns'] >= end, '固定观测时长不足'
-    assert all(s.get('online') == 100 for s in observations if first <= s['ns'] <= end), '在线时段有缺失'
+    within = [s for s in observations if first <= s['ns'] <= end]
+    assert within and all(s.get('online') == 100 for s in within), '在线时段有缺失'
+    gaps = [(b['ns'] - a['ns']) / 1e9 for a, b in zip(within, within[1:])]
     rows = {}
     for j in charges:
         v = j['vehicle']
@@ -75,6 +77,11 @@ def measure(root, seconds):
     n = len(rows)
     return dict(
         seconds=seconds,
+        samples=len(within),
+        first_sample_s=(within[0]['ns'] - first) / 1e9,
+        last_sample_s=(end - within[-1]['ns']) / 1e9,
+        longest_gap_s=max(gaps, default=None),
+        demand_spread_s=(max(j['energy']['demand_ns'] for j in charges) - first) / 1e9,
         first=first,
         end=end,
         vehicles=rows,
@@ -87,6 +94,7 @@ def measure(root, seconds):
         unresolved=0,
         completion_s=stats((j['complete_ns'] - j['received_ns']) / 1e9 for j in service),
         workload=[j['spec'] for j in service],
+        arrivals_s=[(j['received_ns'] - first) / 1e9 for j in service],
         strategy=settings['charging_strategy'],
     )
 
@@ -115,11 +123,14 @@ def compare(base, candidate, seconds):
         inputs=inputs(base),
         fixed=a,
         adaptive=b,
+        max_arrival_difference_s=max(
+            (abs(x - y) for x, y in zip(a['arrivals_s'], b['arrivals_s'])), default=None
+        ),
         wait_reduction_pct=change('wait_s'),
         controller_reduction_pct=change('controller_wait_s'),
         paired_reduction_s=paired,
         improved=sum(t > 0 for t in paired.values()),
-        limitations='一次同机双组，按车辆配对。共享道路、桩位和 CPU，不能视作相互独立的重复试验。',
+        limitations='同一测试环境内两组，按车辆配对。每组内部存在道路及桩位竞争，不能视作相互独立的重复试验。',
     )
 
 
