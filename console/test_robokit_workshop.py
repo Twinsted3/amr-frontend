@@ -231,6 +231,92 @@ class WorkshopTests(unittest.TestCase):
         spec = dict(target='BP02', additional=[dict(pickup='BP03', target='BP04')])
         self.assertEqual(w.auto_park(spec, []), 'BW08')
 
+    def test_reciprocal_workcell_exits_preserve_every_loaded_leg(self):
+        from types import SimpleNamespace
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+        from field.robokit_rotation import transferable, vacancy_search
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.reservations, s.cycle_next, s.barrier_cells, s.controls = {}, {}, set(), dict(zones={})
+        bays = [k for k, v in self.plan['stations'].items() if v[1] == 'wait']
+        s.cfg = dict(zoning=self.plan, yield_stations=bays)
+        s.supports = lambda *args: True
+        s.qualified = lambda *args: None
+        s.dock_capable = lambda *args: True
+        s.roads().prime()
+        # Submission has already parsed and validated these workcells before
+        # arbitration. Exercise the same sequence when testing the time limit.
+        s.dock_graph()
+        s.barrier_label = 'blocked'
+        for rows in (
+            [('V1', 'BW05', 'BP09', 'BP10', 'BW06'), ('V11', 'BW06', 'BP01', 'BP02', 'BW05')],
+            [
+                ('V71', 'GW01', 'GP01', 'GP02', 'GW02'),
+                ('V81', 'GW02', 'GP03', 'GP04', 'GW03'),
+                ('V91', 'GW03', 'GP05', 'GP06', 'GW01'),
+            ],
+        ):
+            areas = {v: s.roads().stop_cells(h) for v, h in self.plan['homes'].items()}
+            jobs, idle, s.units, s.performance = {}, {}, {}, {}
+            for n, start, src, dst, end in rows:
+                areas[n] = s.roads().stop_cells(start)
+                idle[n] = dict(current_station=start, battery_level=0.85)
+                s.units[n] = SimpleNamespace(observe=lambda n=n: idle[n])
+                s.performance[n] = dict(empty_speed_mps=1.8)
+                spec = dict(robot=n, pickup=src, target=dst, exit=end, type='transport')
+                j = jobs[n] = dict(
+                    id=n,
+                    spec=spec,
+                    state='queued',
+                    kind='transport',
+                    priority=0,
+                    goals=[src, dst, end],
+                    phases=['pickup', 'dropoff', 'exit'],
+                    stock_moves=[[src, dst, self.plan['initial_stock'][src]]],
+                    dock_heights=[0.1, 0.3],
+                )
+                self.assertTrue(transferable(j, n))
+                for flag in (
+                    'auto_park',
+                    'vehicle',
+                    'segments',
+                    'grant',
+                    'exchange',
+                    'retired',
+                    'custody',
+                    'wire_sends',
+                ):
+                    self.assertFalse(transferable(dict(j, **{flag: True}), n))
+            case = dict(members=list(jobs), jobs={k: k for k in jobs})
+            plan, reason = vacancy_search(s, case, jobs, idle, areas, budget=0.25)
+            self.assertIsNotNone(plan, reason)
+            self.assertTrue(plan[0]['temporary'])
+            self.assertTrue(all(not step['cargo'] for step in plan if step['temporary']))
+            final = {step['vehicle']: step for step in plan if not step['temporary']}
+            self.assertEqual(set(final), set(jobs))
+            for name, job in jobs.items():
+                step = final[name]
+                self.assertEqual(step['cargo'], job['stock_moves'][0])
+                path = [edge[1] for edge in step['edges']]
+                self.assertLess(path.index(job['spec']['pickup']), path.index(job['spec']['target']))
+                self.assertEqual(path[-1], job['spec']['exit'])
+                self.assertEqual(step['edges'][0][0], step['start'])
+                self.assertTrue(all(a[1] == b[0] for a, b in zip(step['edges'], step['edges'][1:])))
+            # A closed load-bearing link must not be substituted by an empty shortcut.
+            a = rows[0][2]
+            ingress = self.shop.points[a]['workcell']['ingress']
+            s.barrier_cells = s.anchors([a])
+            self.assertTrue(s.barrier_cells <= s.roads().cells(*ingress))
+            self.assertIsNone(vacancy_search(s, case, jobs, idle, areas, budget=0.25)[0])
+            s.barrier_cells = set()
+            idle[rows[0][0]]['battery_level'] = 0.201
+            self.assertIsNone(vacancy_search(s, case, jobs, idle, areas, budget=0.25)[0])
+
     def test_projection_and_stock(self):
         w = WorkshopAccess()
         stock = dict(self.plan['initial_stock'])
