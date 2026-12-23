@@ -497,6 +497,92 @@ class WorkshopTests(unittest.TestCase):
             w.db.execute('UPDATE rk_cargo SET evidence=? WHERE leg=2', (json.dumps(dict(exit, **change)),))
             self.assertEqual(ready(parent), [])
 
+    def test_only_verified_unloading_can_prepare_a_return_in_the_garage(self):
+        import copy
+        from field.robokit_policy import checked_policy
+
+        w = WorkshopAccess()
+        w.cfg, w.lab, w.mid, w.busy = dict(zoning=self.plan), True, 2, set()
+        w.policy = checked_policy({'mode': 'adaptive'})
+        first = dict(vehicle='V72', grant='one', leg=0, task_id='start', reply_ns=5)
+        now = dict(first, leg=2, task_id='lower', output_ns=16, reply_ns=17)
+        held = dict(
+            grant='one',
+            vehicle='V72',
+            job='out',
+            leg=1,
+            map_id=2,
+            station='GP06',
+            stage='travel',
+            state='dropoff_pending',
+            holder='V72',
+            mass=250.0,
+            tag=1012,
+            observed=[1012],
+            verified_ns=15,
+            segment='loaded',
+        )
+        parent = dict(
+            id='out',
+            kind='transport',
+            vehicle='V72',
+            grant='one',
+            map_id=2,
+            state='executing',
+            stock_moves=[['GP05', 'GP06', 1012]],
+            dock_steps=[{}, {}, dict(stage='dropoff', goal='GP06', dock='GP06', payload=1500), {}],
+            completed_legs=[[dict(task_id='start')], [dict(task_id='loaded')]],
+            segments=[dict(task_id='lower', operation='ForkUnload', id='GP06')],
+            wire_sends=[first, now],
+            leg=2,
+            custody=held,
+            cargo_tag=1012,
+        )
+        job = dict(
+            id='back',
+            kind='transport',
+            state='queued',
+            stock_moves=[['GP06', 'GP05', 1012]],
+            stock_after=['out'],
+            spec=dict(pickup='GP06', target='GP05'),
+            dock_heights=[1],
+            auto_park=True,
+            map_id=2,
+        )
+        saved = copy.deepcopy([parent, job])
+        staged = w.pending_pallet(job, {'out': parent})
+        self.assertEqual(staged['unloading_segment'], 'lower')
+        self.assertNotIn('release', staged)
+        self.assertEqual([parent, job], saved)
+        for change in (
+            dict(mass=0),
+            dict(mass=1501),
+            dict(observed=[]),
+            dict(state='pickup_pending'),
+            dict(verified_ns=20),
+            dict(segment='other'),
+            dict(leg=0),
+            dict(map_id=3),
+            dict(tag=9),
+            dict(station='GP01'),
+            dict(holder='V71'),
+        ):
+            self.assertIsNone(
+                w.pending_pallet(job, {'out': dict(parent, custody=dict(held, **change))}), change
+            )
+        for change in (
+            dict(cancel=True),
+            dict(segments=[]),
+            dict(completed_legs=[]),
+            dict(cargo_tag=88),
+            dict(state='unknown'),
+            dict(wire_sends=[first]),
+            dict(wire_sends=[first, dict(now, reply_ns=None)]),
+            dict(wire_sends=[first, dict(now, vehicle='V71')]),
+            dict(wire_sends=[first, dict(now, task_id='wrong')]),
+        ):
+            self.assertIsNone(w.pending_pallet(job, {'out': dict(parent, **change)}), change)
+
     def test_pending_pallet_only_licenses_independent_garage_travel(self):
         w = WorkshopAccess()
         w.cfg, w.lab, w.mid, w.busy, w.waiting = dict(zoning=self.plan), True, 2, set(), {}
@@ -1713,6 +1799,46 @@ class WorkshopTests(unittest.TestCase):
             self.assertAlmostEqual(ticket['forecast']['check_after_s'], 322.8)
             self.assertEqual(ticket['forecast']['ahead'], ['V41'])
             self.assertEqual(orders, saved)
+            # The same V41 has since received an acknowledged departure.
+            # Its actual road still blocks V51. Never keep the old parking claim.
+            moving = dict(
+                earlier,
+                state='executing',
+                leg=1,
+                dock_steps=[{}, {}],
+                approach_receipt=dict(earlier['approach_receipt'], released_ns=20_000_000_000),
+                segments=[dict(task_id='lane')],
+                wire_sends=[
+                    dict(
+                        vehicle='V41',
+                        grant=earlier['grant'],
+                        leg=1,
+                        task_id='lane',
+                        output_ns=20_000_001_000,
+                        reply_ns=20_000_002_000,
+                    )
+                ],
+            )
+            roads = {'V41': s.route('YOUT', ['YT05'])[1]}
+            active = dict(orders, V41=moving)
+            s.pending_release['V41'] = moving
+            with patch('time.perf_counter_ns', return_value=45_000_000_000):
+                result = s.pending_pallet(child, active, roads)
+                self.assertEqual(result['forecast']['ahead'], ['V41'])
+                self.assertAlmostEqual(result['forecast']['check_after_s'], 297.8)
+                self.assertIsNone(s.pending_pallet(child, active, {'V41': s.roads().stop_cells('A41')}))
+                for change in (
+                    dict(map_id=7),
+                    dict(wire_sends=[]),
+                    dict(grant='other'),
+                    dict(cancel=True),
+                    dict(segments=[dict(task_id='earlier')]),
+                    dict(state='paused'),
+                ):
+                    self.assertIsNone(
+                        s.pending_pallet(child, dict(active, V41=dict(moving, **change)), roads)
+                    )
+            s.pending_release['V41'] = earlier
             # Without a truck ahead, V61 would not have reached the 300 s
             # protection by the direct return. A stale stage cannot be used.
             self.assertIsNone(s.pending_pallet(child, {'V51': head, 'V61': following}))

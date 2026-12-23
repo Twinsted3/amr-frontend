@@ -194,10 +194,74 @@ class WorkshopAccess:
             verified_ns=held['cleared_ns'],
         )
 
-    def projected_gate_order(self, parent, job, by_id, now):
+    def running_dock_leg(self, row):
+        """Tie a forecast to the real active leg, including its original TCP receipt."""
+        leg = row.get('leg')
+        segments = row.get('segments') or []
+        sent = (row.get('wire_sends') or [{}])[-1]
+        return bool(
+            row.get('state') == 'executing'
+            and row.get('kind') == 'transport'
+            and row.get('map_id') == self.mid
+            and row.get('vehicle') == sent.get('vehicle')
+            and row.get('grant')
+            and row['grant'] == sent.get('grant')
+            and isinstance(leg, int)
+            and 0 < leg < len(row.get('dock_steps', ()))
+            and leg == sent.get('leg')
+            and segments
+            and segments[0].get('task_id')
+            and segments[0]['task_id'] == sent.get('task_id')
+            and sent.get('output_ns')
+            and (sent.get('reply_ns') or sent.get('feedback_ns'))
+            and not any(
+                row.get(k) for k in ('cancel', 'change', 'cut', 'blocked_send', 'missing', 'interruption')
+            )
+        )
+
+    def confirmed_dropoff_approach(self, parent, src, tag):
+        """While ForkUnload is in flight, keep stock locked to the original truck.
+
+        The preceding laden segment and the current unload must both match.
+        This evidence only prices an empty drive inside the garage.
+        """
+        if not self.running_dock_leg(parent):
+            return False
+        seen = parent['custody']
+        name = parent['vehicle']
+        k = parent['leg']
+        step = parent['dock_steps'][k]
+        completed = parent.get('completed_legs') or []
+        segment = parent['segments'][-1]
+        mass = seen.get('mass')
+        return bool(
+            seen.get('state') == 'dropoff_pending'
+            and seen.get('stage') == 'travel'
+            and seen.get('job') == parent['id']
+            and seen.get('leg') == k - 1
+            and seen.get('vehicle') == seen.get('holder') == name
+            and seen.get('map_id') == self.mid
+            and seen.get('grant') == parent['grant']
+            and seen.get('station') == step.get('goal') == step.get('dock') == src
+            and seen.get('tag') == parent.get('cargo_tag') == tag
+            and seen.get('observed') == [tag]
+            and type(mass) in (int, float)
+            and 0 < mass <= step.get('payload', 0)
+            and len(completed) == k
+            and completed[-1]
+            and seen.get('segment')
+            and seen['segment'] == completed[-1][-1].get('task_id')
+            and seen.get('verified_ns')
+            and seen['verified_ns'] <= parent['wire_sends'][-1]['output_ns']
+            and step.get('stage') == 'dropoff'
+            and segment.get('operation') == 'ForkUnload'
+            and segment.get('id') == src
+        )
+
+    def projected_gate_order(self, parent, job, by_id, now, areas=None):
         """Estimate whether the parent can still turn straight back after unloading.
 
-        Only use trucks already stopped behind the parent on the same corridor.
+        Use stopped followers and verified users still on the same corridor.
         A forecast never grants a driving permit or changes the actual queue.
         """
         name = parent.get('vehicle')
@@ -224,6 +288,31 @@ class WorkshopAccess:
         for row in by_id.values():
             peer = row.get('vehicle')
             stop = row.get('approach_receipt') or {}
+            # The vehicle immediately ahead may already be on the
+            # corridor. Use its actual remaining authority and the time
+            # from its confirmed gate release, never an expired stop.
+            if (
+                areas
+                and peer
+                and peer != name
+                and peer in areas
+                and stop.get('released_ns')
+                and stop.get('stopped_ns')
+                and stop['stopped_ns'] <= stop['released_ns']
+                and stop.get('map_id') == self.mid
+                and stop.get('vehicle') == peer
+                and stop.get('grant') == row.get('grant')
+                and stop.get('station') == row.get('approach_stop')
+                and row.get('approach_stop')
+                and not row.get('rotation_id')
+                and not row.get('bay_stop')
+                and self.workshop_match(peer, job['spec']['pickup'])
+                and self.running_dock_leg(row)
+                and row['wire_sends'][-1]['output_ns'] >= stop['released_ns']
+                and not areas[peer].isdisjoint(self.work_exits[name])
+            ):
+                ahead.append(peer)
+                continue
             if (
                 not peer
                 or peer == name
@@ -266,7 +355,7 @@ class WorkshopAccess:
         if order:
             return dict(order, ahead=ahead, wait_s=round(wait_s, 3), check_after_s=round(due_s, 3))
 
-    def pending_pallet(self, job, by_id):
+    def pending_pallet(self, job, by_id, areas=None):
         """A real empty approach may overlap another truck's delivery.
 
         Only a single, already assigned, matching pallet transfer qualifies.
@@ -358,12 +447,16 @@ class WorkshopAccess:
                 and business_rank(row, now, self.policy)[0][:2] <= rank
             ]
             if not competing:
-                forecast = self.projected_gate_order(parent, job, by_id, now)
+                forecast = self.projected_gate_order(parent, job, by_id, now, areas)
                 if not forecast:
                     return
                 competing = [forecast['waiting']]
         seen = parent.get('custody') or {}
-        if seen and (seen.get('tag') != tag or seen.get('state') not in ('aboard', 'at_station')):
+        unloading = seen.get('state') == 'dropoff_pending'
+        if unloading:
+            if not self.confirmed_dropoff_approach(parent, src, tag):
+                return
+        elif seen and (seen.get('tag') != tag or seen.get('state') not in ('aboard', 'at_station')):
             return
         first = next(
             (
@@ -389,6 +482,7 @@ class WorkshopAccess:
             segment=first['task_id'],
             observed_ns=first.get('reply_ns') or first['feedback_ns'],
             competing=competing,
+            **({'unloading_segment': parent['segments'][-1]['task_id']} if unloading else {}),
             **({'forecast': forecast} if forecast else {}),
         )
 

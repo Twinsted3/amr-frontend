@@ -2144,7 +2144,7 @@ class RoboKitFleet(
             for j in pending:
                 if j['id'] in ready_ids or j.get('waiting_for'):
                     continue
-                ticket = self.pending_pallet(j, by_id)
+                ticket = self.pending_pallet(j, by_id, areas)
                 if ticket:
                     self.material_holds[j['id']] = ticket
                     available.append(j)
