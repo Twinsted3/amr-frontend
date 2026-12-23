@@ -276,6 +276,8 @@ class FinishQuotes:
             result['settle'] += 0.22
             if i == 0 and j.get('approach_stop') == goal and step.get('motion') == 'staging':
                 proposal['approach_s'] = round(sum(result.values()), 4)
+            if i + 2 == len(legs) and step.get('stage') == 'exit' and step.get('motion') == 'egress':
+                proposal['unloaded_clear_s'] = round(sum(result.values()), 4)
             if step.get('stage') in ('pickup', 'dropoff'):
                 # Separate the physical service time from final vehicle feedback.
                 result['handling'] += (step.get('service_s') or 0) + 2.0

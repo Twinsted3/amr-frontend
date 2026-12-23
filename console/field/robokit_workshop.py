@@ -194,6 +194,78 @@ class WorkshopAccess:
             verified_ns=held['cleared_ns'],
         )
 
+    def projected_gate_order(self, parent, job, by_id, now):
+        """Estimate whether the parent can still turn straight back after unloading.
+
+        Only use trucks already stopped behind the parent on the same corridor.
+        A forecast never grants a driving permit or changes the actual queue.
+        """
+        name = parent.get('vehicle')
+        proof = parent.get('approach_receipt') or {}
+        grant = parent.get('selection', {}).get('chosen', {})
+        if (
+            parent['state'] != 'awaiting_road'
+            or parent.get('leg') != 0
+            or not parent.get('approach_stop')
+            or proof.get('released_ns')
+            or not proof.get('stopped_ns')
+            or proof.get('grant') != parent['grant']
+            or proof.get('vehicle') != name
+            or proof.get('station') != parent['approach_stop']
+            or proof.get('map_id') != self.mid
+            or grant.get('robot') != name
+            or not grant.get('approach_s')
+            or grant.get('unloaded_clear_s', 0) <= grant['approach_s']
+            or name not in self.work_exits
+        ):
+            return
+        parked = self.roads().stop_cells(parent['approach_stop'])
+        ahead, behind = [], []
+        for row in by_id.values():
+            peer = row.get('vehicle')
+            stop = row.get('approach_receipt') or {}
+            if (
+                not peer
+                or peer == name
+                or peer not in self.work_exits
+                or row.get('state') != 'awaiting_road'
+                or row.get('leg') != 0
+                or row['kind'] != 'transport'
+                or row.get('material_stage')
+                or row.get('rotation_id')
+                or row.get('bay_stop')
+                or not row.get('approach_stop')
+                or not row.get('grant')
+                or not self.workshop_match(peer, job['spec']['pickup'])
+                or row.get('map_id') != self.mid
+                or not stop.get('stopped_ns')
+                or stop.get('map_id') != self.mid
+                or stop.get('vehicle') != peer
+                or stop.get('grant') != row.get('grant')
+                or stop.get('released_ns')
+                or stop.get('station') != row.get('approach_stop')
+            ):
+                continue
+            if not self.roads().stop_cells(row['approach_stop']).isdisjoint(self.work_exits[name]):
+                ahead.append(peer)
+            elif not self.work_exits[peer].isdisjoint(parked):
+                behind.append(row)
+        if not behind:
+            return
+        # Waiting for another vehicle may overlap a drive to the stop line.
+        # Here that drive has already ended. Use only the remaining time up
+        # to verified egress, never the parent's final trip to its parking bay.
+        wait_s = self.conflict_delay(ahead)
+        due_s = wait_s + grant['unloaded_clear_s'] - grant['approach_s']
+        try:
+            candidate = self.workshop_job(job, name, parent['spec']['exit'], previous=parent['id'])
+            _, mask, _, _ = self.planned_route(parent['goals'][-2], candidate)
+        except ValueError:
+            return
+        order = self.earlier_at_gate(job, mask, behind, now + due_s)
+        if order:
+            return dict(order, ahead=ahead, wait_s=round(wait_s, 3), check_after_s=round(due_s, 3))
+
     def pending_pallet(self, job, by_id):
         """A real empty approach may overlap another truck's delivery.
 
@@ -266,6 +338,7 @@ class WorkshopAccess:
         # An explicit parking destination, interlocked exit or an earlier truck
         # already at the same production entrance takes that shortcut away.
         competing = []
+        forecast = None
         if parent.get('auto_park') and not parent.get('bay_pair'):
             import time
             from field.robokit_policy import business_rank
@@ -285,7 +358,10 @@ class WorkshopAccess:
                 and business_rank(row, now, self.policy)[0][:2] <= rank
             ]
             if not competing:
-                return
+                forecast = self.projected_gate_order(parent, job, by_id, now)
+                if not forecast:
+                    return
+                competing = [forecast['waiting']]
         seen = parent.get('custody') or {}
         if seen and (seen.get('tag') != tag or seen.get('state') not in ('aboard', 'at_station')):
             return
@@ -313,6 +389,7 @@ class WorkshopAccess:
             segment=first['task_id'],
             observed_ns=first.get('reply_ns') or first['feedback_ns'],
             competing=competing,
+            **({'forecast': forecast} if forecast else {}),
         )
 
     def material_release(self, job, by_id):

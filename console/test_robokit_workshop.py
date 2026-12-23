@@ -1572,6 +1572,91 @@ class WorkshopTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             roads.held(dict(j, progress=[4, 4, 2, 1]))
 
+    def test_pallet_return_prices_the_queue_at_unload_not_current_priority(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+        from field.robokit_policy import checked_policy
+        from unittest.mock import patch
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures, s.busy = {}, [], set()
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan)
+        s.policy = checked_policy(dict(mode='adaptive', normal_wait_s=300))
+
+        def waiting(name, gate, work, created, rank):
+            route = s.route(gate, [work])[0][0]
+            return dict(
+                id=name,
+                kind='transport',
+                state='awaiting_road',
+                vehicle=name,
+                priority=rank,
+                created=created,
+                grant='g-' + name,
+                map_id=2,
+                leg=0,
+                approach_stop=gate,
+                spec=dict(target='YP02', exit='YW05'),
+                legs=[[], route],
+                approach_receipt=dict(
+                    grant='g-' + name,
+                    vehicle=name,
+                    map_id=2,
+                    station=gate,
+                    stopped_ns=1,
+                ),
+            )
+
+        head = waiting('V51', 'YL0', 'YT01', 80, 100)
+        earlier = waiting('V41', 'YOUT', 'YT05', 0, 0)
+        following = waiting('V61', 'YL1', 'YT07', 120, 0)
+        head.update(
+            stock_moves=[['YP01', 'YP02', 1006]],
+            goals=['YT02', 'YW05'],
+            dock_steps=[{}, {}],
+            selection=dict(chosen=dict(robot='V51', approach_s=23.5, unloaded_clear_s=146.3)),
+            wire_sends=[dict(vehicle='V51', grant='g-V51', leg=0, task_id='into-YL0', reply_ns=1)],
+            auto_park=True,
+        )
+        earlier['selection'] = dict(chosen=dict(approach_s=20, cost_s=dict(travel=220)))
+        child = dict(
+            id='return',
+            kind='transport',
+            state='queued',
+            created=210,
+            priority=100,
+            map_id=2,
+            auto_park=True,
+            dock_heights=[0.1, 0.3],
+            stock_after=['V51'],
+            spec=dict(pickup='YP02', target='YP01', exit='YW03'),
+            stock_moves=[['YP02', 'YP01', 1006]],
+            goals=['YP02', 'YP01', 'YW03'],
+            phases=['pickup', 'dropoff', 'exit'],
+        )
+        orders = {r['id']: r for r in [head, earlier, following, child]}
+        s.pending_release = {k: v for k, v in orders.items() if v.get('vehicle')}
+        s.prepare_sections(list(orders.values()))
+        saved = copy.deepcopy(orders)
+        with patch('time.time', return_value=210):
+            ticket = s.pending_pallet(child, orders)
+            self.assertEqual(ticket['competing'], ['V61'])
+            self.assertAlmostEqual(ticket['forecast']['check_after_s'], 322.8)
+            self.assertEqual(ticket['forecast']['ahead'], ['V41'])
+            self.assertEqual(orders, saved)
+            # Without a truck ahead, V61 would not have reached the 300 s
+            # protection by the direct return. A stale stage cannot be used.
+            self.assertIsNone(s.pending_pallet(child, {'V51': head, 'V61': following}))
+            self.assertIsNone(s.pending_pallet(child, {'V51': head, 'V41': earlier}))
+            for change in (dict(map_id=1), dict(grant='wrong'), dict(released_ns=10)):
+                changed = dict(following, approach_receipt=dict(following['approach_receipt'], **change))
+                self.assertIsNone(s.pending_pallet(child, dict(orders, V61=changed)))
+            s.policy = checked_policy(dict(mode='adaptive', normal_wait_s=900))
+            self.assertIsNone(s.pending_pallet(child, orders))
+
     def test_earlier_stopped_order_precedes_direct_and_queued_continuation(self):
         from field.robokit_sections import ApproachGrants
         from field.robokit_policy import checked_policy
