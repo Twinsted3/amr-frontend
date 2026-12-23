@@ -2138,6 +2138,46 @@ class WorkshopTests(unittest.TestCase):
             s.policy = checked_policy(dict(mode='adaptive', normal_wait_s=900))
             self.assertIsNone(s.pending_pallet(child, orders))
 
+        # Separate blue approaches do not touch each other's holding position,
+        # but both are actually stopped by V11 at BL0.
+        s.policy = checked_policy(dict(mode='adaptive', normal_wait_s=300))
+        first = waiting('V21', 'BL1', 'BT03', 80, 100)
+        obstacle = waiting('V11', 'BL0', 'BT01', 38, -100)
+        adjacent = waiting('V2', 'BS002', 'BT07', 120, 0)
+        first.update(
+            stock_moves=[['BP03', 'BP04', 1002]],
+            goals=['BT04', 'BW01'],
+            dock_steps=[{}, {}],
+            spec=dict(target='BP04', exit='BW01'),
+            selection=dict(chosen=dict(robot='V21', approach_s=23.5, unloaded_clear_s=131.8)),
+            wire_sends=[dict(vehicle='V21', grant='g-V21', leg=0, task_id='into-BL1', reply_ns=1)],
+            auto_park=True,
+        )
+        obstacle['selection'] = dict(chosen=dict(approach_s=23.5, cost_s=dict(travel=157.8)))
+        child = dict(
+            child,
+            stock_after=['V21'],
+            spec=dict(pickup='BP04', target='BP03', exit='BW02'),
+            stock_moves=[['BP04', 'BP03', 1002]],
+            goals=['BP04', 'BP03', 'BW02'],
+        )
+        jobs = {r['id']: r for r in (first, obstacle, adjacent, child)}
+        s.prepare_sections(list(jobs.values()))
+        s.pending_release = {k: r for k, r in jobs.items() if 'vehicle' in r}
+        occupied = {k: s.roads().stop_cells(q['approach_stop']) for k, q in s.pending_release.items()}
+        self.assertTrue(s.work_exits['V2'].isdisjoint(occupied['V21']))
+        with patch('time.time', return_value=210):
+            self.assertIsNone(s.pending_pallet(child, jobs))
+            proof = s.pending_pallet(child, jobs, occupied)
+            self.assertEqual(proof['forecast']['shared_blockers'], ['V11'])
+            self.assertEqual(proof['competing'], ['V2'])
+            self.assertAlmostEqual(proof['forecast']['check_after_s'], 242.6)
+            self.assertIsNone(s.pending_pallet(child, jobs, dict(occupied, V11=s.roads().stop_cells('A11'))))
+            stale = dict(adjacent, approach_receipt=dict(adjacent['approach_receipt'], grant='stale'))
+            self.assertIsNone(s.pending_pallet(child, dict(jobs, V2=stale), occupied))
+            self.assertEqual(child['state'], 'queued')
+            self.assertNotIn('grant', child)
+
     def test_earlier_stopped_order_precedes_direct_and_queued_continuation(self):
         from field.robokit_sections import ApproachGrants
         from field.robokit_policy import checked_policy

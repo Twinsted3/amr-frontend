@@ -284,7 +284,7 @@ class WorkshopAccess:
         ):
             return
         parked = self.roads().stop_cells(parent['approach_stop'])
-        ahead, behind = [], []
+        ahead, behind, parallel = [], [], []
         for row in by_id.values():
             peer = row.get('vehicle')
             stop = row.get('approach_receipt') or {}
@@ -339,6 +339,21 @@ class WorkshopAccess:
                 ahead.append(peer)
             elif not self.work_exits[peer].isdisjoint(parked):
                 behind.append(row)
+            elif areas and peer in areas and not self.work_exits[peer].isdisjoint(self.work_exits[name]):
+                # A separate line can be waiting at the same blocked exit.
+                # Count it only if we can name the same *present* blocker
+                # upstream of both approaches and the return also intersects.
+                parallel.append(row)
+        common = {}
+        for row in parallel:
+            occupied = [
+                car
+                for car in ahead
+                if car in areas and not areas[car].isdisjoint(self.work_exits[row['vehicle']])
+            ]
+            if occupied:
+                common[row['id']] = occupied
+                behind.append(row)
         if not behind:
             return
         # Waiting for another vehicle may overlap a drive to the stop line.
@@ -353,6 +368,8 @@ class WorkshopAccess:
             return
         order = self.earlier_at_gate(job, mask, behind, now + due_s)
         if order:
+            if order['waiting'] in common:
+                order['shared_blockers'] = common[order['waiting']]
             return dict(order, ahead=ahead, wait_s=round(wait_s, 3), check_after_s=round(due_s, 3))
 
     def pending_pallet(self, job, by_id, areas=None):
