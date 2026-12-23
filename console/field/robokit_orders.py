@@ -23,10 +23,27 @@ def public_order(job):
     return job
 
 
+def summary_order(raw):
+    """Read-only CAS list row. Keep large wire, grant and path evidence in the detail view."""
+    job = public_order(json.loads(raw))
+    keep = (
+        'id', 'kind', 'state', 'created', 'vehicle', 'priority', 'start', 'auto_park', 'detail',
+        'custody', 'successor', 'bypassed_parking', 'from_clearance', 'receipt', 'rounds_done',
+    )
+    summary = {k: job[k] for k in keep if k in job}
+    return dict(
+        summary,
+        archived=True,
+        spec={k: v for k, v in job.get('spec', {}).items() if k in ('pickup', 'target', 'robot', 'exit', 'work')},
+        confirmed=any(s.get('reply_ns') or s.get('feedback_ns') for s in job.get('wire_sends', [])),
+        selection=dict(reason=(job.get('selection') or {}).get('reason')),
+    )
+
+
 class OrderOperations:
     def history(self, query):
         require(
-            query.keys() <= {'before', 'limit', 'id', 'state'}
+            query.keys() <= {'before', 'limit', 'id', 'state', 'view'}
             and all(len(v) == 1 and v[0] for v in query.values()),
             '未知或重复的任务查询条件',
         )
@@ -35,6 +52,17 @@ class OrderOperations:
             require(re.fullmatch(r'[1-9][0-9]{0,17}', params.get(key, '1')), '翻页参数无效')
         limit = int(params.get('limit', 25))
         require(limit <= 100, '每页最多 100 条')
+        if 'view' in params:
+            require(params['view'] == 'tasks' and params.keys() <= {'view', 'limit'}, '摘要仅限最近已结订单')
+            # Same rowid walk as the legacy snapshot fallback. Never load all closed jobs
+            # into every control-page poll. Decode outside the dispatch lock.
+            with self.dispatch.lock:
+                rows = self.db.execute(
+                    "SELECT body FROM rk_jobs NOT INDEXED "
+                    "WHERE state IN ('cancelled','succeeded','failed','rejected') ORDER BY seq DESC LIMIT ?",
+                    (limit + 1,),
+                ).fetchall()
+            return dict(jobs=[summary_order(r[0]) for r in rows[:limit]], more=len(rows) > limit)
         clauses = []
         values = []
         if 'before' in params:
@@ -134,7 +162,11 @@ class OrderOperations:
                 and not any(r['vehicle'] == target for r in j.get('retired', [])),
                 '新车号无效或未核准转派',
             )
-            replacement = dict(spec, robot=target)
+            # A placeholder home is used solely to validate the initial route.
+            # Rebind an automatic return before applying normal zoning checks.
+            # Never rewrite a user-selected exit or a handover.
+            bound = self.workshop_job(j, target) if queued and j.get('auto_park') else j
+            replacement = dict(bound['spec'], robot=target)
             require(
                 not self.qualified(target, replacement) and self.dock_capable(target, j), '接续车车型、能力或载荷不匹配'
             )
@@ -257,6 +289,8 @@ class OrderOperations:
         j['spec'] = change['after']
         if j['kind'] in EMPTY:
             j['goals'] = [j['spec']['target']]
+        elif j.get('auto_park') and change['operation'] == 'reassign':
+            j['goals'] = [*j['goals'][:-1], j['spec']['exit']]
         self.save(j, 'queued', '已记录变更，等待重新选车和申请路权')
         self.arrival.set()
 

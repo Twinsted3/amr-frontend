@@ -223,6 +223,35 @@ class WorkshopTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.auto_park(dict(spec, handover=dict(hand, robot='V999')), busy)
 
+    def test_reassign_auto_home_only_updates_the_eligible_vehicle_exit(self):
+        from field.robokit_fleet import RoboKitFleet
+        from types import SimpleNamespace
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.cfg = dict(zoning=self.plan)
+        s.units = {k: None for k in ('V1', 'V2', 'V41')}
+        s.roster = {k: dict(enabled=True) for k in s.units}
+        s.supports = s.dock_capable = lambda *args: True
+        s.qualified = lambda *args: None
+        s.require_current = s.save = lambda *args, **kwargs: None
+        s.conflicts, s.arrival = {}, SimpleNamespace(set=lambda: None)
+        spec = dict(type='transport', robot='V1', pickup='BP01', target='BP02', exit='A1')
+        job = dict(
+            id='replacement', state='queued', spec=spec, auto_park=True, goals=['BP01','BP02','A1'],
+            kind='transport', original_spec={k:v for k,v in spec.items() if k!='exit'},
+        )
+        command = dict(operation='reassign', new_robot='V2', revision=2)
+        for row, op in [(dict(job, auto_park=False), command), (job, dict(command, new_robot='V41'))]:
+            with self.assertRaises(ValueError):
+                s.propose_change(row, op)
+        self.assertEqual(job['goals'][-1], 'A1')
+        s.propose_change(job, command)
+        self.assertEqual(job['spec'], dict(spec, robot='V2', exit='A2'))
+        self.assertEqual(job['goals'], ['BP01','BP02','A2'])
+        self.assertNotIn('exit', job['original_spec'])
+        self.assertEqual(job['changes'][0]['before'], spec)
+        self.assertEqual(job['changes'][0]['after'], job['spec'])
+
     def test_last_dropoff_controls_multi_stop_parking(self):
         w = WorkshopAccess()
         w.cfg = dict(zoning=self.plan)

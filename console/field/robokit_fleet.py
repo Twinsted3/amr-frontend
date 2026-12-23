@@ -1213,6 +1213,10 @@ class RoboKitFleet(
             )
         self.sent_results.put((j, state, reason, times))
 
+    @staticmethod
+    def unsent_reason(job):
+        return '发送前校验未通过，原段尚未发出。' + job['blocked_send']['detail']
+
     def record_sends(self):
         while True:
             try:
@@ -1223,6 +1227,10 @@ class RoboKitFleet(
             if job.get('dependency') and not job['dependency'].get('released_ns') and job.get('blocked_send'):
                 self.unstarted_append(job, reason)
             else:
+                # Publish the final reason on the first revision. Reconciliation
+                # must not invalidate a user's retry solely to prefix this text.
+                if state == 'unknown' and job.get('blocked_send'):
+                    reason = self.unsent_reason(job)
                 self.save(job, state, reason, **times)
             self.busy.discard(vehicle)
 
@@ -1325,7 +1333,7 @@ class RoboKitFleet(
             graph = self.dock_graph()
             require(not graph or not set(j['goals']).intersection(graph.workcells), '旧版工位授权需人工核查，未核准继续')
         if j.get('blocked_send'):
-            raise ValueError('发送前校验未通过，原段尚未发出。' + j['blocked_send']['detail'])
+            raise ValueError(self.unsent_reason(j))
         if j['kind'] == 'standby' and j.get('parked_at'):
             require(
                 self.at(p, j['goals'][0]) and stationary(p) and idle_queue(p) and load_matches(p.get('fork')),

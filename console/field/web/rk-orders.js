@@ -97,14 +97,16 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(j.selection?.chosen?.finish_s!=null)list.push('预计 '+j.selection.chosen.finish_s+' s');
     return list.filter(Boolean).join(' · ')||'—';
   }
+  const stateName=j=>j.state==='awaiting_road'&&j.bay_stop?'等待驶离':labels[j.state]||j.state;
   function jobTable(rows,active) {
     return table(['订单 / 类型','车辆','途经站点','状态','详情','操作'],rows.map(j=>{
       const buttons=active?acts(j).map(op=>'<button data-job="'+escape(j.id)+'" data-act="'+op+'">'+titles[op]+'</button>').join(''):'';
-      const route=j.gate&&j.leg===0?[j.gate,j.spec.target]:j.goals;
+      const route=j.gate&&j.leg===0?[j.gate,j.spec.target]:[...j.goals];
+      if (j.auto_park && !j.vehicle && route.at(-1)===j.spec.exit) route[route.length-1]='自动停靠';
       const received=!!j.wire_sends?.some(x=>x.reply_ns||x.feedback_ns);
       return '<tr data-order="'+escape(j.id)+'" data-received="'+received+'"><td>'+escape(j.id)+'<small>'+escape(names[j.kind]||j.kind)+
         ' · '+(j.urgent?'插队':j.priority===100?'紧急':j.priority===-100?'低':'普通')+'</small></td>'+
-        [j.vehicle||j.spec.robot||'自动',route.join(' → '),(labels[j.state]||j.state)+(received?' · 已回证':'')+
+        [j.vehicle||j.spec.robot||'自动',route.join(' → '),stateName(j)+(received?' · 已回证':'')+
           (j.spec.work?.repeats>1?' · '+(j.rounds_done||0)+'/'+j.spec.work.repeats:''),detail(j)]
         .map(v=>'<td>'+escape(v)+'</td>').join('')+'<td>'+buttons+traceButton(j)+'</td></tr>';
     }));
@@ -273,7 +275,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
         zone.stations[n]?.[0]===group&&(['wait','store'].includes(zone.stations[n]?.[1])||
         zone.stations[n]?.[1]==='home'&&(!actor||zone.homes[actor]===n)))));
     options('rk-new-robot',Object.keys(state.vehicles).filter(n=>state.roster.entries[n].enabled&&n!==actor&&
-        (!group||zone.cars[n]===group&&[j.spec.target,j.spec.exit].every(k=>zone.stations[k]?.[1]!=='home'||zone.homes[n]===k))));
+        (!group||zone.cars[n]===group&&[j.spec.target,j.auto_park?null:j.spec.exit].every(k=>zone.stations[k]?.[1]!=='home'||zone.homes[n]===k))));
     $('rk-new-id').value=newId();
     $('rk-note').value='';
     $('rk-action').showModal();
@@ -337,7 +339,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       const info=await request('/api/field/fleet/history?id='+encodeURIComponent(id));
       const j=info.jobs[0];
       if(!j)throw Error('未找到历史记录');
-      $('rk-trace-title').textContent=id+' · '+(labels[j.state]||j.state);
+      $('rk-trace-title').textContent=id+' · '+stateName(j);
       let html='<p>图版 #'+escape(j.map_id)+' · 修订 '+escape(j.revision??0)+' · '+escape(detail(j))+'</p>';
       if(j.selection){
         const pick=j.selection;
@@ -406,6 +408,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     }catch(e){$('rk-history-count').textContent=e.message;}
   }
   $('rk-history').ontoggle=()=>{if($('rk-history').open)history(false);};
+  if (location.hash==='#rk-history') $('rk-history').open=true;
   $('rk-search').onsubmit=e=>{e.preventDefault();history(false);};
   $('rk-older').onclick=()=>history(true);
   function roads(s,blocked){

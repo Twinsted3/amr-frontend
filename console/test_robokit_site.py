@@ -289,6 +289,18 @@ class SiteTests(unittest.TestCase):
         self.assertEqual([(t['id'], t['state']) for t in tasks], [orders[0], *orders[:-30:-1]])
         self.assertLess(blocks, 100, 'state polling scanned the closed order history')
 
+    def test_cas_task_history_is_bounded_read_only_and_does_not_override_trace(self):
+        self.recent_history(True)
+        summary = self.site.history({'view': ['tasks'], 'limit': ['100']})
+        self.assertTrue(summary['more'])
+        self.assertEqual([j['id'] for j in summary['jobs']], [f'history-{n}' for n in range(4095, 3995, -1)])
+        self.assertTrue(all(j['archived'] and not j['confirmed'] for j in summary['jobs']))
+        self.assertNotIn('archived', self.site.history({'id': ['history-1']})['jobs'][0])
+        for query in ({'view': ['tasks'], 'id': ['history-1']}, {'view': ['other']},
+                      {'view': ['tasks', 'tasks']}, {'view': ['tasks'], 'limit': ['101']}):
+            with self.assertRaises(ValueError):
+                self.site.history(query)
+
     def test_state_poll_starts_at_latest_valid_terminal_event(self):
         self.recent_history(True)
 
@@ -1407,6 +1419,23 @@ class SiteTests(unittest.TestCase):
         else:
             self.assertEqual(done['custody']['holder'], 'D')
             self.assertEqual([op for _, op in self.peer.operations], ['ForkLoad', 'ForkUnload'])
+
+    def test_first_blocked_send_includes_unsent_reason_without_a_second_revision(self):
+        import queue
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.sent_results = queue.SimpleQueue()
+        s.busy = {'V1'}
+        written = []
+        s.save = lambda j, state, reason, **times: written.append((state, reason, times))
+        failed = dict(vehicle='V1', blocked_send=dict(detail='电量不足', task_id='not-sent'))
+        s.sent_results.put((failed, 'unknown', '电量不足', {}))
+        s.sent_results.put((dict(vehicle='V2'), 'unknown', '连接中断', {}))
+        s.record_sends()
+        self.assertEqual(written, [('unknown', '发送前校验未通过，原段尚未发出。电量不足', {}),
+                                   ('unknown', '连接中断', {})])
+        self.assertEqual(failed['blocked_send']['detail'], '电量不足')
+        self.assertFalse(s.busy)
 
     def test_active_battery_blocks_undocking_without_delaying_power_off(self):
         self.verify_unsent_after_low_read(True)

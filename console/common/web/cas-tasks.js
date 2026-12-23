@@ -11,7 +11,7 @@
   };
   const priorities = {low: '低', medium: '中', high: '高'};
   const groups = {
-    awaiting_road:['paused','入口等候'],holding:['paused','等待通行'],awaiting_receipt:['paused','待人工确认'],queued:['pending','待分配'], sending:['running','发送中'], checking:['running','核对中'],
+    awaiting_road:['running','入口等候'],holding:['running','等待通行'],awaiting_receipt:['running','待人工确认'],queued:['pending','待分配'], sending:['running','发送中'], checking:['running','核对中'],
     paused:['paused','已暂停'], charging:['running','充电中'],
     standby:['running','待命中'],
     draft: ['pending', '待执行'], QUEUED: ['pending', '待分配'],
@@ -39,6 +39,8 @@
   let mode = query.get('tab') === 'chain' ? 'chain' : 'path';
   let requested = query.get('task');
   let records = {path: [], chain: []}, live = {}, nativeMap = {};
+  let archive = {jobs: []}, archiveError = '', archiveKey = '';
+  const closed = new Set(['succeeded','cancelled','rejected','failed']);
   let recordErrors = {path: '', chain: ''}, liveError = '', readWarning = '';
   const stateUnavailable = '调度状态暂不可用，列表仅供查看。请等待自动更新或点击刷新。';
   const draftUnavailable = '草稿列表未更新，请刷新后再操作。';
@@ -93,6 +95,30 @@
     return next;
   }
 
+  // The live endpoint returns all open jobs and at most 30 recent completions.
+  // Retrieve compact closed records only when that window might hide a batch row.
+  async function refreshArchive(next, force) {
+    const recent = next.tasks.filter(j=>closed.has(j.state));
+    const key = recent.length < 30 ? '' : JSON.stringify(recent.map(j=>[j.id, j.created, j.state]));
+    if (!key || next.profile!=='rk') {
+      archive = {jobs: []};
+      archiveError = archiveKey = '';
+      return;
+    }
+    if (!force && key===archiveKey) return;
+    try {
+      const page = await readList('/api/field/fleet/history?view=tasks&limit=100');
+      if (!Array.isArray(page.jobs) || page.jobs.some(j=>!j.archived || !closed.has(j.state))) {
+        throw new Error('订单归档数据不完整');
+      }
+      archive = page;
+      archiveError = '';
+    } catch (error) {
+      archiveError = '部分已结记录未读到，请刷新。' + error.message;
+    }
+    archiveKey = key;
+  }
+
   async function refresh(includeStored = false) {
     if (refreshPending) {
       if(includeStored) refreshStored=true;
@@ -110,10 +136,10 @@
           if(live.profile==='rk'&&next.profile==='rk'&&!includeStored){
             // If an active job disappeared past the 30 recent results, fetch the durable record.
             const now=new Set(next.tasks.map(row=>row.id));
-            const missing=new Set(live.tasks.filter(j=>!now.has(j.id)&&
-              !['succeeded','cancelled','rejected','failed'].includes(j.state)).map(j=>j.id));
+            const missing=new Set(live.tasks.filter(j=>!now.has(j.id)&&!closed.has(j.state)).map(j=>j.id));
             if(missing.size&&Object.values(records).some(group=>group.some(r=>missing.has(r.id))))refreshStored=true;
           }
+          await refreshArchive(next, includeStored || !!liveError);
           live = next;
         } else if (next.fresh) {
           if (nativeMap.session !== next.session || nativeMap.connection !== next.connection) {
@@ -166,12 +192,17 @@
   }
 
   function liveRecords() {
-    if(live.profile==='rk') return (live.tasks||[]).filter(j=>j.kind!=='chain').map(j=>({
-      ...j,bucket:'native',token:'native:'+j.id,taskName:j.id,robot:j.vehicle||j.spec.robot,
-      waypoint:j.spec.work?.via||[],taskType:j.kind==='charge'?'charging':j.kind,
-      startPos:slot(j.spec.pickup||j.start),endPos:slot(j.spec.target),endPoint:j.spec.exit,
-      pry:j.priority===100?'high':j.priority===-100?'low':'medium',created_at:new Date(j.created*1000).toISOString()
-    }));
+    if(live.profile==='rk') {
+      // In-flight data always wins, including an order with a protected stop.
+      const jobs = new Map(archive.jobs.map(j=>[j.id,j]));
+      for (const j of live.tasks) jobs.set(j.id,j);
+      return [...jobs.values()].filter(j=>j.kind!=='chain').map(j=>({
+        ...j,bucket:'native',token:'native:'+j.id,taskName:j.id,robot:j.vehicle||j.spec.robot,
+        waypoint:j.spec.work?.via||[],taskType:j.kind==='charge'?'charging':j.kind,
+        startPos:slot(j.spec.pickup||j.start),endPos:slot(j.spec.target),endPoint:j.spec.exit,
+        pry:j.priority===100?'high':j.priority===-100?'low':'medium',created_at:j.created?new Date(j.created*1000).toISOString():''
+      }));
+    }
     if (!sim) return (live.tasks || []).map(task => ({
       ...task, taskType: 'standby', taskName: task.name, endPos: slot(task.target),
       map_id: task.map_id, bucket: 'native', token: 'native:' + task.id,
@@ -211,7 +242,14 @@
     if (display && !sim && liveError && (row.submitted || row.spec || row.bucket === 'native')) {
       return ['issue', '状态待核'];
     }
+    if (row.state==='awaiting_road' && row.bay_stop) return ['running','等待驶离'];
     return groups[row.state] || ['issue', '待确认'];
+  }
+
+  function parking(row) {
+    if (row.bypassed_parking) return '清场后接续';
+    if (row.auto_park && !row.vehicle) return '自动停靠';
+    return row.endPoint;
   }
 
   function formatPoint(point) {
@@ -249,6 +287,7 @@
 
   function unavailable(row, operation) {
     if (operation === 'view') return '';
+    if (row.archived) return '已归档，请查看授权与执行记录';
     if (!sim && liveError) return stateUnavailable;
     if (!sim && recordErrors[row.bucket] && row.state === 'draft' && !row.submitted) return draftUnavailable;
     if (busy) return '正在提交操作';
@@ -307,7 +346,7 @@
     const steps = mode === 'chain';
     const values = steps ? [row.id, row.taskName, row.desc, group[1]]
       : [row.id, row.taskName, types[row.taskType], formatPoint(row.startPos), formatPoint(row.endPos),
-        row.waypoint?.join('、'), row.endPoint, row.runHeight == null ? '—' : Number(row.runHeight).toFixed(2),
+        row.waypoint?.join('、'), parking(row), row.runHeight == null ? '—' : Number(row.runHeight).toFixed(2),
         row.isCycle ? '是' : '否', group[1], priorities[row.pry]];
     const commands=live.profile==='rk'&&row.state==='awaiting_receipt' ? [...actions,['receipt','记录回执']] : actions;
     const buttons = commands.map(([operation, label]) => {
@@ -316,7 +355,7 @@
         '"' + (blocked ? ' disabled title="' + escape(blocked) + '"' : '') + '>' + label + '</button>';
     }).join('');
     const compact = steps ? [3] : [2, 7, 8, 9, 10];
-    const confirmed = row.wire_sends?.some(x=>x.reply_ns||x.feedback_ns);
+    const confirmed = row.archived ? row.confirmed : row.wire_sends?.some(x=>x.reply_ns||x.feedback_ns);
     return '<tr data-order="'+escape(row.id)+'" data-received="'+!!confirmed+'">' + values.map((value, index) => {
       const classes = index === 0 ? ' class="cas-task-id" title="' + escape(value) + '"'
         : compact.includes(index) ? ' class="cas-task-nowrap"' : '';
@@ -337,7 +376,7 @@
 
   function matches(row) {
     const term = (filtersApplied.search || '').trim().toLowerCase();
-    const words = [row.id, row.taskName, types[row.taskType], row.startPos?.station, row.endPos?.station];
+    const words = [row.id, row.taskName, types[row.taskType], row.startPos?.station, row.endPos?.station, row.robot, parking(row)];
     if (term && !words.some(word => String(word || '').toLowerCase().includes(term))) return false;
     if (filtersApplied.state && status(row)[0] !== filtersApplied.state) return false;
     if (mode === 'chain') return true;
@@ -357,7 +396,8 @@
 
   function draw() {
     const listed = rows();
-    const incomplete = !sim && Boolean(recordErrors[mode] || liveError);
+    const archiveIssue = mode==='path' ? archiveError : '';
+    const incomplete = !sim && Boolean(recordErrors[mode] || liveError || archiveIssue);
     const countsReady = loaded && !incomplete;
     el('table').setAttribute('aria-busy', String(!loaded));
     for (const button of root.querySelectorAll('[data-cas-kind]')) {
@@ -396,7 +436,9 @@
       Array.from(el('table').querySelectorAll('[data-task-token]')).find(button =>
         button.dataset.taskToken === focus.dataset.taskToken && button.dataset.casAction === focus.dataset.casAction)?.focus();
     }
-    el('count').textContent = countsReady ? '共 ' + found.length + ' 条' : incomplete ? '条数待核实' : '';
+    const more = mode==='path' && archive.more && countsReady;
+    el('count').textContent = countsReady ? (more?'当前 ':'共 ') + found.length + ' 条' : incomplete ? '条数待核实' : '';
+    el('archive').hidden = !more;
     el('current').textContent = page;
     el('current').setAttribute('aria-label', countsReady ? '第 ' + page + ' / ' + pages + ' 页'
       : '当前第 ' + page + ' 页，总页数待核实');
@@ -409,7 +451,7 @@
     const stateIssue = !sim && liveError ? (liveError === readTimeout
       ? '调度状态暂不可用，列表仅供查看。' + readTimeout : stateUnavailable + ' ' + liveError)
       : mode === 'path' ? liveError : '';
-    const errors = [listIssue, stateIssue].filter(Boolean);
+    const errors = [listIssue, stateIssue, archiveIssue].filter(Boolean);
     if (errors.length) {
       readWarning = errors.join(' · ');
       notice(readWarning, true);
@@ -452,7 +494,7 @@
     const others=Object.keys(shop.cars).filter(n=>n!==actor&&shop.cars[n]===zone&&
        live.vehicles[n]?.online&&live.vehicles[n]?.owned&&live.vehicles[n]?.map_verified&&
        (!['home'].includes(type(row.spec.target))||shop.homes[n]===row.spec.target)&&
-       (!row.spec.exit||type(row.spec.exit)!=='home'||shop.homes[n]===row.spec.exit));
+       (row.auto_park||!row.spec.exit||type(row.spec.exit)!=='home'||shop.homes[n]===row.spec.exit));
     const list=[];
     if(!restricted&&queued){
       list.push(['priority','调整优先级','优先级',[['100','高'],['0','中'],['-100','低']]]);
@@ -550,7 +592,7 @@
     if (row.bucket !== 'chain') {
       labels.push(['任务类型', types[row.taskType]], ['优先级', priorities[row.pry]],
         ['起始位置', formatPoint(row.startPos)], ['目标位置', formatPoint(row.endPos)],
-        ['必经点', row.waypoint?.join('、')], ['停靠点', row.endPoint],
+        ['必经点', row.waypoint?.join('、')], ['停靠点', parking(row)],
         ['运货高度', row.runHeight == null ? '—' : Number(row.runHeight).toFixed(2) + ' m'],
         ['是否循环', row.isCycle ? '是' : '否'], ['执行车辆', row.vehicle_id || row.robot || row.next_robot],
         ['最新反馈', row.detail || row.reason]);

@@ -578,6 +578,24 @@ class Records(Check):
         t.task('barrier', 'succeeded')
         assert t.verify()['accepted'] == 1
         self.record(['T-old'], '31 笔撤单后原链从最近列表退出；原 CAS 仍显示终态，无法重复执行，授权号可查')
+        self.goto('/tasks')
+        expect(self.box('count')).to_have_text('共 32 条')
+        expect(self.box('stats').locator('[data-cas-stat]')).to_have_text(['32', '0', '1', '0'])
+        self.box('jump').fill('4')
+        self.box('jump').blur()
+        expect(self.box('current')).to_have_text('4')
+        expect(self.box('table').locator('tbody tr')).to_have_count(2)
+        self.box('filters').locator('[name=search]').fill('archive-0')
+        self.box('filters').get_by_role('button', name='查询').click()
+        expect(self.box('count')).to_have_text('共 1 条')
+        expect(self.row('archive-0')).to_contain_text('已取消')
+        for op in ('cancel', 'pause', 'execute', 'delete', 'edit'):
+            expect(self.action('archive-0', op)).to_be_disabled()
+        self.shot('past-native')
+        self.action('archive-0', 'view').click()
+        self.box('detail').get_by_role('link', name='查看授权与执行记录').click()
+        expect(self.item('rk-trace-title')).to_contain_text('archive-0')
+        self.record(['T-archive'], '32 笔原生订单可翻页，最早已撤单只读，按原号查看历史')
 
 
 def fixture(t, case):
