@@ -24,6 +24,7 @@ class Motion:
         self.kinematic = False
         self.linear_speed = 0.0
         self.last_saved = 0.0
+        self.map_snapshot = None
         self.fork.update(forward_val=0.0, forward_in_place=True)
         self.deleted_history = False
 
@@ -60,12 +61,28 @@ class Motion:
             'scanning',
         )
         data = {k: getattr(self, k) for k in keys}
+        # Write the bulky immutable maps only on changes. Each checkpoint
+        # refers to an already durable controller-local generation.
+        maps = self.maps
+        if self.zone and maps:
+            generation = tuple((k, id(v)) for k, v in maps.items())
+            if not self.map_snapshot or self.map_snapshot[0] != generation:
+                version = time.time_ns()
+                path = self.state_file.with_suffix(f'.{version}.maps')
+                with path.open('x', encoding='utf8') as f:
+                    f.write(json.dumps(maps, allow_nan=False, separators=(',', ':')))
+                    f.flush()
+                    os.fsync(f.fileno())
+                self.map_snapshot = (generation, version)
+            maps = None
         record = dict(
             schema=1,
+            map_generation=self.map_snapshot[1] if maps is None else None,
+            zone=self.zone,
             reach_limit=self.reach_limit,
             inventory=self.rack.snapshot() if self.rack else None,
             identity=self.identity,
-            maps=self.maps,
+            maps=maps,
             stock=sorted(self.stock),
             track=list(self.track),
             state=data,
@@ -104,7 +121,14 @@ class Motion:
             state['identity'][k] != self.identity[k] for k in ('id', 'vehicle_id', 'model', 'version')
         ):
             raise ValueError('控制器状态与设备身份不符')
+        if self.zone != state.get('zone'):
+            raise ValueError('虚拟车分色与原库不符')
         self.maps = state['maps']
+        if self.maps is None:
+            version = int(state['map_generation'])
+            path = self.state_file.with_suffix(f'.{version}.maps')
+            self.maps = json.loads(path.read_text(encoding='utf8'))
+            self.map_snapshot = (tuple((k, id(v)) for k, v in self.maps.items()), version)
         name = state['identity']['current_map']
         if name:
             self.load_map(name)
@@ -250,6 +274,10 @@ class Motion:
         self.attached = self.types[self.station] == 'ChargePoint'
         self.trace_motion('completed', segment)
         self.phase = None
+        if self.queue and getattr(self, 'fail_after_stop', None) == self.finished:
+            self.fail_after_stop = None
+            self.fail_segment('injected-failure')
+            return
         if self.queue and 'lose-suffix' in self.faults:
             self.faults.remove('lose-suffix')
             for entry in self.queue:
@@ -268,7 +296,7 @@ class Motion:
         reverse = key in self.reverse
         vmax = min(self.speed, segment.get('max_speed', self.speed))
         if self.kinematic:
-            vmax = min(vmax, 1.5 if self.load else 1.8)
+            vmax = min(vmax, .4 if reverse else 1.5 if self.load else 1.8)
         if not self.track:
             self.track.extend(self.tracks[key])
             self.trace_motion('reverse' if reverse else 'forward')
@@ -359,6 +387,12 @@ class Motion:
                     self.lift_step(segment['fork_mid_height'], available - (dt or 0.0), False)
                 if dt is None:
                     break
+                if len(self.queue) == 1 and self.station in self.align_points and not op:
+                    delta = math.remainder(self.angles[self.station] - self.angle, math.tau)
+                    if abs(delta) > .00001:
+                        self.linear_speed = 0.0
+                        self.stage('aligning', abs(delta) / .55)
+                        continue
                 if len(self.queue) > 1 and not op:
                     self.complete_segment()
                     continue
@@ -371,6 +405,17 @@ class Motion:
                     self.stage('finish-mid-height', dwell)
                 else:
                     self.stage('settling', dwell)
+            if self.phase['name'] == 'aligning':
+                delta = math.remainder(self.angles[self.station] - self.angle, math.tau)
+                step = min(dt, self.phase['remaining'])
+                self.angle = math.remainder(self.angle + math.copysign(.55 * step, delta), math.tau)
+                self.phase['remaining'] -= step
+                dt -= step
+                if self.phase['remaining'] > 1e-8:
+                    break
+                self.angle = self.angles[self.station]
+                self.trace_motion('aligned', segment)
+                self.stage('settling', .15)
             if self.phase['name'] == 'finish-mid-height':
                 dt = self.lift_step(segment['fork_mid_height'], dt, False)
                 if dt is None:

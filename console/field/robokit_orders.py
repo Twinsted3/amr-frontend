@@ -145,6 +145,10 @@ class OrderOperations:
                 '替换目标须为本地图不同的普通停车站',
             )
             replacement = dict(spec, target=target)
+        self.validate_workshop_order(replacement)
+        if self.cfg.get('zoning') and operation == 'replace':
+            require(self.cfg['zoning']['stations'][target][0] == self.cfg['zoning']['stations'][spec['target']][0],
+                    '替换不得越过原任务区域')
         change = dict(
             operation=operation, before=spec, after=replacement, at=timestamp(), revision=body['revision']
         )

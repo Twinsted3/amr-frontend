@@ -237,6 +237,17 @@ class CargoOperations(ProfiledDocks):
         if j.get('dock_steps') and needs_load(j):
             mass = u.wire.call(1028).get('fork_pressure_actual')
             require(finite(mass) and 0 < mass <= dock_step(j)['payload'], '实测载荷不符合工位限制')
+        if j['kind']=='transport' and self.cfg.get('zoning', {}).get('initial_stock') and not j.get('exchange'):
+            stage = phases(j)[j['leg']]
+            expected = j.get('cargo_tag')
+            observed = u.wire.call(1015).get('rfids')
+            require(tag_matches(observed, [expected] if needs_load(j) else []), '货物标签与原单不符')
+            if stage in ('pickup', 'dropoff'):
+                node = j['goals'][j['leg']]
+                self.bin_state(u, node, stage=='pickup')
+                if stage=='pickup':
+                    target = phases(j).index('dropoff', j['leg']+1)
+                    self.bin_state(u, j['goals'][target], False)
         if not j.get('exchange'):
             return
         stage = phases(j)[j['leg']]
@@ -304,6 +315,16 @@ class CargoOperations(ProfiledDocks):
         transfer = j.get('exchange')
         if stage == 'pickup' and j['spec'].get('recfile'):
             evidence.update(recognition_requested=True, recfile=j['spec']['recfile'])
+        if self.cfg.get('zoning', {}).get('initial_stock') and not transfer:
+            tags = u.wire.call(1015).get('rfids')
+            if stage=='pickup':
+                expected_tag = self.workshop_stock().get(station)
+                require(expected_tag and tag_matches(tags, [expected_tag]), '取货标签不符，保留原授权')
+                j['cargo_tag'] = expected_tag
+            require(tag_matches(tags, [j.get('cargo_tag')] if loaded else []), '车端货物归属或卸货空载不符')
+            evidence.update(tag=j.get('cargo_tag'), observed=tags)
+            if stage in ('pickup','dropoff'):
+                evidence['detection'] = self.bin_state(u, station, stage=='dropoff')
         if transfer:
             tags = u.wire.call(1015).get('rfids')
             evidence.update(tag=transfer['tag'], observed=tags)

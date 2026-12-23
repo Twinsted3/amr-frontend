@@ -416,6 +416,9 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(self.server,'rk',False):
                 rk = self.server.field_operations
                 try:
+                    if path == '/api/field/preview-csv':
+                        self.reply(rk.preview_csv(body))
+                        return
                     if path == '/api/field/execute-record':
                         self.reply(rk.execute_record(self.server.task_records,body,received_ns))
                         return
@@ -423,12 +426,20 @@ class Handler(BaseHTTPRequestHandler):
                         match=CAS_TASK.fullmatch(path)
                         records=self.server.task_records
                         with rk.lock,dispatch.lock:
+                            token = body.pop('client_id', None) if not match[2] else None
+                            if token is not None:
+                                if not isinstance(token,str) or not re.fullmatch(UUID,token):
+                                    raise FieldError('提交编号格式无效')
+                                if dispatch.db.execute('SELECT 1 FROM rk_jobs WHERE id=?',(token,)).fetchone():
+                                    raise FieldError('该编号已提交，请刷新核实原单')
+                            if match[1]=='path' and not match[3]:
+                                rk.validate_record(records._spec(body))
                             if match[2]:
                                 if dispatch.db.execute('SELECT 1 FROM rk_jobs WHERE id=?',(match[2],)).fetchone():
                                     raise FieldError('任务已提交，原记录不可更改')
                                 item=records.change(match[2],body,archive=bool(match[3]),kind=match[1])
                             else:
-                                item=records.create(body,kind=match[1])
+                                item=records.create(body,kind=match[1],request_key=token)
                             if match[1]=='chain':
                                 rk.persist(**{'chain_'+item['id']:[item['revision'],rk.mid]})
                         self.reply(item)

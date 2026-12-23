@@ -55,6 +55,8 @@ def configuration(path):
             'allow_motion',
             'auto_charge',
             'idle_forecast',
+            'zoning',
+            'append_routes',
             'yield_stations',
             'holding_stations',
             'clearance_stations',
@@ -145,6 +147,15 @@ def configuration(path):
         ids.add(r['id'])
         devices.add(r['device'])
         addresses.update(ports)
+    policy = cfg.get('zoning')
+    if 'zoning' in cfg:
+        require(cfg['mode'] == 'loopback' and isinstance(policy, dict)
+                and set(policy) - {'initial_stock','coordinates'} == {'homes', 'stations', 'directions', 'red'}
+                and set(policy['homes']) == ids and len(set(policy['homes'].values())) == len(ids)
+                and all(policy['stations'][h][1] == 'home' for h in policy['homes'].values()),
+                '车间分色须使用已登记的隔离车队及独立车位')
+    require(type(cfg.get('append_routes', False)) is bool
+            and (not cfg.get('append_routes') or cfg['mode'] == 'loopback'), '续排仅限核准的独立回环控制器')
     return cfg
 
 
@@ -459,6 +470,8 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
             }
             profile = [cfg['warehouse'], cfg['vehicles']]
             require(state.setdefault('rk_profile', profile) == profile, '运行库绑定的站场或车队配置不一致')
+            require(state.setdefault('rk_zoning', cfg.get('zoning')) == cfg.get('zoning'),
+                    '禁止变更运行库的车间通行权限')
             self.load_registry(state)
             self.load_obstacles(state)
             require(self.lab or not self.motion or len(self.roster) == 1, '现场禁止多车自动运行')
@@ -734,7 +747,20 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
             self.pending = mid
             self.persist(rk_pending=mid, map_cutover={'old': self.mid, 'target': mid})
             self.event('*', 'map-staged', mid)
-            futures = {u.name: self.pool.submit(self.install, u, doc, spatial) for u in self.units.values()}
+            # Spread large workshop downloads over the three independent TCP groups.
+            # Bound load without changing timeouts or relaxing a single map receipt.
+            devices = list(self.units.values())
+            if self.cfg.get('zoning'):
+                from itertools import zip_longest
+                policy = self.cfg['zoning']
+                groups = [[u for u in devices if policy['stations'][policy['homes'][u.name]][0] == z]
+                          for z in 'BYG']
+                devices = [u for group in zip_longest(*groups) for u in group if u]
+            futures = {}
+            for i, u in enumerate(devices):
+                if self.cfg.get('zoning') and i >= 6:
+                    futures[devices[i - 6].name].exception()
+                futures[u.name] = self.pool.submit(self.install, u, doc, spatial)
             results, errors = {}, []
             for k, f in futures.items():
                 try:
@@ -1136,6 +1162,9 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 return {'reloc_status': code, 'confirmed': code == 0, 'detail': '取消定位结果以控制器状态为准'}
             require(op == 'locate', '不支持的操作')
             station = body.get('station')
+            if self.cfg.get('zoning'):
+                require(station and self.workshop_match(name, station) and self.workshop_role(station)
+                        in ('home', 'wait', 'store'), '车间图仅允许定位到本色核准停车位')
             args = {'isAuto': True}
             if body.get('pose') is not None:
                 pose = body['pose']
@@ -1149,7 +1178,8 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
             elif station:
                 require(station in self.geometry['stations'], '站点无效')
                 x, y = self.geometry['stations'][station]
-                angle = body.get('angle', 0)
+                angle = body.get('angle', next((v['dir'] for v in self.doc['advancedPointList']
+                                                  if v['instanceName'] == station), 0) if self.cfg.get('zoning') else 0)
                 require(finite(angle) and abs(angle) <= math.pi, '朝向必须为弧度')
                 args = dict(x=x, y=y, angle=angle)
             if self.controls['zones']:

@@ -83,15 +83,18 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
       list.push('须核实作业与退出，不能直接撤销或改派');
     if(j.selection?.reason)list.push(j.selection.reason);
     if(j.decision?.rank)list.push(j.decision.rank);
+    if(j.dependency)list.push('前单 '+j.dependency.id+(j.dependency.released_ns?' 已结束':'，连续路权保留中'));
+    if(j.selection?.chosen?.finish_s!=null)list.push('预计 '+j.selection.chosen.finish_s+' s');
     return list.filter(Boolean).join(' · ')||'—';
   }
   function jobTable(rows,active) {
     return table(['订单 / 类型','车辆','途经站点','状态','详情','操作'],rows.map(j=>{
       const buttons=active?acts(j).map(op=>'<button data-job="'+escape(j.id)+'" data-act="'+op+'">'+titles[op]+'</button>').join(''):'';
       const route=j.gate&&j.leg===0?[j.gate,j.spec.target]:j.goals;
-      return '<tr data-order="'+escape(j.id)+'"><td>'+escape(j.id)+'<small>'+escape(names[j.kind]||j.kind)+
+      const received=!!j.wire_sends?.some(x=>x.reply_ns||x.feedback_ns);
+      return '<tr data-order="'+escape(j.id)+'" data-received="'+received+'"><td>'+escape(j.id)+'<small>'+escape(names[j.kind]||j.kind)+
         ' · '+(j.urgent?'插队':j.priority===100?'紧急':j.priority===-100?'低':'普通')+'</small></td>'+
-        [j.vehicle||j.spec.robot||'自动',route.join(' → '),(labels[j.state]||j.state)+
+        [j.vehicle||j.spec.robot||'自动',route.join(' → '),(labels[j.state]||j.state)+(received?' · 已回证':'')+
           (j.spec.work?.repeats>1?' · '+(j.rounds_done||0)+'/'+j.spec.work.repeats:''),detail(j)]
         .map(v=>'<td>'+escape(v)+'</td>').join('')+'<td>'+buttons+traceButton(j)+'</td></tr>';
     }));
@@ -103,11 +106,14 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(!s)return;
     const mode=$('rk-kind').value, cargo=mode==='transport', wait=mode==='standby';
     const transfer=$('rk-transfer').value, more=cargo&&transfer==='more', handover=cargo&&transfer==='handover';
-    const lm=byType(s,'LocationMark'),ap=byType(s,'ActionPoint'),cp=byType(s,'ChargePoint');
+    const zone=s.workshop, color=zone?.cars[$('rk-robot').value];
+    const same=k=>!zone||!color||zone.stations[k]?.[0]===color;
+    const lm=byType(s,'LocationMark').filter(k=>same(k)&&(!zone||['wait','home','store'].includes(zone.stations[k][1]))),
+          ap=byType(s,'ActionPoint').filter(same),cp=byType(s,'ChargePoint').filter(same);
     const targetKind=cargo?ap:mode==='charge'?cp:lm;
     options('rk-target',targetKind);
     options('rk-pick',ap);
-    options('rk-exit',lm);
+    options('rk-exit',lm,zone?'自动停靠':undefined);
     options('rk-first-exit',lm);
     options('rk-handover',ap);
     options('rk-second',Object.keys(s.vehicles).filter(n=>n!==$('rk-robot').value),'请选择');
@@ -140,7 +146,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(!s?.active_map_id||!order.id||!order.target)throw Error('请核实图版、单号及目标站');
     if($('rk-model').value)order.model=$('rk-model').value;
     if(type==='standby')order.wait_s=$('rk-wait').valueAsNumber;
-    if(!empty.includes(type))order.exit=$('rk-exit').value;
+    if(!empty.includes(type)&&$('rk-exit').value)order.exit=$('rk-exit').value;
     if(type==='transport'){
       order.pickup=$('rk-pick').value;
       if($('rk-mass').value)order.weight_kg=$('rk-mass').valueAsNumber;

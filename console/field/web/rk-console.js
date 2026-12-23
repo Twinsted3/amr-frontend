@@ -15,7 +15,7 @@
     $('rk-link').href = '/vehicles';
     $('rk-link').textContent = '车辆管理';
   }
-  const labels = {standby:'待命中',holding:'等待通行',awaiting_receipt:'待人工确认',queued:'排队中',sending:'发送中',checking:'核对中',executing:'执行中',charging:'补能中',
+  const labels = {accepted:'已在车排队',standby:'待命中',holding:'等待通行',awaiting_receipt:'待人工确认',queued:'排队中',sending:'发送中',checking:'核对中',executing:'执行中',charging:'补能中',
     unknown:'待核对',paused:'已暂停',cancelling:'取消中',cancelled:'已取消',failed:'失败',succeeded:'已完成',rejected:'拒绝'};
   const newId = () => 'RK-' + crypto.randomUUID().slice(0,12);
   $('rk-id').value = newId();
@@ -255,6 +255,7 @@
   }
   async function send(path,body){
     if(!state||pending)return;
+    if(body.orders)window.dispatchEvent(new CustomEvent('amr-submit',{detail:body.orders.map(o=>o.id)}));
     pending=true;revision++;render();
     result('等待控制器或服务器反馈…');
     try{

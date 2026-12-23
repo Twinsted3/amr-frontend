@@ -294,6 +294,7 @@ class Trial:
         self.children = []
         self.controller_args = []
         self.motion_audit = False
+        self.controller_groups = None
         self.compact_tracks = False
         self.log = (self.folder / 'process.log').open('wb')
 
@@ -392,13 +393,14 @@ class Trial:
             if self.compact_tracks:
                 (self.folder / 'tracks').mkdir()
                 self.motion_audit = True
+            groups = self.controller_groups or [(i, min(20, self.n - i), []) for i in range(0, self.n, 20)]
             self.peers = [
                 self.spawn(
                     'console/sim/robokit_controller.py',
                     '--base',
                     self.base + i * 100,
                     '--count',
-                    min(20, self.n - i),
+                    size,
                     '--first',
                     i + 1,
                     '--charge-rate',
@@ -414,8 +416,9 @@ class Trial:
                     *(['--track-dir', self.folder / 'tracks'] if self.compact_tracks else []),
                     *(['--drop-reply'] if self.drop else []),
                     *self.controller_args,
+                    *options,
                 )
-                for i in range(0, self.n, 20)
+                for i, size, options in groups
             ]
             self.server()
             return self

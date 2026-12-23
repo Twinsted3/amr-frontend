@@ -6,6 +6,7 @@
     </div>
     <div class="actions" id="cas-task-heading-actions">
       <!-- RK_FLEET_LINK -->
+      <button type="button" id="cas-task-import" hidden>批量导入</button>
       <button type="button" id="cas-task-new" class="primary" disabled>新建任务</button>
       <button type="button" id="cas-task-refresh" disabled>刷新</button></div>
   </div>
@@ -66,6 +67,20 @@
     <label class="cas-task-jump">前往 <input id="cas-task-jump" type="number" aria-label="页码" min="1" max="1" step="1" value="1"> 页</label>
   </div>
 
+  <dialog class="cas-task-dialog" id="cas-task-batch-dialog" aria-labelledby="cas-task-batch-title">
+    <div class="cas-task-dialog-head"><h2 id="cas-task-batch-title">批量导入任务</h2><button type="button" data-cas-close aria-label="关闭">×</button></div>
+    <p>请选择 UTF-8 CSV，每批最多 100 单。车辆留空自动选车，车间图可留空停靠点。</p>
+    <div class="cas-task-batch-tools">
+      <button type="button" id="cas-task-template">下载模板</button>
+      <input id="cas-task-file" type="file" accept=".csv,text/csv" aria-label="任务 CSV">
+    </div>
+    <p class="cas-task-notice" id="cas-task-preview-status" role="status"></p>
+    <div id="cas-task-preview" class="cas-task-preview"></div>
+    <div class="cas-task-dialog-actions">
+      <button type="button" data-cas-close>关闭</button>
+      <button class="primary" type="button" id="cas-task-submit-batch" disabled>提交有效行</button>
+    </div>
+  </dialog>
   <dialog class="cas-task-dialog" id="cas-task-form-dialog" aria-labelledby="cas-task-modal-title">
     <form id="cas-task-form">
       <div class="cas-task-dialog-head"><h2 id="cas-task-modal-title">新建任务</h2><button type="button" data-cas-close aria-label="关闭">×</button></div>
@@ -76,6 +91,7 @@
             <option value="inspection">安全检查</option><option value="charging">充电任务</option>
           </select></label>
           <label><span><span class="cas-task-required" aria-hidden="true">*</span>任务名称</span><input name="pathName" maxlength="100" placeholder="请输入任务名称" required></label>
+          <label class="cas-task-full" id="cas-task-robot-row" hidden>执行车辆<select name="assigned"><option value="">自动选车</option></select></label>
           <fieldset><legend>起始位置</legend>
             <label>站点<select name="startStation"><option value="">暂不指定</option></select></label>
             <label>动作<select name="startOperation"><option value="none">无</option><option value="pickup">取货</option><option value="dropoff">卸货</option></select></label>
@@ -105,7 +121,8 @@
         <p id="cas-task-form-status" class="cas-task-notice" role="status"></p>
       </div>
       <div class="cas-task-dialog-actions"><button type="button" data-cas-close>取消</button>
-        <button type="submit" class="primary" id="cas-task-save">创建任务</button></div>
+        <button type="submit" class="primary" id="cas-task-save">创建任务</button>
+        <button type="submit" class="primary" id="cas-task-save-run" hidden disabled>保存并执行</button></div>
     </form>
   </dialog>
   <dialog class="cas-task-dialog" id="cas-task-charge-dialog" aria-labelledby="cas-task-charge-title">

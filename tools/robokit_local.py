@@ -18,7 +18,7 @@ from robokit_scenarios import Plan, commission
 sys.path.insert(0, str(ROOT / 'console'))
 from field.site_execution import lock_site_database
 
-SCENARIOS = ('blank', 'plant', 'fleet')
+SCENARIOS = ('blank', 'plant', 'fleet', 'coil', 'pair')
 
 
 def create(path, record):
@@ -57,11 +57,20 @@ def demo_map():
     return plan.document()
 
 
-def configuration(scenario, base):
-    cfg = roster(4 if scenario == 'fleet' else 2, base)
+def configuration(scenario, base, root=None):
+    cfg = roster({'coil': 100, 'fleet': 4}.get(scenario, 2), base)
+    if scenario in ('coil', 'pair'):
+        cfg['append_routes'] = True
+        for row in cfg['vehicles']:
+            row['performance'] = dict(empty_speed_mps=1.8, loaded_speed_mps=1.5, handling_s=2.)
+    if scenario == 'coil':
+        policy = read(root / 'zoning.json')
+        cfg.update(zoning=policy, warehouse='COIL', idle_forecast=True,
+                   yield_stations=[k for k, (_, r) in policy['stations'].items() if r == 'wait'],
+                   holding_stations=[k for k, (_, r) in policy['stations'].items() if r == 'stop'])
     for v in cfg['vehicles']:
         v.update(interfaces=['bin', 'io', 'routes', 'diagnostics', 'alerts', 'debug_route', 'resources'])
-    if scenario != 'fleet':
+    if scenario not in ('fleet', 'coil', 'pair'):
         cfg['reserve'] = [cfg['vehicles'].pop()]
         cfg['vehicles'][0]['reach_limit_m'] = 0.18
     cfg['auto_charge'] = True
@@ -71,13 +80,14 @@ def configuration(scenario, base):
 def check_settings(s):
     if (
         not isinstance(s, dict)
-        or set(s) - {'equipment'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
+        or set(s) - {'equipment', 'source', 'pair_fault', 'corrections'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
         or ('equipment' in s and s['equipment'] not in ('goods', 'shelf'))
+        or ('pair_fault' in s and (s['scenario'] != 'pair' or s['pair_fault'] not in ('drop-append', 'fail-parent')))
         or type(s['version']) is not int
         or s['version'] != 1
         or s['scenario'] not in SCENARIOS
         or type(s['base']) is not int
-        or not 20000 <= s['base'] <= 65138
+        or not 20000 <= s['base'] <= (55538 if s['scenario'] == 'coil' else 65138)
         or type(s['http']) is not int
         or not 1024 <= s['http'] < 20000
         or type(s['speed']) not in (int, float)
@@ -122,9 +132,9 @@ class Deployment(Trial):
         self.manual_setup = manual_setup
         self.root = root
         self.settings = settings
-        self.initial_count = 4 if self.scenario == 'fleet' else 1
+        self.initial_count = {'coil': 100, 'fleet': 4, 'pair': 2}.get(self.scenario, 1)
         self.expected_online = self.initial_count
-        cfg = configuration(self.scenario, settings['base'])
+        cfg = configuration(self.scenario, settings['base'], root)
         if settings.get('equipment'):
             for row in cfg['vehicles'] + cfg.get('reserve', []):
                 row.update(equipment_feedback=True, shape_target=settings['equipment'])
@@ -140,7 +150,7 @@ class Deployment(Trial):
             self.expected_online = sum(bool(v['connected']) for v in state['rk_roster'].values())
         super().__init__(
             root / f'run-{index:04d}',
-            4 if self.scenario == 'fleet' else 2,
+            max(self.initial_count, 2),
             settings['base'],
             settings['http'],
             settings['exercise_faults'] and not resume,
@@ -148,13 +158,27 @@ class Deployment(Trial):
         )
         self.db = root / 'runtime.db'
         self.config.write_text(json.dumps(cfg, indent=2), encoding='utf8')
-        self.with_witness()
+        if self.scenario == 'coil':
+            self.motion_audit = True
+            self.controller_groups = [
+                (i, n, ['--zone', z, '--reply-log', self.folder / f'replies-{i}.jsonl'])
+                for i, n, z in [(0, 40, 'B'), (40, 30, 'Y'), (70, 30, 'G')]
+            ]
+            if settings['speed'] <= 1.8:
+                self.controller_args += ['--kinematic']
+        else:
+            self.with_witness()
+            self.controller_args += ['--reply-log', self.folder / 'replies-0.jsonl']
+        if settings.get('pair_fault'):
+            self.controller_args += ['--fault', settings['pair_fault']]
+        if cfg.get('append_routes'):
+            self.controller_args += ['--append-routes']
         self.controller_args += ['--state-dir', root / 'appliances']
         if settings.get('equipment'):
             self.controller_args += ['--equipment-observer', '--draft', settings['equipment']]
-        if self.scenario == 'fleet':
+        if self.scenario in ('fleet', 'coil', 'pair'):
             self.controller_args += ['--inventory', root / 'inventory.json']
-            if settings['exercise_faults'] and not resume:
+            if settings['exercise_faults'] and not resume and self.scenario == 'fleet':
                 self.controller_args += ['--disturb', 'V3=empty-lock']
         else:
             self.controller_args += ['--reach-limit', 0.18]
@@ -227,7 +251,7 @@ def serve(root, settings, resume, *, manual_setup=False):
             raise ValueError('原库缺失，拒绝使用空库接管旧任务')
         if snapshot(root / 'runtime.db')['profile'] != 'loopback':
             raise ValueError('只可重开本机隔离运行库')
-        for n in range(1, 5 if settings['scenario'] == 'fleet' else 3):
+        for n in range(1, {'fleet': 5, 'coil': 101}.get(settings['scenario'], 3)):
             if not (root / 'appliances' / f'V{n}.json').is_file():
                 raise ValueError('缺少虚拟车原状态，禁止与原库混用')
     else:
@@ -235,6 +259,18 @@ def serve(root, settings, resume, *, manual_setup=False):
         if settings['scenario'] == 'fleet':
             create(root / 'demo.smap', demo_map())
             create(root / 'inventory.json', {'P': 1001, 'Q': 1002})
+        elif settings['scenario'] == 'coil':
+            from robokit_coil import Workshop, SOURCE
+            shop = Workshop(settings.get('source', SOURCE), read(Path(settings['corrections']))
+                            if settings.get('corrections') else None)
+            create(root / 'demo.smap', shop.document())
+            create(root / 'inventory.json', shop.inventory)
+            create(root / 'zoning.json', shop.policy())
+            create(root / 'topology.json', shop.audit())
+        elif settings['scenario'] == 'pair':
+            from robokit_coil import pair_map
+            create(root / 'demo.smap', pair_map())
+            create(root / 'inventory.json', {'P': 1001, 'C': 1002})
         elif settings['scenario'] == 'plant':
             create(root / 'demo.smap', layout(1))
     done = threading.Event()
@@ -270,6 +306,9 @@ def main():
     mode.add_argument('--stop', action='store_true', help='仅通知此目录的本机联验进程退出')
     mode.add_argument('--manual-setup', action='store_true', help='首次启动不自动取权、建图、下图或定位')
     parser.add_argument('--scenario', choices=SCENARIOS)
+    parser.add_argument('--source', type=Path, help='首次建立车间图时使用本地 CAD 提取文件')
+    parser.add_argument('--corrections', type=Path, help='工作站编号到入口距离（米）的 JSON 校正表')
+    parser.add_argument('--pair-fault', choices=('drop-append','fail-parent'))
     parser.add_argument('--equipment', choices=('shelf', 'goods'), help='启用本机独立设备回读并限定 4356 清除对象')
     parser.add_argument('--base', type=int)
     parser.add_argument('--http', type=int)
@@ -279,7 +318,7 @@ def main():
     root = args.directory.resolve()
     if args.resume or args.stop:
         if (
-            any(v is not None for v in (args.http, args.scenario, args.base, args.speed, args.equipment))
+            any(v is not None for v in (args.http, args.scenario, args.base, args.speed, args.equipment, args.source, args.pair_fault, args.corrections))
             or args.exercise_faults
         ):
             parser.error('重启和停止只接受原目录')
@@ -294,8 +333,18 @@ def main():
             exercise_faults=args.exercise_faults,
             base=args.base if args.base is not None else 24004,
             http=args.http if args.http is not None else 18461,
-            speed=args.speed if args.speed is not None else 1.5,
+            speed=args.speed if args.speed is not None else (1.8 if args.scenario in ('coil', 'pair') else 1.5),
         )
+        if args.corrections:
+            if args.scenario != 'coil':
+                parser.error('仅车间场景可校正转向点')
+            settings['corrections'] = str(args.corrections.resolve())
+        if args.pair_fault:
+            settings['pair_fault'] = args.pair_fault
+        if args.source:
+            if args.scenario != 'coil':
+                parser.error('仅车间场景使用 --source')
+            settings['source'] = str(args.source.resolve())
         if args.equipment:
             settings['equipment'] = args.equipment
     run(root, settings, args.resume, manual_setup=args.manual_setup)

@@ -38,6 +38,8 @@
   const stateUnavailable = '调度状态暂不可用，列表仅供查看。请等待自动更新或点击刷新。';
   const draftUnavailable = '草稿列表未更新，请刷新后再操作。';
   const readTimeout = '读取超时，请点击刷新。';
+  let draftKey, batch = null, batchVersion = 0;
+  const submitted = ids => window.dispatchEvent(new CustomEvent('amr-submit',{detail:ids}));
   let page = 1, editing = null, editRequest = 0, mapSelection = null, stations = [];
   let filtersApplied = {}, busy = false, refreshPending = false, refreshStored = false, loaded = false;
 
@@ -192,7 +194,7 @@
         storedById.delete(row.id);
         return {...origin, ...row, taskName: origin.taskName, bucket: 'linked', token: 'native:' + row.id,
           ...(live.profile==='rk'?{startPos:origin.startPos,endPos:origin.endPos,waypoint:origin.waypoint}:{}),
-          isCycle: origin.isCycle, desc: origin.desc, runHeight: origin.runHeight, endPoint: origin.endPoint};
+          isCycle: origin.isCycle, desc: origin.desc, runHeight: origin.runHeight, endPoint: row.endPoint || origin.endPoint};
       }
       return row;
     });
@@ -253,7 +255,7 @@
         if(row.bucket==='chain')return '';
         const required={transport:'transport',charging:'charge',maintenance:'human_work',inspection:'human_work'}[row.taskType];
         if(!required||!Object.values(live.vehicles).some(v=>v.features?.includes(required)))return '车队未核准该工艺';
-        return row.endPoint && row.endPos ? '' : '需填写目标位置和停靠点';
+        return (row.endPoint || live.intake?.automatic_exit) && row.endPos ? '' : '需填写目标位置和停靠点';
       }
       if(!live.motion)return '只读部署';
       if(live.error)return '调度状态异常，请先核实';
@@ -307,13 +309,15 @@
         '"' + (blocked ? ' disabled title="' + escape(blocked) + '"' : '') + '>' + label + '</button>';
     }).join('');
     const compact = steps ? [3] : [2, 7, 8, 9, 10];
-    return '<tr>' + values.map((value, index) => {
+    const confirmed = row.wire_sends?.some(x=>x.reply_ns||x.feedback_ns);
+    return '<tr data-order="'+escape(row.id)+'" data-received="'+!!confirmed+'">' + values.map((value, index) => {
       const classes = index === 0 ? ' class="cas-task-id" title="' + escape(value) + '"'
         : compact.includes(index) ? ' class="cas-task-nowrap"' : '';
       const text = escape(value || '—');
       let content = text;
       if (index === (steps ? 3 : 9)) {
         content = '<span class="cas-task-state" data-state="' + group[0] + '">' + text + '</span>';
+        if(row.robot)content+='<small class="cas-task-car">'+escape(row.robot)+(confirmed?' · 已回证':'')+'</small>';
       } else if (!steps && index === 2 && value) {
         content = '<span class="cas-task-state cas-task-type">' + text + '</span>';
       } else if (!steps && index === 10 && value) {
@@ -355,6 +359,8 @@
     for (const control of root.querySelectorAll('[data-cas-path-filter]')) control.hidden = mode === 'chain';
     el('stats').hidden = mode === 'chain';
     el('new').textContent = mode === 'chain' ? '新建自定义任务' : '新建任务';
+    el('import').hidden = mode!=='path' || !live.intake?.csv;
+    el('import').disabled = !live.active_map_id || liveError!=='' || !live.motion || busy;
     const total = listed.length;
     const stats = {total, running: 0, completed: 0, pending: 0};
     for (const item of listed) {
@@ -438,18 +444,65 @@
     el('detail-dialog').showModal();
   }
 
-  function stationOptions(selected = '') {
-    const values = selected && !stations.includes(selected) ? [selected, ...stations] : stations;
-    return '<option value="">暂不指定</option>' + values.map(station =>
+  function stationOptions(selected = '', values = stations, empty = '暂不指定') {
+    if (selected && !values.includes(selected) && !live.intake) values = [selected, ...values];
+    return '<option value="">'+empty+'</option>' + values.map(station =>
       '<option value="' + escape(station) + '"' + (selected === station ? ' selected' : '') +
       '>' + escape(station) + '</option>').join('');
+  }
+
+  function eligible(role) {
+    if (!live.intake || mapSelection !== live.active_map_id) return stations;
+    const mode = formField('taskType').value, assigned = formField('assigned').value;
+    const picked = formField('startStation').value, goal = formField('endStation').value;
+    const z = live.workshop;
+    const group = z?.cars[assigned] || (role!=='start' && z?.stations[picked]?.[0])
+      || (role==='park' && z?.stations[goal]?.[0]);
+    return stations.filter(k=>{
+      const type=live.point_types[k], [color,kind]=z?.stations[k]||[];
+      if (group && color!==group) return false;
+      if (role==='park') return type==='LocationMark' && (!z || ['wait','home','store'].includes(kind) &&
+        (kind!=='home'||!assigned||z.homes[assigned]===k));
+      if (role==='via') return type==='LocationMark' && (!z || ['gate','stop','road','wait'].includes(kind));
+      if (mode==='charging') return role==='end' && type==='ChargePoint';
+      if (mode==='transport') return type==='ActionPoint' && (role==='start'||k!==picked) &&
+          (!z?.stock || !Object.keys(z.stock).length || (role==='start')===Object.hasOwn(z.stock,k));
+      return type==='LocationMark' && (!z||['wait','store'].includes(kind));
+    });
+  }
+
+  function constrainForm() {
+    if (!live.intake || mode!=='path' || mapSelection!==live.active_map_id) return;
+    const task = formField('taskType').value;
+    for(const prefix of ['start','end']){
+      const field = formField(prefix+'Station');
+      field.innerHTML = stationOptions(field.value,eligible(prefix));
+      field.disabled = task==='charging' && prefix==='start';
+      const action = formField(prefix+'Operation');
+      action.value = task==='transport' && field.value ? (prefix==='start'?'pickup':'dropoff') : 'none';
+      togglePoint(prefix);
+      action.disabled = !field.value || task!=='transport';
+      for(const opt of action.options)opt.disabled = opt.value!=='none' && opt.value!==(prefix==='start'?'pickup':'dropoff');
+    }
+    const out = formField('endPoint');
+    out.innerHTML=stationOptions(out.value,eligible('park'),live.intake.automatic_exit?'自动停靠':'请选择停靠点');
+    for(const select of el('waypoints').querySelectorAll('select')){
+      select.innerHTML=stationOptions(select.value,eligible('via'));
+    }
+    if(task!=='transport'){formField('runHeight').value='';formField('isCycle').checked=false;}
+    formField('runHeight').disabled = formField('isCycle').disabled = task!=='transport';
+    if(task==='charging')el('waypoints').replaceChildren();
+    el('add-waypoint').disabled = task==='charging'||!stations.length||el('waypoints').children.length>=32;
+  }
+  for(const key of ['assigned','taskType','startStation','endStation']){
+    formField(key).addEventListener('change',constrainForm);
   }
 
   function addWaypoint(station = '') {
     const list = el('waypoints');
     if (list.children.length >= 32) return;
     const item = document.createElement('li');
-    item.innerHTML = '<div><select aria-label="必经站点">' + stationOptions(station) +
+    item.innerHTML = '<div><select aria-label="必经站点">' + stationOptions(station,eligible('via')) +
       '</select><button type="button" data-cas-waypoint="up" aria-label="上移">↑</button>' +
       '<button type="button" data-cas-waypoint="down" aria-label="下移">↓</button>' +
       '<button type="button" data-cas-waypoint="remove">移除</button></div>';
@@ -469,6 +522,10 @@
 
   async function edit(row) {
     const opened = ++editRequest;
+    draftKey = live.intake ? crypto.randomUUID() : null;
+    el('save-run').hidden = !live.intake?.save_execute || mode!=='path' || !live.motion;
+    el('save-run').disabled = true;
+    el('robot-row').hidden = !live.intake;
     editing = row || null;
     form.reset();
     notice('', false, 'form-status');
@@ -532,6 +589,18 @@
     formField('pathName').value = row?.taskName || '';
     formField('pathDesc').value = row?.desc || '';
     formField('taskType').value = row?.taskType || 'transport';
+    const assigned = formField('assigned');
+    assigned.replaceChildren(new Option('自动选车',''));
+    if(live.intake){
+      for(const id of Object.keys(live.vehicles)){
+        const group=live.workshop?.cars[id];
+        const label=({B:'蓝',Y:'黄',G:'绿'})[group] || '';
+        const op=new Option(label?label+' · '+id:id,id);
+        op.disabled=!live.roster.entries[id]?.enabled;
+        assigned.add(op);
+      }
+      assigned.value=row?.robot || '';
+    }
     formField('pry').value = row?.pry || 'medium';
     formField('isCycle').checked = Boolean(row?.isCycle);
     formField('runHeight').value = row?.runHeight ?? '';
@@ -546,9 +615,12 @@
     el('waypoints').replaceChildren();
     for (const waypoint of row?.waypoint || []) addWaypoint(waypoint);
     el('add-waypoint').disabled = !stations.length || el('waypoints').children.length >= 32;
+    constrainForm();
     pathForm.inert = false;
     pathForm.setAttribute('aria-busy', 'false');
     el('save').disabled = selectionError;
+    el('save-run').disabled = selectionError || !mapSelection || mapSelection!==live.active_map_id || !!liveError;
+    if(live.intake)el('save').textContent='保存草稿';
   }
 
   function numericField(name) {
@@ -574,6 +646,7 @@
       return {taskName: formField('chainName').value.trim(), desc: formField('chainDesc').value, steps};
     }
     return {
+      ...(live.intake && formField('assigned').value ? {robot:formField('assigned').value} : {}),
       taskName: formField('pathName').value.trim(), taskType: formField('taskType').value,
       startPos: point('start'), endPos: point('end'), map_id: mapSelection,
       waypoint: Array.from(el('waypoints').querySelectorAll('select'), item => item.value).filter(Boolean),
@@ -633,6 +706,7 @@
         if(operation==='execute'){
           const repeats=row.isCycle?Number(window.prompt('本次执行几轮搬运？每轮驶离后重新申请路权（2–100）','2')):1;
           if(row.isCycle&&(!Number.isInteger(repeats)||repeats<2||repeats>100))throw Error('未指定有效循环次数，未提交');
+          submitted([row.id]);
           await get('/api/field/execute-record',{kind:mode,id:row.id,revision:row.revision,map_id:live.active_map_id,repeats});
         }
         else if(operation==='receipt'){
@@ -737,7 +811,9 @@
   el('add-waypoint').addEventListener('click', () => addWaypoint());
   for (const prefix of ['start', 'end']) {
     for (const suffix of ['Station', 'Operation']) {
-      formField(prefix + suffix).addEventListener('change', () => togglePoint(prefix));
+      formField(prefix + suffix).addEventListener('change', () => {
+        if(!live.intake)togglePoint(prefix);
+      });
     }
   }
   filters.addEventListener('submit', event => {
@@ -763,24 +839,106 @@
     if (el('save').disabled) return;
     if (editing && !sim && liveError) return notice(stateUnavailable, true, 'form-status');
     if (editing && !sim && recordErrors[mode]) return notice(draftUnavailable, true, 'form-status');
-    el('save').disabled = true;
+    const execute = event.submitter===el('save-run');
+    if(execute && (el('save-run').disabled || liveError || mapSelection!==live.active_map_id)) {
+      return notice('实时状态或图版有变，请重新核对。',true,'form-status');
+    }
+    el('save').disabled = el('save-run').disabled = true;
     try {
       const data = formBody();
+      let repeats=1;
+      if(execute){
+        if(data.isCycle)repeats=Number(window.prompt('本次搬运执行轮数（2–100）','2'));
+        if(data.isCycle&&(!Number.isInteger(repeats)||repeats<2||repeats>100))throw Error('请指定有效循环次数');
+        if(!confirm('确认在地图 #'+mapSelection+' 保存并执行 '+data.taskName+'？'))return;
+        submitted([editing?.id||draftKey]);
+      }
       const editor = editing, kind = mode;
       if (editor) data.revision = editor.revision;
+      else if(draftKey && kind==='path') data.client_id=draftKey;
       const result = await get(api + kind + (editor ? '/' + editor.id : ''), data);
       records[kind] = [result, ...records[kind].filter(item => item.id !== result.id)];
       el('form-dialog').close();
       page = 1;
       notice(editor ? '修改已保存' : '任务已创建');
+      if(execute){
+        try{
+          await get('/api/field/execute-record',{kind,id:result.id,revision:result.revision,map_id:mapSelection,repeats});
+          notice('已登记 '+result.taskName+'，请在列表核实车辆回证。');
+        } catch(error){
+          notice('已保存，请按原编号核实执行结果。'+error.message,true);
+        }
+      }
       draw();
       await refresh(true);
     } catch (error) {
       notice(error.message, true, 'form-status');
     } finally {
       el('save').disabled = false;
+      el('save-run').disabled = !mapSelection || !!liveError || mapSelection!==live.active_map_id;
     }
   });
+
+  function renderPreview(rows){
+    const body=rows.map(r=>{
+      const o=r.order||{};
+      return '<tr data-status="'+escape(r.status)+'">'+[r.line,r.id,o.robot||r.fields?.[2]||'自动',o.pickup||r.fields?.[3]||'—',o.target||r.fields?.[4]||'—',r.message]
+        .map(v=>'<td>'+escape(v)+'</td>').join('')+'</tr>';
+    });
+    el('preview').innerHTML='<table><thead><tr><th>行</th><th>单号</th><th>车辆</th><th>取货</th><th>目标</th><th>核验结果</th></tr></thead><tbody>'+body.join('')+'</tbody></table>';
+  }
+  el('import').onclick=()=>{
+    batchVersion++;batch=null;
+    el('file').value='';el('file').disabled=false;
+    el('submit-batch').disabled=true;el('preview').replaceChildren();
+    notice('选择文件后先核验，预览不派单。',false,'preview-status');
+    el('batch-dialog').showModal();
+  };
+  el('template').onclick=()=>{
+    const csv='\ufeff单号,任务类型,车辆,取货点,目标点,停靠点,优先级,待命秒数\r\n'+
+      (live.workshop?'demo01,搬运,,BP01,BP02,,中,\r\ndemo02,到站,,,YW04,,高,\r\ndemo03,待命,,,GW04,,低,10\r\n':
+      'demo01,搬运,,P,X,B1,中,\r\n');
+    const link=document.createElement('a');
+    link.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));
+    link.download='AMR任务模板.csv';link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+  };
+  el('file').onchange=async()=>{
+    const file=el('file').files[0], version=++batchVersion;
+    batch=null;el('submit-batch').disabled=true;el('preview').replaceChildren();
+    if(!file)return;
+    try{
+      if(file.size>262144)throw Error('文件超出 256 KiB');
+      const text=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
+      const data=await get('/api/field/preview-csv',{map_id:live.active_map_id,text});
+      if(version!==batchVersion)return;
+      const rows=data.rows, orders=rows.filter(x=>x.status==='ready').map(x=>x.order);
+      const bad=rows.filter(x=>x.status==='invalid').length;
+      batch={rows,orders,map_id:data.map_id};
+      renderPreview(rows);
+      notice('可提交 '+orders.length+' 行，错误 '+bad+' 行，已登记 '+(rows.length-orders.length-bad)+' 行。',!!bad,'preview-status');
+      el('submit-batch').textContent='提交有效行（'+orders.length+'）';
+      el('submit-batch').disabled=!orders.length;
+    }catch(error){
+      if(version===batchVersion)notice(error.message,true,'preview-status');
+    }
+  };
+  el('submit-batch').onclick=async()=>{
+    if(!batch||busy||el('submit-batch').disabled)return;
+    if(liveError||live.active_map_id!==batch.map_id)return notice('图版有变或连接异常，请重新核实。',true,'preview-status');
+    const {map_id,orders,rows}=batch;
+    if(!confirm('确认提交 '+orders.length+' 单？错误行和已登记行将保留在预览中。'))return;
+    submitted(orders.map(o=>o.id));
+    busy=true;el('submit-batch').disabled=el('file').disabled=true;
+    try{
+      await get('/api/field/fleet/tasks',{map_id,orders});
+      for(const row of rows)if(row.status==='ready'){row.status='submitted';row.message='已登记';}
+      renderPreview(rows);batch=null;
+      notice('本批已登记 '+orders.length+' 行。执行及车端回证请查任务列表。',false,'preview-status');
+      page=1;await refresh(true);
+    } catch(error){notice('请按原单号重查后再提交。'+error.message,true,'preview-status');}
+    finally{busy=false;el('file').disabled=false;el('file').value='';draw();}
+  };
 
   let chargeTask;
   const chargeForm = el('charge-form');

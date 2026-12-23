@@ -5,9 +5,11 @@ import threading
 
 
 class PalletRack:
-    def __init__(self, filename):
+    def __init__(self, filename, zone=None):
         self.lock = threading.Lock()
         self.contents = json.loads(Path(filename).read_text(encoding='utf8'))
+        if zone:
+            self.contents = {k: v for k, v in self.contents.items() if k.startswith(zone)}
         self.revision = 0
         if (
             not isinstance(self.contents, dict)

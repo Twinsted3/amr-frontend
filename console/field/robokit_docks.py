@@ -127,7 +127,8 @@ class ProfiledDocks:
 
         cells = self.dock_graph().workcells
         work = j['spec'].get('work', {})
-        steps, legs, area = [], [], set()
+        from field.robokit_roads import CellMask
+        steps, legs, area = [], [], []
         at, meters = start, 0.0
         carry = 0.22
         empty_height = None
@@ -163,7 +164,7 @@ class ProfiledDocks:
                 leg = [(e['from'], e['to']) for e in self.path(at, node)[0]]
             for a, b in leg:
                 require((a, b) in self.roads().edges, '工位线路封闭或不存在')
-                area.update(self.roads().cells(a, b))
+                area.append(self.roads().cells(a, b))
                 meters += self.roads().edges[a, b]['length']
             legs.append(leg)
             steps.append(dict(goal=node, stage=stage, payload=payload, **detail))
@@ -219,7 +220,7 @@ class ProfiledDocks:
             dock_order=dict(goals=j['goals'], phases=j['phases']),
         )
         self.workcell_entry(dict(j, **plan), legs)
-        return legs, area, meters, plan
+        return legs, CellMask.combine(area), meters, plan
 
     def check_dock_pose(self, j, p, position, *, before=False):
         step = dock_step(j)

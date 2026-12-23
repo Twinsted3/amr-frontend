@@ -133,6 +133,10 @@ class Controller(Motion, Vehicle):
         self.faults = set()
         self.incident = None
         self.commands = {}
+        self.align_points = set()
+        self.zone = None
+        self.append_routes = False
+        self.replies = None
         self.init_motion()
 
     def note_unlock(self):
@@ -297,14 +301,24 @@ class Controller(Motion, Vehicle):
             or self.blocked
             or not isinstance(moves, list)
             or not moves
-            or self.queue
+            or (self.queue and not self.append_routes)
         ):
             return {'ret_code': 40001}
-        start, seen, loaded = self.station, set(), self.load
+        depth = len(self.queue)
+        if depth and (
+            not self.moving() or self.load or self.cargo is not None or self.attached
+            or any(t.get('operation') for t in self.queue)
+            or any(not isinstance(t, dict) or t.get('operation') for t in moves)
+            or any(self.history[t['task_id']] != (2 if i == 0 else 1) for i, t in enumerate(self.queue))
+        ):
+            return {'ret_code': 40001}
+        start, seen, loaded = self.queue[-1]['id'] if depth else self.station, set(), self.load
         previous = self.commands.get(self.finished, {})
         at_reach = self.fork.get('forward_val') != 0 or self.fork.get('forward_in_place') is not True
         nodes = [start] + [m.get('id') if isinstance(m, dict) else None for m in moves]
         if not all(isinstance(key, str) for key in nodes):
+            return {'ret_code': 40001}
+        if self.zone and any(self.point_zones.get(k) != self.zone for k in nodes):
             return {'ret_code': 40001}
         cell = self.docks.get(nodes[-1])
         leaving = self.docks.get(start)
@@ -461,17 +475,21 @@ class Controller(Motion, Vehicle):
                     return {'ret_code': 40001}
             start = target
             seen.add(uid)
-        self.track.clear()
-        self.phase = None
+        if not depth:
+            self.track.clear()
+            self.phase = None
         for m in moves:
             self.commands[m['task_id']] = m.copy()
             self.history[m['task_id']] = 1 if self.queue else 2
             self.queue.append(m)
-        self.trace_motion('accepted')
+        self.trace_motion('accepted', moves[0])
         if self.audit:
             # Acceptance on the controller clock after validation and enqueue, even for a lost reply.
             record = dict(
-                accepted_ns=time.perf_counter_ns(),
+                accepted_ns=time.perf_counter_ns(), wall_ns=time.time_ns(),
+                depth=depth, before=[m['task_id'] for m in self.queue[:depth]],
+                positions=[self.history[m['task_id']] for m in moves],
+                source=moves[0]['source_id'], target=moves[-1]['id'],
                 vehicle=self.identity['vehicle_id'],
                 ids=[m['task_id'] for m in moves],
             )
@@ -479,6 +497,12 @@ class Controller(Motion, Vehicle):
         if 'fail-first' in self.faults:
             self.faults.remove('fail-first')
             self.fail_segment('injected-failure')
+        if depth and 'drop-append' in self.faults:
+            self.faults.discard('drop-append')
+            return None
+        if depth and 'fail-parent' in self.faults:
+            self.faults.discard('fail-parent')
+            self.fail_after_stop = self.queue[0]['task_id']
         if self.drop_reply:
             self.drop_reply = False
             return None
@@ -750,6 +774,8 @@ class Controller(Motion, Vehicle):
             elif channel == 19205 and op == 2002 and self.points:
                 xy = (data.get('x', self.x), data.get('y', self.y))
                 key = min(self.points, key=lambda k: math.dist(xy, self.points[k]))
+                if self.zone and self.point_zones.get(key) != self.zone:
+                    return bad
                 if math.dist(xy, self.points[key]) > 0.09:
                     return bad
                 self.x, self.y = self.points[key]
@@ -795,6 +821,9 @@ class Controller(Motion, Vehicle):
                 for prop in e.get('property', [])
             ):
                 reverse.add(pair)
+        self.align_points = {p['instanceName'] for p in doc['advancedPointList'] if p.get('ignoreDir') is False}
+        self.point_zones = {p['instanceName']: p.get('zone') for p in doc['advancedPointList']}
+        self.point_roles = {p['instanceName']: p.get('role') for p in doc['advancedPointList']}
         self.points, self.angles, self.stations, self.types = points, angles, stations, types
         self.docks = {p['instanceName']: p['workcell'] for p in doc['advancedPointList'] if 'workcell' in p}
         self.tracks, self.reverse, self.edge_names, self.edges = tracks, reverse, names, set(tracks)
@@ -920,6 +949,9 @@ class Station:
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='隔离环境无图 TCP 控制器')
     parser.add_argument('--base', type=int, default=24004)
+    parser.add_argument('--zone', choices=('B', 'Y', 'G'), help='独立车队颜色及本组虚拟货架')
+    parser.add_argument('--append-routes', action='store_true')
+    parser.add_argument('--reply-log', help='只记录 3066 及可对账的 1110 发送时间')
     parser.add_argument('--first', type=int, default=1)
     parser.add_argument('--count', type=int, default=1)
     parser.add_argument('--version', type=int, choices=(1, 2), default=2)
@@ -933,6 +965,8 @@ if __name__ == '__main__':
             'drop-before',
             'reject-once',
             'fail-first',
+            'fail-parent',
+            'drop-append',
             'no-pallet',
             'no-recognition',
             'lost-scan',
@@ -1064,10 +1098,16 @@ if __name__ == '__main__':
         motions = open(args.motion_log, 'x', encoding='utf8') if args.motion_log else None
     effects = open(args.effect_log, 'x', encoding='utf8') if args.effect_log else None
 
-    rack = PalletRack(args.inventory) if args.inventory else None
+    rack = PalletRack(args.inventory, args.zone) if args.inventory else None
+    replies = open(args.reply_log, 'x', encoding='utf8') if args.reply_log else None
 
     def configure(peer):
         peer.rack = rack
+        peer.zone = args.zone
+        peer.append_routes = args.append_routes
+        if args.append_routes:
+            peer.identity.setdefault('features', []).append(dict(name='loopback.append-3066', active=True))
+        peer.replies = replies
         peer.incident = disturbances.get(peer.identity['vehicle_id'])
         if args.count > 1 and not args.state_dir:
             # Persistent controllers keep the original restart representation.
@@ -1096,7 +1136,7 @@ if __name__ == '__main__':
         if args.draft:
             # A local fixture module in the optional 1000 features list. Both frame versions support
             # either profile, and neither profile changes the empty 4356 request or its reply.
-            peer.identity['features'] = [dict(name='loopback.4356.' + args.draft, active=True)]
+            peer.identity.setdefault('features', []).append(dict(name='loopback.4356.' + args.draft, active=True))
             if args.draft == 'goods':
                 peer.equipment.goods_shape = 'fixture'
             peer.unsupported.clear()
@@ -1155,6 +1195,8 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         pass
     finally:
+        for peer in peers:
+            peer.stop.set()
         for peer in peers:
             peer.close()
             with peer.peer.lock:

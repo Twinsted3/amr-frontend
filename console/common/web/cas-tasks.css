@@ -438,3 +438,14 @@
   #cas-task-chain-help { margin-left: 90px; }
   .cas-task-detail-data { grid-template-columns: 1fr; }
 }
+
+.cas-task-car { display:block; margin-top:3px; font-size:12px; color:#456782; }
+#cas-task-batch-dialog { width:min(860px, calc(100vw - 28px)); }
+.cas-task-batch-tools { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin:12px 0; }
+.cas-task-preview { max-height:44vh; overflow:auto; margin-top:12px; }
+.cas-task-preview table { width:100%; border-collapse:collapse; font-size:14px; text-align:left; }
+.cas-task-preview :is(td,th) { padding:10px 8px; border-bottom:1px solid #ebeef5; overflow-wrap:anywhere; }
+.cas-task-preview th { background:#f5f7fa; position:sticky; top:0; }
+.cas-task-preview [data-status="invalid"] td:last-child { color:#a93636; }
+.cas-task-preview [data-status="submitted"] td:last-child { color:#357421; }
+#cas-task-robot-row[hidden],#cas-task-save-run[hidden],#cas-task-import[hidden] { display:none; }

@@ -1,0 +1,413 @@
+"""Generate a restricted workshop SMAP from the local 1.06 CAD extraction (never committed)."""
+import argparse
+import csv
+import json
+import math
+from collections import Counter
+from pathlib import Path
+
+from robokit_scenarios import Plan
+from robokit_trial import ROOT
+
+SOURCE = ROOT.parent / '文档备份/20261223-车间研发接续/路线核对/source.json'
+COLORS = {'B': 40, 'Y': 30, 'G': 30}
+INK = {'B': '#217ac9', 'Y': '#bf8300', 'G': '#00896e'}
+
+
+def load_lines(path):
+    data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    lines = data['agv']
+    if len(lines) != 38 or [r[0] for r in lines] != [
+        3,
+        3,
+        3,
+        3,
+        5,
+        3,
+        3,
+        5,
+        5,
+        3,
+        3,
+        3,
+        3,
+        5,
+        5,
+        5,
+        2,
+        5,
+        5,
+        5,
+        2,
+        5,
+        5,
+        5,
+        5,
+        5,
+        40,
+        40,
+        40,
+        40,
+        40,
+        40,
+        40,
+        40,
+        40,
+        40,
+        5,
+        5,
+    ]:
+        raise ValueError('须使用线圈车间一楼 1.06 的 38 条原始模型线，不能对其他图套用修正')
+    origin = lines[37][1:3]
+
+    def metres(x, y):
+        return round((x - origin[0]) / 1000, 4), round((y - origin[1]) / 1000, 4)
+
+    xy = [(metres(x, y), metres(u, v)) for _, x, y, u, v in lines]
+    if not (
+        3.40 < xy[16][1][1] - xy[17][0][1] < 3.42
+        and 4.27 < math.dist(*xy[7]) < 4.29
+        and 0.67 < xy[24][0][1] - xy[26][0][1] < 0.69
+    ):
+        raise ValueError('CAD 原点、借道或孤线有变，请重新复核')
+    return origin, xy, {r[5].replace('\n', ''): metres(*r[:2]) for r in data['tx']}
+
+
+class Workshop(Plan):
+    def __init__(self, source, corrections=None):
+        super().__init__('coil106')
+        self.origin, self.xy, self.labels = load_lines(source)
+        self.homes, self.inventory, self.points_by_role = {}, {}, {}
+        self.edits = dict(corrections or {})
+        self.cad()
+        self.garages()
+        if self.edits:
+            raise ValueError(f'未知动作点 {sorted(self.edits)}')
+        for c in self.edges:
+            a, b = c['startPos']['pos'], c['endPos']['pos']
+            for i in (1, 2):
+                c[f'controlPos{i}'] = {k: a[k] + i * (b[k] - a[k]) / 3 for k in ('x', 'y')}
+            c['drive_reverse'] = bool(c['property'][0]['int32Value'])
+            c['clearance_width_m'] = 5.0
+
+    def node(self, name, x, y, role='road', source='仿真假设', kind='LocationMark', pre=None):
+        self.point(name, round(x, 4), round(y, 4), kind, pre)
+        self.points[name].update(zone=name[0], role=role, origin=source)
+        self.points_by_role.setdefault(role, []).append(name)
+        return name
+
+    def pos(self, name):
+        p = self.points[name]['pos']
+        return p['x'], p['y']
+
+    def dock(self, name, entry, tip, index):
+        # Preserve CAD transfer position. On a short spur place the alignment
+        # stop further out into the aisle, never push a pallet into machinery.
+        x, y = self.pos(entry)
+        tx, ty = tip
+        sign = math.copysign(1, ty - y)
+        gap = abs(ty - y)
+        d = float(self.edits.pop(name, max(3.8, gap)))
+        if not math.isfinite(d) or not 3.6 <= d <= 6:
+            raise ValueError(f'{name} 的动作点距离须在 3.6 至 6 米内')
+        turn = name[0] + 'T' + name[2:]
+        desc = f'原图 #{index}，入口外移 {d - gap:.3f} m'
+        if abs(d - gap) > 0.001:
+            self.node(turn, tx, ty - sign * d, 'turn', desc)
+            self.link(entry, turn)
+        else:
+            turn = entry
+            self.points[turn]['role'] = 'turn'
+        yaw = -sign * math.pi / 2
+        self.node(name, tx, ty, 'work', f'原图 #{index}', 'ActionPoint', turn)
+        for p in (turn, name):
+            self.points[p].update(dir=yaw, ignoreDir=False)
+        self.points[name]['workcell'] = dict(
+            map_version='1.0.6',
+            kind='transfer',
+            ingress=[turn, name],
+            egress=[name, turn],
+            pickup_height_m=0.30,
+            dropoff_height_m=0.10,
+            pallet='1000x1200',
+            position_m=0.04,
+            heading_rad=0.05,
+            recognition=True,
+            timeout_s=90,
+            service_s=1.0,
+            payload_kg=1500,
+        )
+        self.link(turn, name)
+
+    def cad(self):
+        xy = self.xy
+        bx, by = xy[37][0]
+        yx, yy = xy[20][0]
+        top, low = xy[24][0][1], xy[13][0][1]
+        gx = xy[9][0][0]
+        red = xy[17][0][1]
+        self.node('B0', bx, by, source='原图 #37')
+        self.node('Y0', yx, yy, source='原图 #20')
+        self.node('BLOW', bx, low, source='修正 #13/37')
+        self.node('BTOP', bx, top, source='原图 #24/37')
+        self.node('BRED', yx, top, 'shared', '红框上口 #16/24')
+        self.node('BBR', yx, red, 'shared', '红框下口 #16/17')
+        self.chain('B0', 'BLOW', 'BTOP', 'BRED', 'BBR')
+        self.node('YLOW', yx, xy[31][0][1], source='去重 #16/20，接 #31')
+        self.node('YBR', yx, red, 'shared', '红框下口 #16')
+        self.node('YTOP', yx, xy[26][0][1], 'shared', '红框支口 #16/26')
+        self.node('YRED', yx, top, 'shared', '红框上口 #16')
+        self.chain('Y0', 'YLOW', 'YBR', 'YTOP', 'YRED')
+        self.node('GLOW', gx, low, source='修正 #1/5/9')
+        self.node('GTOP', gx, top, source='修正 #3/9')
+        self.link('GLOW', 'GTOP')
+        self.node('G0', xy[1][0][0], low, source='原图 #1')
+        self.link('GLOW', 'G0')
+        for k, label, dx in [('GIN', '入库', 0), ('GOUT', '出库', 0)]:
+            tx, ty = self.labels[label]
+            # Keep the two markings separate, with a common exclusive approach.
+            self.node(k, tx + dx, ty, 'store', '图中文字定位，待停用')
+            self.link('G0', k, reverse=True)
+        # CAD line numbers are zero-based in source.json. The isolated
+        # electrical-cabinet fragment (#7/#8) has no substantiated junction.
+        for start, indices, base in [
+            ('BLOW', [23, 22, 21, 15, 14], 1),
+            ('BTOP', [36, 25, 4], 6),
+            ('BBR', [18, 19], 9),
+            ('YLOW', [32, 33, 34, 35], 1),
+            ('YTOP', [30, 27, 28, 29], 5),
+            ('GLOW', [0, 12, 11, 6], 1),
+            ('GTOP', [10, 2], 5),
+        ]:
+            prev = 'BRED' if start == 'BTOP' else start
+            road_y = self.pos(start)[1]
+            for i, index in enumerate(indices, base):
+                stub = xy[index]
+                tx, ty = max(stub, key=lambda p: abs(p[1] - road_y))
+                entry = f'{start[0]}J{i:02}'
+                self.node(entry, tx, road_y, 'junction', f'修正 #{index}，投影到主路')
+                self.link(prev, entry)
+                name = f'{start[0]}P{i:02}'
+                self.dock(name, entry, (tx, ty), index)
+                if i % 2:
+                    self.inventory[name] = 1000 + len(self.inventory) + 1
+                prev = entry
+        # Blue approaches the red branch only by this cut edge. No waiting
+        # station, charger, garage, or connector exists anywhere past BRED.
+        self.node('BEND', xy[13][0][0], low, source='原图 #13，蓝绿分界')
+        self.link('BJ05', 'BEND')
+        self.node('BENDT', xy[24][1][0], top, source='原图 #24，蓝绿分界')
+        self.link('BJ08', 'BENDT')
+
+    def garages(self):
+        vehicle = 0
+        for color, count in COLORS.items():
+            x0, y0 = self.pos(color + '0')
+            direction = -1 if color == 'B' else 1
+            xx = x0 if color == 'B' else x0 + 10
+            prev = color + '0'
+            if xx != x0:
+                prev = self.node(color + 'OUT', xx, y0) if color != 'G' else self.node('GEXT', xx, y0)
+                self.link(color + '0', prev)
+            far = None
+            for row in range(count // 10):
+                y = y0 - 7 - row * 14
+                line = self.node(f'{color}L{row}', xx, y, 'gate')
+                self.link(prev, line)
+                prev = line
+                for col in range(1, 13):
+                    x = xx + direction * col * 6.6
+                    slot = f'{color}S{row}{col:02}'
+                    self.node(slot, x, y, 'stop')
+                    self.link(line, slot)
+                    line = slot
+                    if col <= 10:
+                        vehicle += 1
+                        key = f'A{vehicle}'
+                        self.homes[f'V{vehicle}'] = key
+                        self.node(key, x, y - 6.6, 'home')
+                        self.points[key].update(zone=color, dir=math.pi / 2, ignoreDir=False)
+                        self.link(slot, key, reverse=True)
+                    else:
+                        self.service(color, row + 1, slot, x, y - 6.6, col == 12)
+                end = self.node(f'{color}R{row}', xx + direction * 13 * 6.6, y, 'gate')
+                self.link(line, end)
+                if far:
+                    self.link(far, end)
+                far = end
+            # A second set on the outer edge near the production approaches.
+            front = prev = color + '0'
+            if color == 'Y':
+                front = prev = 'YOUT'
+            elif color == 'G':
+                front = prev = 'GEXT'
+            for i in range(count // 5):
+                x = xx + direction * (i + 1) * 6.6
+                point = self.node(f'{color}F{i}', x, y0, 'stop')
+                self.link(prev, point)
+                prev = point
+                self.service(color, count // 10 + i // 2 + 1, point, x, y0 + 6.6, i % 2 == 1)
+                if i % 2:
+                    self.link(point, f'{color}S0{i+1:02}')
+
+    def service(self, color, index, entry, x, y, charge):
+        key = f'{color}C{index:02}' if charge else f'{color}W{index:02}'
+        self.node(key, x, y, 'plug' if charge else 'wait', kind='ChargePoint' if charge else 'LocationMark')
+        self.link(entry, key)
+
+    def document(self):
+        doc = super().document()
+        doc['coil'] = dict(
+            schema=1,
+            origin_mm=self.origin,
+            axes='east,north',
+            units='m',
+            excluded=[7, 8],
+            red=['BRED', 'BBR', 'YRED', 'YTOP', 'YBR'],
+        )
+        return doc
+
+    def policy(self):
+        return dict(
+            homes=self.homes,
+            initial_stock=self.inventory,
+            coordinates={k: list(self.pos(k)) for k in self.points},
+            stations={k: [p['zone'], p['role']] for k, p in self.points.items()},
+            directions={e['instanceName']: int(e['drive_reverse']) for e in self.edges},
+            red=['BP09', 'BP10'],
+        )
+
+    def audit(self):
+        from collections import defaultdict
+        import sys
+
+        sys.path.insert(0, str(ROOT / 'warehouse_dispatch_ws_20261104/src/warehouse_sim'))
+        from warehouse_sim.route_graph import RouteGraph
+
+        graph = RouteGraph(document=self.document(), clearance=lambda x, y: True)
+        links = defaultdict(set)
+        for a, b in graph.edges:
+            assert self.points[a]['zone'] == self.points[b]['zone']
+            links[a].add(b)
+
+        def visit(start, avoid=None):
+            todo = [start]
+            seen = set(todo)
+            while todo:
+                a = todo.pop()
+                for b in links[a] - seen:
+                    if (a, b) == avoid:
+                        continue
+                    seen.add(b)
+                    if self.points[b]['className'] == 'LocationMark':
+                        todo.append(b)
+            return seen
+
+        rows = []
+        for vehicle, home in self.homes.items():
+            group = self.points[home]['zone']
+            reached = visit(home)
+            assert reached == {k for k, p in self.points.items() if p['zone'] == group}
+            assert all(home in visit(s) for s in [next(iter(links[home]))])
+            by_role = Counter(self.points[s]['role'] for s in reached)
+            assert by_role['work'] >= 2 and by_role['plug'] == by_role['wait'] == COLORS[group] // 5
+            assert all((a, b) in graph.reverse_edges for a in links[home] for b in [home])
+            rows.append(dict(vehicle=vehicle, color=group, home=home, reachable=len(reached), roles=by_role))
+        assert {k for k in (visit('B0') - visit('B0', ('BRED', 'BBR'))) if k in graph.workcells} == {
+            'BP09',
+            'BP10',
+        }
+        assert all('B0' in visit(k) for k in ('BP09', 'BP10'))
+        assert len(graph.workcells) == 24 and len(rows) == 100
+        return dict(
+            points=len(self.points),
+            edges=len(self.edges),
+            vehicles=rows,
+            roles=Counter(p['role'] for p in self.points.values()),
+            red_length=math.dist(self.pos('BRED'), self.pos('BBR')),
+            excluded=[7, 8],
+        )
+
+    def write(self, root):
+        root.mkdir(parents=True, exist_ok=False)
+        report = self.audit()
+        for k, v in [
+            ('demo.smap', self.document()),
+            ('inventory.json', self.inventory),
+            ('zoning.json', self.policy()),
+            ('audit.json', report),
+        ]:
+            (root / k).write_text(json.dumps(v, ensure_ascii=False, indent=2), encoding='utf8')
+        with (root / 'stations.csv').open('w', encoding='utf-8-sig', newline='') as f:
+            out = csv.writer(f)
+            out.writerow(['站点', '区域', '角色', 'X/m', 'Y/m', '角度/弧度', '入口调姿', '初始标签', '依据'])
+            for key, p in self.points.items():
+                out.writerow(
+                    [
+                        key,
+                        p['zone'],
+                        p['role'],
+                        *self.pos(key),
+                        p['dir'],
+                        p.get('workcell', {}).get('ingress', [''])[0],
+                        self.inventory.get(key),
+                        p['origin'],
+                    ]
+                )
+        print({k: v for k, v in report.items() if k != 'vehicles'})
+
+
+def pair_map():
+    p = Plan('continuation')
+    spine = [
+        ('A1', -18),
+        ('P0', -12),
+        ('H', -5),
+        ('Q0', 3),
+        ('B', 12),
+        ('X', 15),
+        ('D0', 24),
+        ('E', 33),
+        ('F', 42),
+        ('A2', 51),
+    ]
+    for k, x in spine:
+        p.point(k, x, 0)
+    p.chain(*(k for k, _ in spine))
+    for k, start, x in [('P', 'P0', -12), ('Q', 'Q0', 3), ('C', 'X', 15), ('D', 'D0', 24)]:
+        p.station(k, start, x, 4)
+        for mark in (start, k):
+            p.points[mark].update(ignoreDir=False, dir=-math.pi / 2)
+        p.points[k]['workcell'] = dict(
+            kind='transfer',
+            map_version='1.0.6',
+            ingress=[start, k],
+            egress=[k, start],
+            pickup_height_m=0.30,
+            dropoff_height_m=0.10,
+            recognition=True,
+            service_s=0.6,
+            timeout_s=90,
+        )
+    p.point('ALT', 12, -9)
+    p.point('SIDE', 33, -9)
+    p.chain('B', 'ALT', 'SIDE', 'E')
+    p.station('CP', 'F', 42, -7, 'ChargePoint')
+    for curve in p.edges:
+        a, b = (curve[k]['pos'] for k in ('startPos', 'endPos'))
+        for i in (1, 2):
+            curve[f'controlPos{i}'] = {k: a[k] + i * (b[k] - a[k]) / 3 for k in ('x', 'y')}
+        curve['drive_reverse'] = bool(curve['property'][0]['int32Value'])
+    return p.document()
+
+
+if __name__ == '__main__':
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('directory', type=Path)
+    cli.add_argument('--source', type=Path, default=SOURCE)
+    cli.add_argument('--corrections', type=Path, help='按 AP 名逐项校正入口到库位的距离，单位米')
+    options = cli.parse_args()
+    corrections = (
+        json.loads(options.corrections.read_text(encoding='utf-8-sig')) if options.corrections else {}
+    )
+    Workshop(options.source, corrections).write(options.directory)

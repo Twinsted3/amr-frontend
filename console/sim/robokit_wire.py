@@ -362,6 +362,7 @@ class Handler(socketserver.StreamRequestHandler):
                             scan_packet(sample(peer, stream=True))
                     continue
                 seq, op, data, codec = self.read_request()
+                received_ns = time.perf_counter_ns()
                 special = op == 1780 and getattr(peer, 'raw_index_reply', None)
                 if op not in REPLIES and not special:
                     return
@@ -392,7 +393,20 @@ class Handler(socketserver.StreamRequestHandler):
                 if op == 6101 and not result.get('ret_code'):
                     subscription = False
                 reply_id = special or getattr(peer, 'image_replies', {}).get(op) or REPLIES[op]
+                start_ns = time.perf_counter_ns()
                 self.send(seq, reply_id, result, op, codec)
+                end_ns = time.perf_counter_ns()
+                if getattr(peer, 'replies', None) and op in (3066, 1110) and isinstance(data, dict):
+                    rows = result.get('task_status_package', result).get('task_status_list', [])
+                    ids = ([x.get('task_id') for x in data.get('move_task_list', []) if isinstance(x, dict)]
+                           if op == 3066 else [r['task_id'] for r in rows])
+                    if ids:
+                        proof = dict(vehicle=peer.identity['vehicle_id'], op=op, seq=seq, reply=reply_id,
+                                     received_ns=received_ns, start_ns=start_ns, sent_ns=end_ns,
+                                     wall_ns=time.time_ns(), ids=ids, ret_code=result.get('ret_code', 0),
+                                     states=[r['status'] for r in rows])
+                        peer.replies.write(json.dumps(proof, separators=(',', ':')) + '\n')
+                        peer.replies.flush()
                 # The next read may block indefinitely on an otherwise idle channel.
                 del data, result
         except (EOFError, OSError, ValueError, TypeError, RecursionError, zlib.error):
