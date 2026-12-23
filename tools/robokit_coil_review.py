@@ -297,6 +297,70 @@ def return_windows(root, jobs, tasks, terminal, begin, issues):
     return pairs
 
 
+def pending_dropoff_receipt(stage, first, tasks, raw, terminal):
+    """Confirm the loaded end of travel and the exact acknowledged unload.
+
+    Both must predate the other vehicle's empty departure. The unloading
+    command is not an unload result, which is checked later at work release.
+    """
+    identity = stage['job']
+    unload_id = stage['unloading_segment']
+    batches = [
+        b
+        for b in tasks[identity]['batches']
+        if b.get('vehicle') == stage['vehicle'] and b.get('grant') == stage['grant']
+    ]
+    drops = [b for b in batches if b['ids'] and b['ids'][-1] == unload_id]
+    if len(drops) != 1:
+        return False
+    drop = drops[0]
+    seen = [
+        r
+        for r in raw['cargo']
+        if r['job'] == identity
+        and r.get('stage') == 'travel'
+        and r.get('grant') == stage['grant']
+        and r.get('leg') == drop['leg'] - 1
+    ]
+    if len(seen) != 1:
+        return False
+    load = seen[0]
+    motion = next(
+        (b for b in batches if b['leg'] == load['leg'] and b['ids'] and b['ids'][-1] == load['segment']), {}
+    )
+    times = [
+        terminal.get(load['segment']),
+        load.get('verified_ns'),
+        drop.get('before_send'),
+        drop.get('enter'),
+        drop.get('ack'),
+        first.get('commit_ns'),
+    ]
+    return bool(
+        all(times)
+        and times == sorted(times)
+        and motion.get('captured_moves')
+        and motion.get('ack')
+        and drop.get('captured_moves')
+        and load.get('map_id') == stage['map_id']
+        and load.get('vehicle') == stage['vehicle']
+        and load.get('dock') == stage['source']
+        and load.get('tag') == stage['tag']
+        and load.get('observed') == [stage['tag']]
+        and type(load.get('mass')) in (int, float)
+        and 0 < load['mass'] <= load.get('limit', 0)
+        and any(
+            r.get('task_id') == unload_id
+            and r.get('vehicle') == stage['vehicle']
+            and r.get('job') == identity
+            and r.get('station') == stage['source']
+            and r.get('event') == 'unloaded'
+            and r.get('operation') == 'ForkUnload'
+            for r in raw['effects']
+        )
+    )
+
+
 def material_receipt(job, first, tasks, terminal, issues, stations):
     """Distinguish actual garage travel from control of a not-yet-delivered pallet."""
     k = job['id']
@@ -378,6 +442,8 @@ def stock_timeline(job, first, jobs, tasks, raw, terminal, issues, stations=None
     initial = first
     stage = job.get('material_stage')
     if stage:
+        if 'unloading_segment' in stage and not pending_dropoff_receipt(stage, initial, tasks, raw, terminal):
+            issues.append([job['id'], stage['job'], '出库前的带货段、承重、卸货指令与车端回证不符'])
         first = material_receipt(job, initial, tasks, terminal, issues, stations or {})
         if not first:
             return entries

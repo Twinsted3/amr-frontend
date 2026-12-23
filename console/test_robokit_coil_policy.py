@@ -485,6 +485,40 @@ class WorkshopStrategy(unittest.TestCase):
             dict(completed_legs=[[dict(task_id='garage', id='S', operation='ForkLoad')]]),
         ]:
             self.assertTrue(garage(dict(request, **patch))[1])
+        unloading = dict(request, material_stage=dict(stage, unloading_segment='load-off'))
+        self.assertTrue(garage(unloading)[1])
+        raw['cargo'].append(
+            dict(
+                common,
+                stage='travel',
+                leg=3,
+                segment='carry',
+                dock='B',
+                observed=[7],
+                mass=250,
+                limit=1500,
+                verified_ns=123,
+            )
+        )
+        raw['effects'][0]['operation'] = 'ForkUnload'
+        terminal['carry'] = 120
+        tasks['out']['batches'][0].update(before_send=130, enter=138, captured_moves=True)
+        tasks['out']['batches'].append(
+            dict(grant='q', vehicle='V1', leg=3, ids=['carry'], ack=102, captured_moves=True)
+        )
+        self.assertFalse(garage(unloading)[1])
+        for field, bad in [
+            ('mass', 0),
+            ('tag', 8),
+            ('vehicle', 'V3'),
+            ('observed', []),
+            ('verified_ns', 140),
+        ]:
+            item = raw['cargo'][-1]
+            raw['cargo'][-1] = dict(item, **{field: bad})
+            self.assertTrue(garage(unloading)[1])
+            raw['cargo'][-1] = item
+        self.assertTrue(garage(dict(request, material_stage=dict(stage, unloading_segment='carry')))[1])
         tasks['back']['batches'].pop()
         self.assertTrue(garage(request)[1])
 
