@@ -457,6 +457,24 @@ def pending_dropoff_receipt(stage, first, tasks, raw, terminal):
     )
 
 
+def parent_observed(parent, stage):
+    """Validate both clocks of a successful reply before a dependent permit.
+
+    The receiver may read a response while the sender is still inside
+    sendall. Both timestamps must precede the next commit, and a read
+    cannot predate the actual write start. Keep the full send end for SLA.
+    """
+    start, end = parent.get('ack_start_ns'), parent.get('ack')
+    observed = stage.get('observed_ns')
+    receive = parent.get('reply_ns') or parent.get('feedback_ns')
+    if (
+        not all(type(v) is int and v > 0 for v in (start, end, observed, receive, parent.get('enter')))
+        or observed != receive or not parent['enter'] <= start <= end or observed < start
+    ):
+        return None
+    return max(observed, end)
+
+
 def material_receipt(job, first, tasks, terminal, issues, stations):
     """Distinguish actual garage travel from control of a not-yet-delivered pallet."""
     k = job['id']
@@ -478,7 +496,7 @@ def material_receipt(job, first, tasks, terminal, issues, stations):
         current = batches[1] if len(batches) >= 2 else {}
         previous_done = terminal.get(first['ids'][-1])
         first_times = [
-            parent.get('ack'), stage.get('observed_ns'), first.get('commit_ns'), first.get('before_send'),
+            parent_observed(parent, stage), first.get('commit_ns'), first.get('before_send'),
             first.get('enter'), first.get('ack'), previous_done, old.get('stopped_ns'),
             step.get('checked_ns'), current.get('commit_ns'), current.get('before_send'), current.get('enter'),
         ]
@@ -513,8 +531,7 @@ def material_receipt(job, first, tasks, terminal, issues, stations):
     stop = terminal.get(first['ids'][-1])
     release = stage.get('release') or {}
     times = [
-        parent.get('ack'),
-        stage.get('observed_ns'),
+        parent_observed(parent, stage),
         first.get('commit_ns'),
         first.get('before_send'),
         first.get('enter'),

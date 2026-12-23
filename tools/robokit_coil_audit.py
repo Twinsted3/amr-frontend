@@ -356,6 +356,7 @@ def audit(root):
                 enter=admission['accepted_ns'],
                 reply_ns=send.get('reply_ns'),
                 feedback_ns=send.get('feedback_ns'),
+                ack_start_ns=confirm and confirm['start_ns'],
                 ack=confirm and confirm['sent_ns'],
                 kind='13066' if response else '1110' if confirm else 'missing',
                 before=admission.get('before', []),

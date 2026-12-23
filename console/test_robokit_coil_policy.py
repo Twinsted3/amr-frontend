@@ -16,6 +16,19 @@ from robokit_coil_safety import spacing, separation
 
 class WorkshopStrategy(unittest.TestCase):
 
+    def test_dependent_permit_requires_a_bracketed_parent_confirmation(self):
+        from robokit_coil_review import parent_observed
+
+        batch = dict(enter=1, ack_start_ns=4, ack=9, reply_ns=6)
+        self.assertEqual(parent_observed(batch, dict(observed_ns=6)), 9)
+        self.assertEqual(parent_observed(dict(batch, reply_ns=11), dict(observed_ns=11)), 11)
+        self.assertIsNone(parent_observed(batch, dict(observed_ns=4)))
+        self.assertIsNone(parent_observed(dict(batch, reply_ns=3), dict(observed_ns=3)))
+        self.assertIsNone(parent_observed(dict(batch, ack_start_ns=None), dict(observed_ns=6)))
+        self.assertIsNone(parent_observed(dict(batch, enter=5), dict(observed_ns=6)))
+        self.assertIsNone(parent_observed(dict(batch, ack=3), dict(observed_ns=6)))
+        self.assertIsNone(parent_observed(dict(batch, reply_ns=None), dict(observed_ns=6)))
+
     def test_independent_garage_advance_needs_both_real_stops_and_the_parent_terminal(self):
         from robokit_coil_review import material_receipt
         from copy import deepcopy
@@ -25,7 +38,8 @@ class WorkshopStrategy(unittest.TestCase):
         new = dict(old, ids=['two'], grant='next', commit_ns=11, before_send=12, enter=13, ack=14)
         road = dict(new, ids=['three'], leg=1, commit_ns=20, before_send=21, enter=22, ack=23)
         tasks = dict(back=dict(batches=[old, new, road]),
-                     out=dict(complete_ns=9, batches=[dict(grant='g', ids=['outbound'], vehicle='V1', ack=1)]))
+                     out=dict(complete_ns=9, batches=[dict(grant='g', ids=['outbound'], vehicle='V1',
+                                                          enter=1, ack_start_ns=1, ack=2, reply_ns=2)]))
         release = dict(parked=True, job='out', vehicle='V1', grant='g', station='BP10', source='BP09',
                        tag=1005, map_id=2, verified_ns=9)
         receipt = dict(grant='first', vehicle='V21', station='BL1', map_id=2, ids=['one'], stopped_ns=8)
@@ -49,6 +63,9 @@ class WorkshopStrategy(unittest.TestCase):
 
         times = {'one': 7, 'two': 15}
         self.assertEqual(check(job, times), [])
+        tasks['out']['batches'][0]['ack'] = 4
+        self.assertTrue(check(job, times))  # A reply end later than the original first commit is still refused.
+        tasks['out']['batches'][0]['ack'] = 2
         self.assertTrue(check(job, dict(times, one=9)))
         self.assertTrue(check(job, dict(times, two=17)))
         for field, value in [('checked_ns', 8), ('successor','stale'), ('delivery',dict(release,verified_ns=8))]:
@@ -612,7 +629,8 @@ class WorkshopStrategy(unittest.TestCase):
         tasks = {
             'out': dict(
                 batches=[
-                    dict(grant='q', vehicle='V1', ids=['load-off'], ack=150, leg=4),
+                    dict(grant='q', vehicle='V1', ids=['load-off'], enter=138, ack_start_ns=145,
+                         ack=150, reply_ns=152, leg=4),
                     dict(grant='q', vehicle='V1', ids=['leave'], ack=245, leg=5, before_send=220, enter=237),
                 ]
             )
