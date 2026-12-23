@@ -1047,6 +1047,80 @@ class WorkshopTests(unittest.TestCase):
         self.assertEqual(len(s.vacate_idle([held], still, units, waits)), 1)
         self.assertEqual(next(iter(s.cases.values()))['plan'][0]['target'], 'A71')
 
+    def test_equivalent_return_enables_independent_wait_and_ready_exit_wins(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+        from field.robokit_policy import checked_policy
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan, holding_stations=['GS001', 'GS002', 'GF1'], yield_stations=['GW04'])
+        s.busy, s.barrier_cells, s.cases, s.cycle_next, s.reservations = set(), set(), {}, {}, {}
+        s.controls, s.run_id = dict(zones={}), 'turn'
+        s.performance = {'V71': {}}
+        s.policy = checked_policy({'mode': 'adaptive'})
+        s.conflicts, s.gate_conflicts, s.deferred_conflicts = {}, {}, {}
+        s.supports = lambda *args: True
+        lead = dict(
+            id='one',
+            kind='move',
+            vehicle='V71',
+            grant='lead',
+            map_id=2,
+            spec=dict(target='GW04'),
+            selection=dict(chosen=dict(predicted_soc=0.82)),
+        )
+        s.pending_release = {'V71': lead}
+        job = dict(id='two', kind='move', state='queued', spec=dict(target='GW04'), priority=0, created=0)
+        path = s.route('A72', ['GW04'])[0][0]
+        areas = {'V71': s.route('A71', ['GW04'])[1], 'V72': s.roads().stop_cells('A72')}
+        safe = s.safe_approach_stops(job, ['V71'], s.cfg['holding_stations'])
+        self.assertNotIn('GS002', safe)
+        # The unadjusted route uses GS002 and must still be rejected. The
+        # admitted first car took the equal-length option through GEXT.
+        self.assertFalse(s.alternate_return(job, 'V72', path, areas, ['V71']))
+        legal = ['A71', 'GS001', 'GL0', 'GEXT', 'GF0', 'GW04']
+        areas['V71'] = s.route_area([list(zip(legal, legal[1:]))])
+        legs, mask, proof = s.alternate_return(job, 'V72', path, areas, ['V71'])
+        self.assertEqual(legs, [[('A72', 'GS002')]])
+        self.assertIn(('GF0', 'GEXT'), proof['edges'])
+        self.assertTrue(s.route_area([proof['edges']]).isdisjoint(mask))
+        self.assertFalse(
+            s.alternate_return(job, 'V72', path, dict(areas, V79=s.roads().stop_cells('GEXT')), ['V71'])
+        )
+        lead['selection']['chosen']['predicted_soc'] = 0.20
+        self.assertFalse(s.alternate_return(job, 'V72', path, areas, ['V71']))
+        lead['selection']['chosen']['predicted_soc'] = 0.82
+        row = dict(
+            job,
+            vehicle='V72',
+            state='holding',
+            gate='GS002',
+            progress=[4],
+            segments=[dict(task_id='g', id='GS002')],
+            goals=['GS002'],
+            grant='follow',
+            map_id=2,
+            gate_receipt=dict(run='turn'),
+            stopped_ns=50,
+            received_ns=1,
+        )
+        idle = {'V71': dict(current_station='GW04', battery_level=0.8)}
+        settled = {'V71': s.roads().stop_cells('GW04'), 'V72': s.roads().stop_cells('GS002')}
+        placed = []
+        s.submit = lambda orders, *args, **kwargs: placed.extend(orders)
+        self.assertFalse(s.prepare_gate_vacancies([dict(row, gate_receipt=dict(run='old'))], idle, settled))
+        self.assertFalse(s.prepare_gate_vacancies([row], {}, settled))
+        self.assertFalse(placed)
+        self.assertEqual(len(s.prepare_gate_vacancies([row], idle, settled)), 1)
+        self.assertEqual([(o['robot'], o['target']) for o in placed], [('V71', 'A71')])
+        first = next(iter(s.cases.values()))
+        self.assertTrue(s.blocking('V73', s.roads().stop_cells('GEXT'), settled))
+        self.assertEqual(first['plan'][0]['edges'], proof['edges'])
+
     def test_projection_and_stock(self):
         w = WorkshopAccess()
         stock = dict(self.plan['initial_stock'])

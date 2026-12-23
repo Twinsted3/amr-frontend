@@ -145,6 +145,85 @@ class Following:
             legal.difference_update(edge['to'] for edge in paths)
         return legal
 
+    def alternate_return(self, job, name, edges, areas, blockers):
+        """Reconsider a blocked stall exit when the bay's previous user has a disjoint way home."""
+        target = job['spec']['target']
+        if (
+            not self.lab
+            or not self.cfg.get('zoning')
+            or not self.cfg.get('reroute', True)
+            or job['kind'] != 'move'
+            or job.get('yield_order')
+            or job.get('rotation_id')
+            or len(blockers) != 1
+            or len(edges) < 2
+            or not self.roads().stall_exit(edges[:1])
+            or target not in self.cfg.get('yield_stations', ())
+            or self.controls['zones']
+            or self.reservations
+            or self.barrier_cells
+        ):
+            return
+        homes = self.cfg['zoning']['homes']
+        owner = blockers[0]
+        leader = self.pending_release.get(owner, {})
+        start, stop = edges[0]
+        if (
+            homes.get(name) != start
+            or owner not in homes
+            or owner == name
+            or stop not in self.cfg['holding_stations']
+            or not self.workshop_match(name, target)
+            or leader.get('kind') != 'move'
+            or leader['spec']['target'] != target
+            or leader.get('vehicle') != owner
+            or leader.get('map_id') != self.mid
+            or leader.get('yield_order')
+            or leader.get('dependency')
+            or leader.get('rotation_id')
+            or not self.supports('detour', owner)
+            or not self.supports('yield', owner)
+        ):
+            return
+        roads = self.roads()
+        mask = roads.cells(start, stop)
+        if self.blocking(name, mask, areas):
+            return
+        pending = dict(areas)
+        pending[name] = mask
+        alt = roads.alternative(target, homes[owner], pending, owner)
+        if not alt:
+            return
+        route, claim, distance = alt
+        soc = leader.get('selection', {}).get('chosen', {}).get('predicted_soc')
+        if (
+            not soc
+            or soc < 0.2 + max(0.0005, self.performance[owner].get('empty_soc_per_m', 0.0005)) * distance
+            or self.blocking(owner, claim, pending)
+            or not all(self.workshop_match(owner, b) for a, b in route[0])
+        ):
+            return
+        shortest = sum(e['length'] for e in self.route_edges(target, homes[owner]))
+        if distance > shortest + roads.edges[start, stop]['length'] + 1e-4:
+            return
+        # No authority to move the other truck. The actual vacancy is
+        # replanned and rechecked after it is stopped and idle.
+        return (
+            [edges[:1]],
+            mask,
+            dict(
+                owner=owner,
+                job=leader['id'],
+                grant=leader['grant'],
+                gate=stop,
+                home=homes[owner],
+                target=target,
+                edges=route[0],
+                distance=distance,
+                shortest=shortest,
+            ),
+        )
+
     def withdraw_gate(self, job, risk, areas, idle):
         """Recover a stopped queue that has already closed its leader's home.
 

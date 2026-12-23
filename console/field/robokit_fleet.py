@@ -2091,6 +2091,7 @@ class RoboKitFleet(
         self.prepare_sections(jobs)
         self.admit_sections(jobs,areas,waits)
         self.pending_release = {j['vehicle']:j for j in jobs if j.get('vehicle')}
+        departures = self.prepare_gate_vacancies(jobs,idle,areas)
         self.admit_gates(jobs, areas, waits, idle)
         moving = {
             j['vehicle']
@@ -2110,7 +2111,7 @@ class RoboKitFleet(
             and self.supports('automatic_charge')
             and self.plan_energy(idle, areas, pending)
         ):
-            pending = [j for j in self.open_jobs() if j['state'] == 'queued']
+            pending = [j for j in self.open_jobs() if j['state'] == 'queued' and j['id'] not in departures]
         available = self.available_orders(pending, jobs)
         # In the isolated shop, a pending physical return may have a real
         # garage approach independent of the first truck. Keep stock validation
@@ -2135,6 +2136,7 @@ class RoboKitFleet(
         self.latest_obstructions = {}
         self.grant_pending(pending, idle, areas, moving, stops, waits)
         created = self.cycle_report(jobs, idle, areas, waits)
+        created.update(departures)
         created.update(self.vacate_idle(jobs,idle,areas,waits))
         if created and self.can_run() and not self.deferred_path:
             self.admit_new_yields(created, moving, stops)
@@ -2288,6 +2290,11 @@ class RoboKitFleet(
                         prefix = self.roads().approach(legs[0], choices, exclusions, name)
                         if prefix:
                             replacement = (*prefix, distance)
+                        else:
+                            shared = self.alternate_return(j, name, legs[0], areas, blockers)
+                            if shared:
+                                entry, area, plan['return_alternative'] = shared
+                                replacement = (entry, area, distance)
                     if not replacement and stops and self.supports('holding', name) and j['kind'] in EMPTY:
                         safe = self.approach_store(j, name, legs[0], blockers, areas)
                         if safe:

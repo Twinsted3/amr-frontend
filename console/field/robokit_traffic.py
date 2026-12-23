@@ -480,7 +480,43 @@ class Traffic:
         self.gate_conflicts[token] = self.deferred_conflicts[risk['id']] = risk
         return risk
 
-    def vacate_idle(self,jobs,idle,areas,waits=None):
+    def prepare_gate_vacancies(self, jobs, idle, areas):
+        """Give a ready exit precedence over new arrivals across the same aisle.
+
+        Only materialize a departure after the idle check and route validation.
+        No projected return is added to current physical occupancy.
+        """
+        if not self.lab or not self.cfg.get('zoning'):
+            return set()
+        bays = set(self.cfg.get('yield_stations', ()))
+        occupied = {p['current_station']:n for n,p in idle.items() if p['current_station'] in bays}
+        if not occupied:
+            return set()
+        approved = {}
+        selected = set()
+        for j in self.gate_queue(jobs):
+            name, target = j['vehicle'], j['spec']['target']
+            if (target not in occupied or target in selected or name in self.cycle_next
+                    or j.get('gate_receipt',{}).get('run')!=self.run_id
+                    or j['kind'] not in EMPTY or j.get('rotation_id')):
+                continue
+            try:
+                legs,claim,_ = self.route(j['gate'],[target])
+            except ValueError:
+                continue
+            owner = occupied[target]
+            blockers = self.blocking(name,claim,areas)
+            if blockers != [owner]:
+                continue
+            risk = self.gate_idle_risk(j,blockers,legs[0],idle)
+            if risk and not self.withdraw_gate(j,risk,areas,idle):
+                approved[name]=dict(job=j['id'],blockers=blockers,gate_risk=risk)
+                selected.add(target)
+        if not approved:
+            return set()
+        return self.vacate_idle(jobs,idle,areas,approved,held_only=True)
+
+    def vacate_idle(self,jobs,idle,areas,waits=None,*,held_only=False):
         """Free a requested shared pause bay. Never move active standby, pending or unknown vehicles."""
         if not self.cfg.get('zoning') or not self.lab:
             return set()
@@ -499,7 +535,7 @@ class Traffic:
                     or wait['blockers'] != [risk['owner']] or job['vehicle'] in self.cycle_next):
                     continue
                 candidates=wait['blockers']
-            elif job['state']=='queued' and not job.get('vehicle') and job['id'] in self.conflicts:
+            elif not held_only and job['state']=='queued' and not job.get('vehicle') and job['id'] in self.conflicts:
                 risk=self.conflicts[job['id']]
                 candidates=self.latest_obstructions.get(job['id'],())
             else:
