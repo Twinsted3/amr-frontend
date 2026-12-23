@@ -36,7 +36,82 @@ class FinishQuotes:
             self.quotes[target] = distances
         return self.quotes[target]
 
+    def departures(self, pending, idle):
+        """Non-binding lower bounds for shared start aisles in this priority window."""
+        self.portals = {}
+        if not self.cfg.get('zoning') or self.policy['mode'] in ('distance', 'classic'):
+            return
+        roads = self.roads()
+        for j in pending:
+            n = selected_vehicle(j)
+            if not n or n not in idle or n in self.portals or j['kind'] not in ('move', 'return'):
+                continue
+            start = idle[n]['current_station']
+            edges = roads.outgoing.get(start, ())
+            if len(edges) == 1 and self.workshop_role(start) == 'home':
+                self.portals[n] = j['id'], roads.cells(start, edges[0])
+
+    def preserve_departure(self, j, name, legs, cells, distance, areas, idle):
+        if (
+            not getattr(self, 'portals', None)
+            or j['kind'] not in ('move', 'return')
+            or len(legs) != 1
+            or j.get('yield_order')
+            or not self.supports('detour', name)
+            or not self.cfg.get('reroute', True)
+        ):
+            return
+        conflicts = {
+            n: m
+            for n, (key, m) in self.portals.items()
+            if n != name and n in idle and not cells.isdisjoint(m)
+        }
+        if not conflicts:
+            return
+        avoid = dict(self.routing_exclusions(name, areas))
+        for n, mask in conflicts.items():
+            avoid['future-start', n] = mask
+        route = self.roads().alternative(legs[0][0][0], j['goals'][0], avoid, name)
+        if not route or self.blocking(name, route[1], areas):
+            return
+        # Prefer the equal-cost bypass. Only pay a detour when even its
+        # turn-aware cost is less than the other truck's avoided delay.
+        a, b, d = route
+        detour = self.projected(name, j, a, d)
+        if idle[name]['battery_level'] < 0.2 + detour[2]:
+            return
+        baseline = self.projected(name, j, legs, distance)
+
+        def cost(parts, metrics):
+            return self.detailed_duration(j, parts, metrics, dict(robot=name), 0.0) or sum(metrics[:2]) / 1.8
+
+        old, new = cost(legs, baseline), cost(a, detour)
+        avoid_s = 0.0
+        for n, mask in conflicts.items():
+            length = 0.0
+            for pair in legs[0]:
+                edge = self.roads().cells(*pair)
+                length += self.roads().edges[tuple(pair)]['length']
+                if not edge.isdisjoint(mask):
+                    avoid_s += length / 1.8
+                    break
+        if new - old > min(avoid_s, 10.0):
+            return
+        return (
+            a,
+            b,
+            d,
+            dict(
+                vehicles=sorted(conflicts),
+                before_s=round(old, 4),
+                after_s=round(new, 4),
+                avoided_s=round(avoid_s, 4),
+                extra_m=round(d - distance, 4),
+            ),
+        )
+
     def prepare_quotes(self, pending, idle):
+        self.departures(pending, idle)
         self.batch_choice = {}
         self.shortlist = {}
         if not self.cfg.get('append_routes') or self.policy['mode'] not in ('balanced', 'adaptive'):

@@ -320,6 +320,10 @@ class CargoOperations(ProfiledDocks):
             if stage=='pickup':
                 expected_tag = self.workshop_stock().get(station)
                 require(expected_tag and tag_matches(tags, [expected_tag]), '取货标签不符，保留原授权')
+                if j.get('stock_moves'):
+                    index=j.get('rounds_done',0)*(1+len(j['spec'].get('additional',[])))+phases(j)[:k].count('pickup')
+                    require(index<len(j['stock_moves']) and j['stock_moves'][index][0]==station
+                            and j['stock_moves'][index][2]==expected_tag, '预约托盘已变化，禁止交给其他业务')
                 j['cargo_tag'] = expected_tag
             require(tag_matches(tags, [j.get('cargo_tag')] if loaded else []), '车端货物归属或卸货空载不符')
             evidence.update(tag=j.get('cargo_tag'), observed=tags)

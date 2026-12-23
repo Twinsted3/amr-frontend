@@ -38,12 +38,18 @@ def scan_map():
     return {'header': {'mapName': 'scan_01', 'version': '1.0.6', 'resolution': 0.05}, 'normalPosList': points}
 
 
-def trajectory(edge):
+def trajectory(edge, *, linear=False):
     # Evaluate the controller's own SMAP, never ask the service for its planned polyline.
     start, end = edge['startPos']['pos'], edge['endPos']['pos']
     if 'controlPos1' not in edge or 'controlPos2' not in edge:
         return [(end['x'], end['y'])]
     a, b = edge['controlPos1'], edge['controlPos2']
+    if linear and edge['className']=='DegenerateBezier' and all(
+            abs(p[k] - (start[k]+i*(end[k]-start[k])/3))<=1e-8
+            for i,p in enumerate((a,b),1) for k in ('x','y')):
+        # The cubic is exactly a line with uniform parametrisation. Its
+        # endpoint gives identical motion without 48 redundant float pairs.
+        return [(end['x'],end['y'])]
 
     def sample(t, key):
         s = 1 - t
@@ -57,6 +63,7 @@ class CompactMaps(MutableMapping):
 
     def __init__(self):
         self._data = {}
+        self.generation=0
 
     def __len__(self):
         return len(self._data)
@@ -73,9 +80,11 @@ class CompactMaps(MutableMapping):
     def __setitem__(self, name, document):
         encoded = json.dumps(document, allow_nan=False, separators=(',', ':')).encode()
         self._data[name] = zlib.compress(encoded, 1)
+        self.generation+=1
 
     def __delitem__(self, name):
         del self._data[name]
+        self.generation+=1
 
 
 class Controller(Motion, Vehicle):
@@ -819,7 +828,7 @@ class Controller(Motion, Vehicle):
         for e in doc['advancedCurveList']:
             pair = (e['startPos']['instanceName'], e['endPos']['instanceName'])
             check(pair not in tracks and all(k in points for k in pair))
-            tracks[pair] = trajectory(e)
+            tracks[pair] = trajectory(e,linear=bool(self.zone))
             names[pair] = e.get('instanceName', '-'.join(pair))
             if any(
                 prop.get('key') == 'direction' and prop.get('int32Value') == 1
@@ -1114,8 +1123,8 @@ if __name__ == '__main__':
             peer.identity.setdefault('features', []).append(dict(name='loopback.append-3066', active=True))
         peer.replies = replies
         peer.incident = disturbances.get(peer.identity['vehicle_id'])
-        if args.count > 1 and not args.state_dir:
-            # Persistent controllers keep the original restart representation.
+        if args.count > 1 and (not args.state_dir or args.zone):
+            # Workshop controllers persist complete, versioned sidecar documents.
             peer.maps = CompactMaps()
         peer.maps.update(existing.get(peer.identity['vehicle_id'], {}))
         peer.legacy_scan_udp = args.legacy_scan_udp

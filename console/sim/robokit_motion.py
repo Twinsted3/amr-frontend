@@ -70,14 +70,14 @@ class Motion:
         data = {k: getattr(self, k) for k in keys}
         # Write the bulky immutable maps only on changes. Each checkpoint
         # refers to an already durable controller-local generation.
-        maps = self.maps
+        maps = self.maps if self.maps else {}
         if self.zone and maps:
-            generation = tuple((k, id(v)) for k, v in maps.items())
+            generation = maps.generation if hasattr(maps,'generation') else tuple((k, id(v)) for k, v in maps.items())
             if not self.map_snapshot or self.map_snapshot[0] != generation:
                 version = time.time_ns()
                 path = self.state_file.with_suffix(f'.{version}.maps')
                 with path.open('x', encoding='utf8') as f:
-                    f.write(json.dumps(maps, allow_nan=False, separators=(',', ':')))
+                    f.write(json.dumps(dict(maps), allow_nan=False, separators=(',', ':')))
                     f.flush()
                     os.fsync(f.fileno())
                 self.map_snapshot = (generation, version)
@@ -131,12 +131,20 @@ class Motion:
             raise ValueError('控制器状态与设备身份不符')
         if self.zone != state.get('zone'):
             raise ValueError('虚拟车分色与原库不符')
-        self.maps = state['maps']
-        if self.maps is None:
+        saved = state['maps']
+        if saved is None:
             version = int(state['map_generation'])
             path = self.state_file.with_suffix(f'.{version}.maps')
-            self.maps = json.loads(path.read_text(encoding='utf8'))
-            self.map_snapshot = (tuple((k, id(v)) for k, v in self.maps.items()), version)
+            saved = json.loads(path.read_text(encoding='utf8'))
+        if hasattr(self.maps,'generation'):
+            self.maps.clear()
+            self.maps.update(saved)
+            generation=self.maps.generation
+        else:
+            self.maps=saved
+            generation=tuple((k,id(v)) for k,v in self.maps.items())
+        if state['maps'] is None:
+            self.map_snapshot = (generation,version)
         name = state['identity']['current_map']
         if name:
             self.load_map(name)

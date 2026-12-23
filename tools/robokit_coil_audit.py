@@ -299,6 +299,7 @@ def audit(root):
                 server_ack_ms=duration(a.get('reply_ns') or a.get('feedback_ns'), start),
                 displayed_ms=duration(shown.get(k), start),
                 first_movement_ms=duration(first_move, start),
+                complete_ns=j.get('complete_ns') or (max(completions) if completions else None),
                 complete_ms=duration(
                     j.get('complete_ns') or (max(completions) if completions else None), start
                 ),
@@ -314,13 +315,174 @@ def audit(root):
     timings = [x for x in tests if x['submitted_ns'] is not None]
     counts = Counter(row['state'] for row in tests)
     operations = Counter(row['event'] for row in effects)
+    # Preserve the time of the waiting order's own first navigation as
+    # well as the first real control that broke a documented wait cycle.
+    # A plan or database transition without independent enqueue/feedback is not an output.
+    evidence = {x['id']: x for x in dispatch}
+    controls = defaultdict(list)
+    for case in cases:
+        identity = case['id']
+        members = [case['cause']] if case.get('kind') == 'idle_release' else list(case['jobs'].values())
+        order = case.get('sequence') or members
+        timeline = []
+        for k in order:
+            row = by_id.get(k, {})
+            chosen = next(
+                (
+                    b
+                    for b in batches.get(k, [])
+                    if b['ack'] and b.get('issued') and b['issued'] >= case['first_ns']
+                ),
+                {},
+            )
+            if not chosen:
+                timeline.append(dict(job=k, missing=True))
+                continue
+            stamps = [
+                motions[x]['completed'] for b in batches[k] for x in b['ids'] if 'completed' in motions[x]
+            ]
+            begins = [
+                motions[x][z]
+                for b in batches[k]
+                for x in b['ids']
+                for z in ('forward', 'reverse')
+                if z in motions[x]
+            ]
+            timeline.append(
+                dict(
+                    job=k,
+                    vehicle=chosen['vehicle'],
+                    grant=chosen['grant'],
+                    segment=chosen['ids'][0],
+                    yield_job=row.get('yield_order') == identity,
+                    output_ns=chosen['issued'],
+                    accepted_ns=chosen['enter'],
+                    feedback_ns=chosen['ack'],
+                    motion_ns=min(begins, default=None),
+                    clearance_ns=row.get('complete_ns'),
+                    physical_end_ns=max(stamps, default=None),
+                    state=row.get('state'),
+                )
+            )
+        case['timeline'] = timeline
+        if case['phase'] == 'resolved' and any(
+            t.get('state') != 'succeeded' or not t.get('physical_end_ns') for t in timeline
+        ):
+            errors.append([identity, '解锁计划缺少逐车独立终态'])
+        first = timeline[0]
+        if case.get('kind') == 'split_cycle':
+            held = []
+            resume = []
+            for step in case['plan']:
+                original = by_id.get(step['job'], {})
+                batch = batches[step['job']]
+                if not batch:
+                    continue
+                if (
+                    batch[0]['vehicle'] != step['vehicle']
+                    or step['prefix'][0][0] != step['start']
+                    or step['tail'][-1][1] != original['spec']['target']
+                ):
+                    errors.append([identity, '分段订单或目标站变化', step['job']])
+                for i, b in enumerate(batch):
+                    route = [[by_task[x][2]['source_id'], by_task[x][2]['id']] for x in b['ids']]
+                    if i > 1 or route != step['prefix' if not i else 'tail']:
+                        errors.append([identity, step['job'], '实际指令与共同腾位计划不一致'])
+                stop = original.get('gate_stop')
+                if stop:
+                    held.append(stop['ns'])
+                if len(batch) > 1:
+                    resume.append(batch[1]['issued'])
+                if original['state'] == 'succeeded' and (not stop or len(batch) != 2):
+                    errors.append([identity, '未核准环内交接', step['job']])
+            published = [r['output_ns'] for r in timeline if r.get('output_ns')]
+            case['first_control_ms'] = duration(min(published, default=None), case['first_ns'])
+            case['first_clearance_ms'] = duration(min(held, default=None), case['first_ns'])
+            case['resume_ms'] = duration(min(resume, default=None), case['first_ns'])
+            case['all_clear_ms'] = (
+                duration(case.get('last_ns'), case['first_ns']) if case['phase'] == 'resolved' else None
+            )
+            if resume and (len(held) != len(case['members']) or min(resume) < max(held)):
+                errors.append([identity, '未核实所有车辆停稳就发出了接续段'])
+        if (
+            first.get('yield_job')
+            and first.get('motion_ns')
+            and first['job'] == case.get('yield_job')
+            and first['vehicle'] in case['members']
+        ):
+            case['first_control_ms'] = duration(first['output_ns'], case['first_ns'])
+            case['first_clearance_ms'] = duration(first['clearance_ns'], case['first_ns'])
+            case['resume_ms'] = duration(
+                min(
+                    (x['motion_ns'] for x in timeline if x.get('motion_ns') and not x.get('yield_job')),
+                    default=None,
+                ),
+                case['first_ns'],
+            )
+            case['all_clear_ms'] = (
+                duration(case.get('last_ns'), case['first_ns']) if case['phase'] == 'resolved' else None
+            )
+            for k in members:
+                controls[k].append((identity, first))
     for c in conflicts:
-        job = by_id[c['job']]
-        s = next((x for x in job.get('wire_sends', []) if x['output_ns'] >= c['detected_ns']), {})
-        confirmed = s.get('task_id') in accepted
-        c['output_ns'] = s.get('output_ns') if confirmed else None
-        c['confirmed_ns_tcp'] = ack.get(s.get('task_id'), {}).get('sent_ns')
-        c['ms'] = duration(c['output_ns'], c['detected_ns'])
+        key = c['job']
+        t0 = c['detected_ns']
+        b = next((b for b in batches.get(key, []) if b.get('issued') and b['issued'] >= t0 and b['ack']), {})
+        c['original_output_ns'] = b.get('issued')
+        c['original_ms'] = duration(b.get('issued'), t0)
+        c['output_ns'] = b.get('issued')
+        c['confirmed_ns_tcp'] = b.get('ack')
+        c['effective_job'] = key if b else None
+        c['effective_action'] = c.get('action')
+        c['effective_segment'] = b['ids'][0] if b else None
+        for identity, control in controls.get(key, []):
+            if t0 <= control['output_ns'] < (c['output_ns'] or math.inf):
+                c.update(
+                    case_id=identity,
+                    effective_action='yield',
+                    effective_job=control['job'],
+                    effective_segment=control['segment'],
+                    output_ns=control['output_ns'],
+                    confirmed_ns_tcp=control['feedback_ns'],
+                )
+        c['ms'] = duration(c['output_ns'], t0)
+        c['vehicle_feedback_ms'] = duration(c.get('confirmed_ns_tcp'), t0)
+        if c['effective_job']:
+            command = evidence[c['effective_job']]
+            c['control_end_ns'] = command['complete_ns']
+            c['control_end_ms'] = duration(c['control_end_ns'], t0)
+    last_input = max((r['submitted_ns'] for r in timings), default=0)
+    first_input = min((r['submitted_ns'] for r in timings), default=0)
+    last_done = max(
+        (r['complete_ns'] for r in timings if r['complete_ns'] and r['state'] == 'succeeded'), default=None
+    )
+    active_duration = duration(last_done, first_input)
+    service = dict(
+        first_input_ns=first_input,
+        last_input_ns=last_input,
+        final_ns=last_done,
+        submitted=len(timings),
+        completed_at_cut=sum(
+            r['state'] == 'succeeded' and bool(r['complete_ns']) and r['complete_ns'] <= last_input
+            for r in timings
+        ),
+        completed_after_drain=sum(r['state'] == 'succeeded' for r in timings),
+        drain_ms=duration(last_done, last_input),
+        elapsed_ms=active_duration,
+        completed_per_hour=round(
+            sum(r['state'] == 'succeeded' for r in timings) * 3600000 / active_duration, 3
+        )
+        if active_duration and active_duration > 0
+        else None,
+        missing_display=sum(r['displayed_ms'] is None for r in timings),
+        missing_server_ack=sum(r['server_ack_ms'] is None for r in timings),
+        above_1000=sum(r['ms'] is not None and r['ms'] > 1000 for r in timings),
+        uncertain=sum(r['ms'] is not None and r['ms'] <= 1000 and not r['within'] for r in timings),
+        **{
+            metric: stats(r[metric] for r in timings)
+            for metric in ('queue_ms', 'server_ack_ms', 'displayed_ms', 'first_movement_ms', 'complete_ms')
+        },
+    )
     stock = {}
     vehicle_stock = {}
     for path in sorted((root / 'appliances').glob('V*.json')):
@@ -362,7 +524,10 @@ def audit(root):
         conflict_count=len(conflicts),
         conflict_ms=stats(c['ms'] for c in conflicts),
         conflict_timely=sum(c['ms'] is not None and 0 <= c['ms'] <= 100 for c in conflicts),
-        locks=Counter(c['phase'] for c in cases),
+        locks=Counter(c['phase'] for c in cases if c.get('kind') != 'idle_release'),
+        relocations=Counter(c['phase'] for c in cases if c.get('kind') == 'idle_release'),
+        original_control_ms=stats(c['original_ms'] for c in conflicts),
+        missing_control=sum(c['ms'] is None for c in conflicts),
         intent_batches=len(intents),
         unaccepted=len(outstanding),
         accepted_batches=len(accepted),
@@ -374,6 +539,7 @@ def audit(root):
     )
     return dict(
         summary=summary,
+        service=service,
         errors=errors,
         missing_intents=sorted(outstanding),
         sources=sources,

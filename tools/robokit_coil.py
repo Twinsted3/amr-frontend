@@ -203,12 +203,36 @@ class Workshop(Plan):
         self.node('BENDT', xy[24][1][0], top, source='原图 #24，蓝绿分界')
         self.link('BJ08' if 'BJ08' in self.points else 'BT08', 'BENDT')
 
+    def split_green(self, x, y, xx):
+        """A purpose-built, two-way 5 m test aisle on the simulated green extension."""
+        # Half-metre grid cell boundary through the centre, two guarded tapers
+        # and a 2.50 m centre-to-centre spacing along the straight.
+        mid = round((y - 3.5) * 2 - 0.5) * 0.5 + 0.25
+        portal = []
+        for name, edge, center in [('GE', y - 7, mid - 1.25), ('GW', y, mid + 1.25)]:
+            route = [
+                self.node(name + c, at, h, 'road', '仿真假设，车库分向直道及收口')
+                for c, at, h in [
+                    ('A', x + 6.6, edge),
+                    ('B', x + 14.6, center),
+                    ('C', xx - 14.6, center),
+                    ('D', xx - 6.6, edge),
+                ]
+            ]
+            portal.append(route if name == 'GE' else route[::-1])
+        self.lanes = dict(width=5.0, axis=mid, paths=portal)
+        self.node('GDROP', x, y - 7)
+        self.chain('G0', 'GDROP', *portal[0], 'GL0', one_way=True)
+        self.chain('GEXT', *portal[1], 'G0', one_way=True)
+        self.service('G', 5, 'GEA', x + 6.6, y - 13.6, False)
+        self.service('G', 6, 'GWA', x + 6.6, y + 6.6, False)
+
     def garages(self):
         vehicle = 0
         for color, count in COLORS.items():
             x0, y0 = self.pos(color + '0')
             direction = -1 if color == 'B' else 1
-            xx = x0 + {'B': 0, 'Y': 10, 'G': 18}[color]
+            xx = x0 + {'B': 0, 'Y': 10, 'G': 40}[color]
             prev = color + '0'
             if color == 'Y':
                 # Set the six front bays back from the lower production entrances.
@@ -219,7 +243,6 @@ class Workshop(Plan):
                 self.chain('Y0', 'YTURN', prev)
             elif color == 'G':
                 prev = self.node('GEXT', xx, y0)
-                self.link('G0', prev)
             far = None
             for row in range(count // 10):
                 y = y0 - 7 - row * 14
@@ -257,9 +280,13 @@ class Workshop(Plan):
                 point = self.node(f'{color}F{i}', x, y0, 'stop')
                 self.link(prev, point)
                 prev = point
-                self.service(color, count // 10 + i // 2 + 1, point, x, y0 + 6.6, i % 2 == 1)
+                if color != 'G' or i not in (2, 4):
+                    self.service(color, count // 10 + i // 2 + 1, point, x, y0 + 6.6, i % 2 == 1)
                 if i % 2:
                     self.link(point, f'{color}S0{i+1:02}')
+
+            if color == 'G':
+                self.split_green(x0, y0, xx)
 
     def service(self, color, index, entry, x, y, charge):
         key = f'{color}C{index:02}' if charge else f'{color}W{index:02}'
@@ -271,6 +298,7 @@ class Workshop(Plan):
         doc['coil'] = dict(
             schema=1,
             origin_mm=self.origin,
+            lanes=self.lanes,
             axes='east,north',
             units='m',
             excluded=[7, 8],
@@ -410,24 +438,24 @@ class Workshop(Plan):
         print({k: v for k, v in report.items() if k not in ('vehicles', 'parking_clearance')})
 
 
-def pair_map():
+def pair_map(distance=None):
     p = Plan('continuation')
     spine = [
-        ('A1', -18),
+        ('A1', -69 if distance else -18),
         ('P0', -12),
         ('H', -5),
         ('Q0', 3),
         ('B', 12),
-        ('X', 15),
+        ('X', 12 + (distance or 3)),
         ('D0', 24),
         ('E', 33),
         ('F', 42),
-        ('A2', 51),
+        ('A2', 48 + (distance or 3)),
     ]
     for k, x in spine:
         p.point(k, x, 0)
     p.chain(*(k for k, _ in spine))
-    for k, start, x in [('P', 'P0', -12), ('Q', 'Q0', 3), ('C', 'X', 15), ('D', 'D0', 24)]:
+    for k, start, x in [('P', 'P0', -12), ('Q', 'Q0', 3), ('C', 'X', 12 + (distance or 3)), ('D', 'D0', 24)]:
         p.station(k, start, x, 4)
         for mark in (start, k):
             p.points[mark].update(ignoreDir=False, dir=-math.pi / 2)

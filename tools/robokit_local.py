@@ -95,8 +95,9 @@ def configuration(scenario, base, root=None):
 def check_settings(s):
     if (
         not isinstance(s, dict)
-        or set(s) - {'equipment', 'source', 'pair_fault', 'corrections', 'disturb', 'soc', 'charging_strategy', 'charge_rate'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
+        or set(s) - {'equipment', 'source', 'pair_fault', 'pair_distance', 'corrections', 'disturb', 'soc', 'charging_strategy', 'charge_rate'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
         or ('equipment' in s and s['equipment'] not in ('goods', 'shelf'))
+        or ('pair_distance' in s and (s['scenario']!='pair' or s['pair_distance'] not in (3.,6.6)))
         or ('pair_fault' in s and (s['scenario'] != 'pair' or s['pair_fault'] not in ('drop-append', 'fail-parent')))
         or any(k in s and (s['scenario'] not in ('pair','coil') or not isinstance(s[k],list)
                 or any(not isinstance(x,str) or not x.startswith('V') or len(x)>40 or '=' not in x for x in s[k]))
@@ -310,7 +311,7 @@ def serve(root, settings, resume, *, manual_setup=False, reacquire=False):
             create(root / 'topology.json', shop.audit())
         elif settings['scenario'] == 'pair':
             from robokit_coil import pair_map
-            create(root / 'demo.smap', pair_map())
+            create(root / 'demo.smap', pair_map(settings.get('pair_distance')))
             create(root / 'inventory.json', {'P': 1001, 'C': 1002})
         elif settings['scenario'] == 'plant':
             create(root / 'demo.smap', layout(1))
@@ -354,6 +355,7 @@ def main():
     parser.add_argument('--scenario', choices=SCENARIOS)
     parser.add_argument('--source', type=Path, help='首次建立车间图时使用本地 CAD 提取文件')
     parser.add_argument('--corrections', type=Path, help='工作站编号到入口距离（米）的 JSON 校正表')
+    parser.add_argument('--pair-distance',type=float,choices=[3.0,6.6],help='双车比较，距接续点米数，另一台始终距 36 m')
     parser.add_argument('--pair-fault', choices=('drop-append','fail-parent'))
     parser.add_argument('--equipment', choices=('shelf', 'goods'), help='启用本机独立设备回读并限定 4356 清除对象')
     parser.add_argument('--base', type=int)
@@ -366,7 +368,7 @@ def main():
         parser.error('--reacquire 仅与 --resume 同时使用')
     if args.resume or args.stop:
         if (
-            any(v is not None for v in (args.http, args.scenario, args.base, args.speed, args.equipment, args.source, args.pair_fault, args.corrections, args.disturb, args.soc, args.charging_strategy, args.charge_rate))
+            any(v is not None for v in (args.http, args.scenario, args.base, args.speed, args.equipment, args.source, args.pair_fault, args.pair_distance,args.corrections, args.disturb, args.soc, args.charging_strategy, args.charge_rate))
             or args.exercise_faults
         ):
             parser.error('重启和停止只接受原目录')
@@ -395,6 +397,8 @@ def main():
             if args.scenario != 'coil':
                 parser.error('仅车间场景可校正转向点')
             settings['corrections'] = str(args.corrections.resolve())
+        if args.pair_distance is not None:
+            settings['pair_distance']=args.pair_distance
         if args.pair_fault:
             settings['pair_fault'] = args.pair_fault
         if args.source:

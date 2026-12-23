@@ -2,6 +2,7 @@
 import heapq
 import math
 from field.robokit_evidence import require
+from field.robokit_lane import certified_lanes,corridor
 from field import robokit_forks as forks
 
 
@@ -47,6 +48,7 @@ class Roads:
 
     def __init__(self, geo, doc, raster):
         self.raster = raster
+        self.lanes=certified_lanes(doc)
         self.stations = geo['stations']
         self.edges = {(e['from'], e['to']): e for e in geo['edges']}
         require(len(self.edges) == len(geo['edges']), '路线重名')
@@ -77,7 +79,12 @@ class Roads:
             require((a, b) in self.edges, '未决路线与车端地图不一致')
             if len(self.zones) >= 4096:
                 self.zones.clear()
-            self.zones[a, b] = CellMask(self.raster([self.edges[a, b]]))
+            if (a,b) in self.lanes:
+                parts=[CellMask(corridor(self.stations[a],self.stations[b]))]
+                parts.extend(self.stop_cells(p) for p in self.lanes[a,b])
+                self.zones[a,b]=CellMask.combine(parts)
+            else:
+                self.zones[a, b] = CellMask(self.raster([self.edges[a, b]]))
         return self.zones[a, b]
 
     def detour_windows(self, edges, approved):
@@ -167,6 +174,14 @@ class Roads:
         require(
             [(s['source_id'], s['id']) for s in job['segments']] == [tuple(x) for x in current], '在车路径与持久授权冲突'
         )
+        if job.get('rotation_id') and not job['leg'] and job['state']=='holding':
+            proof=job.get('gate_stop') or {}
+            require(proof.get('station')==job['gate']==job['goals'][0] and proof.get('ns',0)>0
+                    and proof['vehicle']==job['vehicle'] and proof['grant']==job['grant']
+                    and proof['map_id']==job['map_id'] and proof['ids']==[s['task_id'] for s in job['segments']]
+                    and job['progress']==[4]*len(job['segments']) and proof['observed'],
+                    '环内车辆未取得原出位段停车凭证')
+            return self.stop_cells(job['gate'])
         if 'windows' in job:
             return self.window_hold(job)
         if job.get('approach_stop'):
@@ -206,6 +221,20 @@ class Roads:
             require(previous == job['goals'][index], '授权目标冲突')
         if job.get('charge_entry') is not None:
             path = self.docked_path(job)
+        receipt=job.get('rearmost')
+        if receipt:
+            n=receipt['count']
+            segments=job['segments']
+            require(job['kind'] in ('move','transport','standby','return')
+                    and receipt['vehicle']==job['vehicle'] and receipt['grant']==job['grant']
+                    and receipt['map_id']==job['map_id'] and receipt['leg']==job['leg']
+                    and type(n) is int and 0<n<len(current)-1 and job['progress'][:n+1]==[4]*(n+1)
+                    and receipt['last']==segments[n-1]['task_id']
+                    and receipt['buffer']==segments[n]['task_id']
+                    and receipt['active'] in [s['task_id'] for s in segments[n+1:]]
+                    and receipt['ns']>0 and receipt['push'],
+                    '车后释放记录不属于当前车辆、本腿或原授权')
+            path=path[n:]
         # The cache is local to an immutable map and closure revision.
         # Always check the active task, continuity and targets above before using it.
         key = tuple(path)

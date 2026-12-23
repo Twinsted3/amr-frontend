@@ -364,6 +364,56 @@ class Traffic:
                     return plan, '已逐段核对让行、接续、回位及占用'
         return None, '候选让行站均无完整可执行的回位过程'
 
+    def vacate_idle(self,jobs,idle,areas):
+        """Free a requested shared pause bay. Never move active standby, pending or unknown vehicles."""
+        if not self.cfg.get('zoning') or not self.lab:
+            return set()
+        booked={j['spec'].get('robot') for j in jobs if j.get('state')=='queued'}
+        result=set()
+        for job in jobs:
+            if (job['state']!='queued' or job.get('vehicle') or job.get('yield_order')
+                    or job.get('energy') or job.get('waiting_for') or job['id'] not in self.conflicts):
+                continue
+            desired=job['spec'].get('exit') or job['spec']['target']
+            if desired not in self.cfg.get('yield_stations',()):
+                continue
+            risk=self.conflicts[job['id']]
+            for name in risk['blockers']:
+                if (name not in idle or name in booked or name in self.cycle_next or name in self.busy
+                        or not self.supports('yield',name) or idle[name].get('current_station')!=desired):
+                    continue
+                home=self.cfg['zoning']['homes'][name]
+                try:
+                    legs,mask,distance=self.route(desired,[home])
+                except ValueError:
+                    continue
+                if self.blocking(name,mask,areas):
+                    if not self.supports('detour',name) or not self.cfg.get('reroute',True):
+                        continue
+                    alternative=self.roads().alternative(desired,home,self.routing_exclusions(name,areas),name)
+                    if not alternative:
+                        continue
+                    legs,mask,distance=alternative
+                if self.blocking(name,mask,areas) or idle[name]['battery_level']<.2+distance*max(
+                        .0005,self.performance[name].get('empty_soc_per_m',.0005)):
+                    continue
+                order='vacate-'+key()
+                req=dict(id=order,robot=name,target=home,priority=100)
+                stamp=time.perf_counter_ns()
+                item=dict(id=key(),kind='idle_release',phase='rotating',cause=job['id'],
+                          members=[name],jobs={name:order},specs={order:req},detected_ns=stamp,
+                          first_ns=risk['detected_ns'],run=self.run_id,map_id=self.mid,
+                          reason='已核实闲车停稳、空载及回库路线，为在等业务腾出共用暂停位',
+                          sequence=[order],plan=[dict(vehicle=name,start=desired,target=home,edges=legs[0])],
+                          yield_job=order,yield_jobs=[order],last_ns=stamp)
+                self.submit([req],self.mid,stamp,yield_plan=item)
+                self.cases[item['id']]=item
+                self.reservations[item['id']]=mask
+                self.cycle_next[name]=order
+                result.add(order)
+                break
+        return result
+
     def cycle_report(self, jobs, idle, areas, waits):
         self.flush_conflicts()
         created = set()
@@ -391,6 +441,8 @@ class Traffic:
                     blockers={n: waits[n]['blockers'] for n in group},
                 )
             if self.recheck.get(found['id'], 0) > time.monotonic():
+                continue
+            if self.split_cycle(found,active,idle,areas):
                 continue
             plan, reason = self.rotation(found, active, idle, areas, waits)
             if not plan:

@@ -260,6 +260,8 @@
       if(!live.motion)return '只读部署';
       if(live.error)return '调度状态异常，请先核实';
       if(row.submitted&&!row.spec)return '执行记录已归档，请查看历史';
+      if(row.rotation_id&&!['pause','resume'].includes(operation))return '环内车辆正在按授权顺序腾位';
+      if(row.dependency&&!row.dependency.released_ns)return '车端已接续，请在前单核对队列';
       if(operation==='receipt'&&row.state==='awaiting_receipt')return '';
       if(operation==='resume'&&row.legacy_pickup)return '请在到站与车队调度中先复核旧单货物';
       if(operation==='pause'&&row.state==='executing'||operation==='resume'&&row.state==='paused')return '';
@@ -419,6 +421,124 @@
     }
   }
 
+  // Additional operations live in the original task details. Keep emergency
+  // controls and engineering diagnostics on their original pages.
+  function changeControls(row){
+    const shop=live.workshop, actor=row.vehicle||row.spec?.robot;
+    if(live.profile!=='rk'||!row.spec||!shop||!live.motion||live.error||liveError||
+       ['succeeded','failed','rejected','cancelled'].includes(row.state))return;
+    const panel=document.createElement('section');
+    panel.className='cas-task-adjust';
+    const label=document.createElement('strong');
+    label.textContent='调度操作';
+    panel.append(label);
+    const moving=['move','return','standby'].includes(row.kind);
+    const queued=row.state==='queued';
+    const type=n=>shop.stations[n]?.[1];
+    const zone=shop.stations[row.spec.target]?.[0];
+    const restricted=row.energy||row.exchange||row.yield_order||row.rotation_id||row.waiting_for||
+      row.next_job||row.cut||row.change||(row.dependency&&!row.dependency.released_ns);
+    const criteria=(row.segments||[]).slice(0,-1).filter((s,i)=>row.progress?.[i]===1&&
+      ['stop','gate','wait'].includes(type(s.id))&&!s.operation);
+    const urgent=live.tasks.filter(j=>j.state==='queued'&&j.priority===100&&j.spec?.robot===actor&&
+      j.received_ns>row.received_ns&&!j.waiting_for&&['transport','move','return'].includes(j.kind));
+    const targets=Object.keys(shop.stations).filter(n=>n!==row.spec.target&&shop.stations[n][0]===zone&&
+       (['wait','store'].includes(type(n))||n===shop.homes[actor]));
+    const others=Object.keys(shop.cars).filter(n=>n!==actor&&shop.cars[n]===zone&&
+       live.vehicles[n]?.online&&live.vehicles[n]?.owned&&live.vehicles[n]?.map_verified&&
+       (!['home'].includes(type(row.spec.target))||shop.homes[n]===row.spec.target)&&
+       (!row.spec.exit||type(row.spec.exit)!=='home'||shop.homes[n]===row.spec.exit));
+    const list=[];
+    if(!restricted&&queued){
+      list.push(['priority','调整优先级','优先级',[['100','高'],['0','中'],['-100','低']]]);
+      if(!row.urgent)list.push(['expedite','排队插队']);
+    }
+    if(!restricted&&(queued||row.state==='holding'||(row.state==='paused'&&!row.gate&&criteria.length))){
+      if(moving&&targets.length)list.push(['replace','替换目标','新目标',targets.map(n=>[n,n])]);
+      if((moving||queued&&row.kind==='transport')&&others.length)list.push(['reassign','转派','接续车辆',others.map(n=>[n,n])]);
+    }
+    const inApproach=row.kind==='transport'&&row.phases?.[0]==='approach';
+    if(!restricted&&row.leg===0&&!row.gate&&(inApproach||['move','return'].includes(row.kind))&&
+       (row.state==='awaiting_road'||row.state==='executing'&&criteria.length)){
+      if(urgent.length)list.push(['interpose','先办急单','后到急单',urgent.map(j=>[j.id,j.id])]);
+      if(live.vehicles[actor]?.soc<.89)list.push(['insert_charge','途中插充']);
+      list.push(['cancel_at_stop','停稳撤销']);
+    }
+    if(row.state==='standby')list.push(['finish_standby','结束待命']);
+    if(!row.finish_cycle&&row.spec.work?.repeats>1&&row.kind==='transport')list.push(['finish_cycle','本轮后结束']);
+    const feedback=document.createElement('p');
+    feedback.setAttribute('role','status');
+    feedback.id='cas-task-adjust-status';
+    if(!list.length){
+      feedback.textContent=row.rotation_id?'正在按核准顺序腾位，已发路径受保护。':
+        row.waiting_for?'保留原业务，等待插入任务完成。':
+        row.next_job||row.dependency&&!row.dependency.released_ns?'后单已绑定车端队列，请先核实前序。':
+        row.kind==='transport'?'取卸、带货和退出期间保护原授权。确认卸货、空载并清场后方可接续。':
+        '本段没有可改派的安全停点，请在下一个允许操作的阶段复核。';
+      panel.append(feedback);
+      el('detail').append(panel);
+      return;
+    }
+    const form=document.createElement('form');
+    function option(key,title,items){
+      const wrap=document.createElement('label');
+      const select=document.createElement('select');
+      select.id='cas-task-adjust-'+key;
+      wrap.append(title,select);form.append(wrap);
+      select.replaceChildren(...items.map(([key,text])=>new Option(text,key)));
+      return select;
+    }
+    const action=option('operation','操作',list);
+    const value=option('value','选择',[]);
+    const edge=option('cut','截停点',criteria.map(s=>[s.task_id,s.id]));
+    const ok=document.createElement('button');
+    ok.textContent='确认变更';
+    ok.type='submit';ok.className='primary';ok.id='cas-task-adjust-apply';
+    function switchOp(){
+      const [op,,title,items]=list.find(x=>x[0]===action.value);
+      value.parentNode.hidden=!items;
+      if(items){
+        value.parentNode.firstChild.nodeValue=title;
+        value.replaceChildren(...items.map(([key,text])=>new Option(text,key)));
+        if(op==='priority')value.value=String(row.priority);
+      }
+      const cut=row.state==='paused'&&['replace','reassign'].includes(op);
+      edge.parentNode.hidden=!cut;
+      feedback.textContent=cut?'先核实后段取消，再点继续驶至截停点。原车停稳后变更生效。':
+        ['insert_charge','interpose','cancel_at_stop'].includes(op)?'仅在核准空载停点变更。原任务与车端队列将保留核对记录。':
+        '按当前图版、任务修订和车端回证核实后执行。';
+      ok.disabled=false;
+    }
+    action.onchange=switchOp;switchOp();
+    form.append(ok);
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      if(busy||ok.disabled)return;
+      const op=action.value;
+      const current=live.tasks.find(j=>j.id===row.id);
+      if(liveError||!current||current.revision!==row.revision||row.map_id!==live.active_map_id){
+        feedback.textContent='状态或图版已变化，请关闭详情并重新查看。';return;
+      }
+      const data={operation:op,id:row.id,robot:row.vehicle,grant:row.grant,revision:row.revision,
+                  map_id:row.map_id,confirm:true};
+      if(op==='priority')data.priority=Number(value.value);
+      if(op==='replace')data.target=value.value;
+      if(op==='reassign')data.new_robot=value.value;
+      if(op==='interpose')data.urgent_id=value.value;
+      if(!edge.parentNode.hidden)data.task_id=edge.value;
+      if(!window.confirm('确认对 '+row.id+' 执行「'+action.selectedOptions[0].textContent+'」？'))return;
+      ok.disabled=busy=true;
+      try{
+        await get('/api/field/fleet/tasks',data);
+        notice(data.task_id?'已申请截停。确认暂停后请点继续，抵达截停点后变更生效。':'请求已登记，请核对车端反馈。');
+        el('detail-dialog').close();
+      }catch(error){feedback.textContent=error.message;ok.disabled=false;}
+      finally{busy=false;await refresh(true);}
+    };
+    panel.append(form,feedback);
+    el('detail').append(panel);
+  }
+
   function view(row) {
     const labels = [['编号', row.id], ['名称', row.taskName], ['状态', status(row, true)[1]],
       ['创建时间', row.created_at ? formatTime(row.created_at) : '—'], ['备注', row.desc]];
@@ -430,6 +550,10 @@
         ['是否循环', row.isCycle ? '是' : '否'], ['执行车辆', row.vehicle_id || row.robot || row.next_robot],
         ['最新反馈', row.detail || row.reason]);
     }
+    if(row.selection?.reason)labels.push(['选车依据',row.selection.reason]);
+    if(row.custody)labels.push(['实物归属',row.custody.holder||'待核实'],['托盘标签',row.custody.tag]);
+    if(row.bypassed_parking)labels.push(['清场后接续',row.successor+' · 未经过 '+row.bypassed_parking]);
+    if(row.from_clearance)labels.push(['前单清场点',row.from_clearance.station]);
     if(row.receipt)labels.push(['模拟人工回执',row.receipt.note],['确认时间',formatTime(row.receipt.at)]);
     if(row.spec?.work?.repeats>1)labels.push(['已完成轮次',(row.rounds_done||0)+' / '+row.spec.work.repeats]);
     const markup = '<dl class="cas-task-detail-data">' + labels.map(([label, value]) =>
@@ -441,6 +565,7 @@
       : live.profile==='rk'&&(row.submitted||row.spec)
       ? '<a class="button" href="/tasks/fleet?job='+encodeURIComponent(row.id)+'">查看授权与执行记录</a>' : '';
     el('detail').innerHTML = markup + chain + link;
+    changeControls(row);
     el('detail-dialog').showModal();
   }
 

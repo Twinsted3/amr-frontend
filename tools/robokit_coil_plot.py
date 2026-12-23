@@ -20,12 +20,15 @@ def plot(folder, output):
     stock = json.loads((folder / 'inventory.json').read_text(encoding='utf8'))
     pts = {p['instanceName']: p for p in data['advancedPointList']}
     xy = {n: (p['pos']['x'], p['pos']['y']) for n, p in pts.items()}
+    directions = {
+        (e['startPos']['instanceName'], e['endPos']['instanceName']) for e in data['advancedCurveList']
+    }
     fig = plt.figure(figsize=(17.6, 11), layout='constrained')
     grid = GridSpec(3, 2, figure=fig, height_ratios=[1.9, 1.25, 1.42])
     rows = [
-        (fig.add_subplot(grid[0, :]), (-93, 198, -66, 32), '全图  /  100 个固定车位    20 个暂停位    20 个充电位'),
+        (fig.add_subplot(grid[0, :]), (-93, 222, -66, 32), '全图  /  100 个固定车位    20 个暂停位    20 个充电位'),
         (fig.add_subplot(grid[1, :]), (-3, 93, 6, 30), '生产区  /  工位 24 个    双向通行    红色仅限核准穿越'),
-        (fig.add_subplot(grid[2, 0]), (-2, 15, 17, 28), '红框借道  /  蓝车仅服务 BP09、BP10 及原路退出'),
+        (fig.add_subplot(grid[2, 0]), (-2, 15, 15.5, 26.5), '红框借道  /  蓝车仅服务 BP09、BP10 及原路退出'),
         (fig.add_subplot(grid[2, 1]), (74, 92, 6.4, 18), '工位动作  /  前置调姿    低速倒入    取卸核验    正向退出'),
     ]
     for i, (ax, (left, right, bottom, top), title) in enumerate(rows):
@@ -41,8 +44,12 @@ def plot(folder, output):
         ax.set_axisbelow(True)
         for line in data['advancedCurveList']:
             a, b = [line[k]['instanceName'] for k in ('startPos', 'endPos')]
-            if a > b:
+            if a > b and (b, a) in directions:
                 continue
+            if i == 0 and (b, a) not in directions and (a, b) in [('GEB', 'GEC'), ('GWC', 'GWB')]:
+                ax.annotate(
+                    '', xy=xy[b], xytext=xy[a], arrowprops=dict(arrowstyle='->', lw=1.6, color=COLORS['G'])
+                )
             red = pts[a]['role'] == pts[b]['role'] == 'shared'
             tone = '#DA4D42' if red else COLORS[pts[a]['zone']]
             ax.plot(*zip(xy[a], xy[b]), color=tone, lw=(2.6 if red else 1.35), alpha=0.92, zorder=2)
@@ -79,24 +86,60 @@ def plot(folder, output):
                     text = (n + '  有货' if n in stock else n + '  空位') if i >= 2 else n
                     dx, dy = 0, shift * 12
                     if i == 1:
-                        candidates = [
-                            k
-                            for k, q in pts.items()
-                            if q['role'] == 'work' and 0 < x - xy[k][0] < 2.9 and abs(y - xy[k][1]) < 2.7
-                        ]
-                        dx, dy = (6 if candidates else -7), -shift * (17 + len(candidates) * 11)
-                        if n in ('BP09', 'BP10'):
-                            dx, dy = (-27, -15) if n == 'BP09' else (13, -15)
-                        if n in ('GP04', 'GP03', 'GP02'):
-                            dx, dy = ({'GP04': -15, 'GP03': 5, 'GP02': 16}[n], 15)
-                        if n in ('BP04', 'YP01'):
-                            dx, dy = (-3, 16) if n == 'BP04' else (14, 16)
-                        if n in ('BP01', 'BP02', 'BP03'):
-                            dx, dy = ({'BP01': -14, 'BP02': 8, 'BP03': -6}[n], 20 if n != 'BP03' else 14)
-                        if n == 'BP06':
-                            dx, dy = (5, -18)
-                        if n == 'BP10':
-                            dx, dy = (23, -11)
+                        # Keep names in two outside rows with leaders. The short
+                        # stubs face each other and have no label room in between.
+                        upper = n in (
+                            'BP06',
+                            'BP07',
+                            'BP08',
+                            'BP09',
+                            'BP10',
+                            'YP05',
+                            'YP06',
+                            'YP07',
+                            'YP08',
+                            'GP05',
+                            'GP06',
+                        )
+                        group_x = {
+                            'BP09': 5.1,
+                            'BP10': 9.0,
+                            'BP06': 13.1,
+                            'BP01': 6.9,
+                            'BP02': 10.9,
+                            'BP03': 14.9,
+                            'BP04': 18.9,
+                            'YP01': 23.0,
+                            'GP05': 68.0,
+                            'GP06': 64.0,
+                            'GP04': 62.9,
+                            'GP03': 67.0,
+                            'GP02': 71.1,
+                        }
+                        label_x = group_x.get(n, x)
+                        label_y = 27.5 if upper else 7.35
+                        ax.plot(
+                            [x, x, label_x],
+                            [y, y + 0.4 if upper else y - 0.4, label_y - 0.2 if upper else label_y + 0.2],
+                            color=tone,
+                            alpha=0.5,
+                            lw=0.7,
+                            ls='--',
+                            zorder=1,
+                        )
+                        ax.text(
+                            label_x,
+                            label_y,
+                            n,
+                            color=tone,
+                            fontsize=8.4,
+                            weight='bold',
+                            ha='center',
+                            va='center',
+                            bbox=dict(facecolor='#F5F8FC', alpha=1, pad=0.5, edgecolor='none'),
+                            zorder=6,
+                        )
+                        continue
                     if i == 2:
                         dx, dy = (-28, -16) if n == 'BP09' else (26, -16) if n == 'BP10' else (0, -17)
                     if i == 3:
@@ -127,10 +170,11 @@ def plot(folder, output):
             for x, y, c, label in [
                 (-43, -61, 'B', '蓝车库 40 位'),
                 (53, -55, 'Y', '黄车库 30 位'),
-                (150, -38, 'G', '绿车库 30 位'),
+                (171, -39, 'G', '绿车库 30 位'),
             ]:
                 ax.text(x, y, label, color=COLORS[c], fontsize=11, weight='bold', ha='center')
-            ax.text(115, 27, '■  固定车位     ○  暂停与让行     ＋  充电位', color='#45556B', fontsize=10)
+            ax.text(109, -9, '5 m 分向直道', color=COLORS['G'], ha='center', fontsize=9)
+            ax.text(129, 27, '■  固定车位     ○  暂停与让行     ＋  充电位', color='#45556B', fontsize=10)
         if i == 2:
             ax.annotate(
                 '借道 3.412 m',

@@ -197,6 +197,9 @@ class OrderOperations:
         )
         seg = j['segments'][idx]
         require(seg['id'] in self.roads().transit, '截停点不是普通站')
+        if self.cfg.get('zoning'):
+            require(states[idx]==1 and self.workshop_role(seg['id']) in ('stop','gate','wait'),
+                    '请在下一段尚未启动的同色核准停点截停，不能停在路口、共享段或工位入口')
         if change and change['operation'] == 'replace':
             self.path(seg['id'], change['after']['target'])
         self.save(
@@ -238,6 +241,8 @@ class OrderOperations:
                 'gate',
                 'windows',
                 'cleared_windows',
+                'advances',
+                'rearmost',
                 'crossing_ns',
                 'stopped_ns',
                 'reserve_soc',

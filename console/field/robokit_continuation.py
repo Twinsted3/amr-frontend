@@ -14,7 +14,7 @@ from field.robokit_evidence import (
     statuses,
 )
 from field.robokit_roads import CellMask
-from field.robokit_site import idle_queue, now
+from field.robokit_site import DelayedPush, idle_queue, now
 
 
 def sequence_ok(values):
@@ -197,7 +197,10 @@ class Continuations:
                 planned = dict(job, **plan)
                 metrics = self.projected(name, planned, legs, meters)
                 require(p['battery_level'] >= head['reserve_soc'] + metrics[2], '续排电量不足')
-                combined = CellMask.combine((areas[name], claim))
+                # Continuations keep the original envelope until a verified stop.
+                # A following vehicle might already have occupied a retired edge.
+                origin = self.route_area([head['legs'][head['leg']]]) if head.get('rearmost') else areas[name]
+                combined = CellMask.combine((areas[name], origin, claim))
                 require(not self.blocking(name, combined, areas), '续排道路或停靠位未获准')
                 proposal = self.bid(planned, name, meters, metrics, p['battery_level'], False)
                 self.price_quote(planned, legs, metrics, proposal, remaining=remaining)
@@ -292,12 +295,18 @@ class Continuations:
             and load_matches(fresh['fork'])
             and 2 in states
             and sequence_ok(after_cut(dep, states))
-            and all(check_route(sample, dep['segments'], states) for sample in (p, fresh, report))
             and (round(fresh['x'] * 2), round(fresh['y'] * 2)) in area
             and not self.stop.is_set()
             and not self.error,
             '前序执行、载荷或队列已变，禁止续排',
         )
+        if not all(check_route(sample, dep['segments'], states) for sample in (p, fresh, report)):
+            # A segment boundary can fall between the two 1110 replies. Wait for a
+            # new push, then re-run all guards under the same unsent grant.
+            with u.wire.sample_lock:
+                again = DelayedPush(u, u.wire.count)
+            again.args = ('前序执行切段，等待推送和 1110 一致',)
+            raise again
         dep.update(checked_ns=time.perf_counter_ns(), verified=states, push=fresh['create_on'])
         j['checked_ns'] = dep['checked_ns']
 

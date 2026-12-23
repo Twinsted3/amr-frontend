@@ -11,6 +11,9 @@ def validate_workshop(doc, policy):
         return
     require(isinstance(doc['coil'], dict) and doc['coil'].get('schema') == 1, '车间图缺少版本')
     if 'basis' in policy:
+        from field.robokit_lane import certified_lanes
+
+        certified_lanes(doc)
         require(doc['coil'] == policy['basis'], '坐标基准或共享路段限制发生变化')
         require(
             len(doc['advancedPointList']) == len(policy['stations'])
@@ -93,6 +96,63 @@ class WorkshopAccess:
                     if item['stage'] == 'dropoff':
                         inventory[item['station']] = item.get('tag')
         return inventory
+
+    def bind_stock(self, job, open_transports):
+        """Reserve a sequence of real pallet moves without counting them as receipts."""
+        if not self.cfg.get('zoning', {}).get('initial_stock'):
+            return
+        stock = self.workshop_stock()
+        spec = job['spec']
+        used = {}
+        unbound = set()
+        for previous in open_transports:
+            if 'stock_moves' not in previous:
+                unbound.update(previous['goals'])
+                continue
+            for src, dst, tag in previous['stock_moves']:
+                stock.pop(src, None)
+                stock[dst] = tag
+                used[src] = used[dst] = previous['id']
+        changes = []
+        parents = set()
+        exchange = spec.get('handover')
+        moves = [(spec['pickup'], spec['target'])]
+        if exchange:
+            moves = [(spec['pickup'], exchange['station']), (exchange['station'], spec['target'])]
+        for extra in spec.get('additional', []):
+            moves.append((extra['pickup'], extra['target']))
+        repeats = spec.get('work', {}).get('repeats', 1)
+        # No pallet is spontaneously re-created for the next cycle.
+        for _ in range(repeats):
+            for src, dst in moves:
+                require(src not in unbound and dst not in unbound, '旧单尚未核清工位，不可提前占用')
+                require(stock.get(src), f'{src} 没有可用货物，可能已被前单预定')
+                require(dst not in stock, f'{dst} 现有货物或已被前单预定')
+                if exchange:
+                    require(stock[src] == exchange['rfid'], '交接标签与可用托盘不符')
+                parents.update(used[n] for n in (src, dst) if n in used)
+                tag = stock.pop(src)
+                stock[dst] = tag
+                changes.append([src, dst, tag])
+        job.update(stock_moves=changes, stock_after=sorted(parents))
+
+    def stock_available(self, j, active):
+        if not j.get('stock_moves'):
+            return True
+        parents = sorted(set(j['stock_after']) & active)
+        if parents:
+            self.waiting[j['id']] = '等待前单实物清场 ' + ','.join(parents)
+            return False
+        inventory = self.workshop_stock()
+        index = j.get('rounds_done', 0) * (1 + len(j['spec'].get('additional', [])))
+        if j.get('exchange', {}).get('released_ns'):
+            index = 1
+        for src, dst, tag in j['stock_moves'][index:]:
+            if inventory.get(src) != tag or dst in inventory:
+                self.waiting[j['id']] = f'核实 {src}→{dst} 的实物和前单结果，不改配托盘'
+                return False
+            inventory[dst] = inventory.pop(src)
+        return True
 
     def workshop_role(self, node):
         return self.cfg['zoning']['stations'][node][1]
@@ -192,4 +252,14 @@ class WorkshopAccess:
                     '授权路线不属于本车颜色或车位',
                 )
                 if {a, b} == {'BRED', 'BBR'}:
-                    require(set(policy['red']).intersection(work), '无对应蓝色支路作业，不得借道')
+                    prior = j.get('from_clearance', {})
+                    leaving = (
+                        a == 'BBR'
+                        and prior.get('bay') in policy['red']
+                        and prior.get('vehicle') == name
+                        and prior.get('station') == j.get('start')
+                        and prior.get('map_id') == j.get('map_id')
+                        and prior.get('verified_ns')
+                        and prior.get('grant')
+                    )
+                    require(set(policy['red']).intersection(work) or leaving, '无对应蓝色支路作业，不得借道')

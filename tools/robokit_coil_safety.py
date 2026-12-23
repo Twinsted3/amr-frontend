@@ -154,6 +154,17 @@ def replay(series, issues):
             poses[n] = pos
             cells[cell].add(n)
             changed.add(n)
+        # Following may be safe precisely because separation exceeds the
+        # collision grid radius. Keep those samples in the spacing report.
+        travelling = sorted(n for n in moving if poses[n][3] > 0.01)
+        for pos, n in enumerate(travelling):
+            for m in travelling[pos + 1 :]:
+                p, q = poses[n], poses[m]
+                if math.hypot(q[0] - p[0], q[1] - p[1]) <= 12:
+                    continue
+                result = spacing(p, q)
+                if result and result[0] == 'follow':
+                    note(*result, n, m, t)
         for n in sorted(changed):
             p = poses[n]
             x, y = p[:2]

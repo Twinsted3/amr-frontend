@@ -15,6 +15,9 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     const op=[], moving=empty.includes(j.kind), assigned=j.vehicle||j.spec.robot;
     const cars=Object.values(getState().vehicles).filter(c=>!assigned||c.id===assigned);
     const allows=f=>cars.some(c=>c.features?.includes(f));
+    if(j.rotation_id)return j.state==='executing'?['pause']:j.state==='paused'?['resume']:[];
+    if(j.waiting_for)return ['cancel'];
+    if(j.dependency&&!j.dependency.released_ns)return [];
     const canChange=!j.cut&&!j.gate&&!j.clearance&&!j.energy&&!j.exchange&&!j.yield_order;
     if(j.state==='holding')op.push('cancel');
     if(getState().workshop && ['executing','awaiting_road'].includes(j.state) && j.leg===0 &&

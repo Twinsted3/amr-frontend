@@ -1,6 +1,7 @@
 """Targeted contract tests for isolated map admission, real route continuation, and CAS CSV ingress."""
 import copy
 import json
+import os
 import unittest
 from pathlib import Path
 import sys
@@ -10,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from robokit_coil import pair_map, Workshop, SOURCE
 from robokit_local import configuration
+
+if os.environ.get('AMR_COIL_INPUT'):
+    SOURCE = Path(os.environ['AMR_COIL_INPUT'])
 from field.robokit_continuation import sequence_ok
 from field.robokit_intake import parse_row
 from field.robokit_site import configuration as checked
@@ -139,6 +143,141 @@ class WorkshopTests(unittest.TestCase):
                 validate_workshop(bad, self.plan)
         with self.assertRaises(ValueError):
             validate_workshop(doc, None)
+
+    def test_turn_at_actual_mouth_and_no_ad_hoc_lane(self):
+        from field.robokit_lane import certified_lanes, corridor
+
+        doc = self.shop.document()
+        for k, pt in self.shop.points.items():
+            if pt['role'] == 'work':
+                turn = pt['workcell']['ingress'][0]
+                self.assertTrue(turn.startswith(k[0] + 'T'))
+                self.assertEqual(self.shop.points[turn]['role'], 'turn')
+        lanes = certified_lanes(doc)
+        east, west = self.shop.lanes['paths']
+        occupied = []
+        for path in (east, west):
+            cells = set()
+            for a, b in zip(path, path[1:]):
+                self.assertIn((a, b), lanes)
+                self.assertNotIn(b + '-' + a, self.plan['directions'])
+                cells.update(corridor(self.shop.pos(a), self.shop.pos(b)))
+            occupied.append(cells)
+        self.assertTrue(occupied[0].isdisjoint(occupied[1]))
+        for key in ('recognition', 'heading', 'track', 'width', 'reverse', 'overlap'):
+            bad = copy.deepcopy(doc)
+            p = {s['instanceName']: s for s in bad['advancedPointList']}
+            if key == 'recognition':
+                p['GP01']['workcell']['recognition'] = False
+            if key == 'heading':
+                p['BT01']['dir'] = 0
+            if key == 'track':
+                bad['advancedCurveList'][0]['controlPos1']['x'] += 0.3
+            if key == 'width':
+                bad['coil']['lanes']['width'] = 6
+            if key == 'reverse':
+                bad['advancedCurveList'][0]['property'][0]['int32Value'] = 1
+            if key == 'overlap':
+                p['GWC']['pos']['y'] -= 1
+            with self.assertRaises(ValueError, msg=key):
+                validate_workshop(bad, self.plan)
+
+    def test_projection_and_stock(self):
+        w = WorkshopAccess()
+        stock = dict(self.plan['initial_stock'])
+        w.cfg = dict(zoning=self.plan)
+        w.workshop_stock = lambda: dict(stock)
+        w.waiting = {}
+        first = dict(id='first', spec=dict(pickup='BP01', target='BP02'))
+        second = dict(id='second', spec=dict(pickup='BP02', target='BP01'))
+        w.bind_stock(first, [])
+        with self.assertRaises(ValueError):
+            w.bind_stock(dict(first, id='other'), [first])
+        w.bind_stock(second, [first])
+        self.assertEqual(second['stock_after'], ['first'])
+        self.assertFalse(w.stock_available(second, {'first'}))
+        self.assertFalse(w.stock_available(second, set()))
+        stock['BP02'] = stock.pop('BP01')
+        self.assertTrue(w.stock_available(second, set()))
+        stock['BP02'] += 1
+        self.assertFalse(w.stock_available(second, set()))
+
+    def test_position_release_is_bound_to_one_report(self):
+        from common.maps import parse_map
+        from field.robokit_roads import Roads
+        from field.robokit_fleet import sweep
+
+        doc = self.shop.document()
+        roads = Roads(parse_map(doc), doc, sweep)
+        path = ['A1', 'BS001', 'BS002', 'BS003', 'BS004']
+        edges = list(zip(path, path[1:]))
+        segs = [dict(source_id=a, id=b, task_id=str(i)) for i, (a, b) in enumerate(edges)]
+        j = dict(
+            kind='move',
+            legs=[edges],
+            goals=[path[-1]],
+            leg=0,
+            segments=segs,
+            vehicle='V1',
+            start='A1',
+            map_id=2,
+            grant='g',
+            state='executing',
+            progress=[4, 4, 4, 2],
+        )
+        entire = roads.held(j)
+        j['rearmost'] = dict(
+            count=2,
+            last='1',
+            buffer='2',
+            active='3',
+            ns=1,
+            push='ok',
+            map_id=2,
+            grant='g',
+            vehicle='V1',
+            leg=0,
+        )
+        self.assertLess(len(roads.held(j)), len(entire))
+        for change in (dict(grant='x'), dict(count=3), dict(last='0'), dict(buffer='3'), dict(vehicle='V2')):
+            with self.assertRaises(ValueError):
+                roads.held(dict(j, rearmost=dict(j['rearmost'], **change)))
+        with self.assertRaises(ValueError):
+            roads.held(dict(j, progress=[4, 4, 2, 1]))
+
+    def test_compact_straight_and_persistence(self):
+        from sim.robokit_controller import CompactMaps, trajectory
+
+        u = Controller(1, 2, 1.8)
+        u.zone = 'B'
+        u.maps = CompactMaps()
+        doc = self.shop.document()
+        e = doc['advancedCurveList'][0]
+        self.assertEqual(trajectory(e, linear=True), [trajectory(e)[-1]])
+        bad = copy.deepcopy(e)
+        bad['controlPos1']['x'] += 0.1
+        self.assertEqual(trajectory(bad, linear=True), trajectory(bad))
+        with tempfile.TemporaryDirectory() as directory:
+            u.restore(directory, False)
+            u.checkpoint(True)
+            u.maps['coil106'] = doc
+            u.load_map('coil106')
+            u.checkpoint(True)
+            u.checkpoint(True)
+            self.assertEqual(len(list(Path(directory).glob('*.maps'))), 1)
+            peer = Controller(1, 2, 1.8)
+            peer.zone = 'B'
+            peer.maps = CompactMaps()
+            peer.restore(directory, False)
+            self.assertEqual(peer.maps['coil106'], doc)
+            self.assertEqual(peer.identity['current_map_md5'], u.identity['current_map_md5'])
+            self.assertNotIn(('GEB', 'GEA'), peer.edges)
+            peer.station = 'GEB'
+            peer.x, peer.y = peer.points['GEB']
+            peer.reloc_status = 1
+            peer.zone = 'G'
+            self.assertNotEqual(peer.enqueue([dict(source_id='GEB', id='GEA', task_id='r')])['ret_code'], 0)
+            self.assertFalse(peer.queue)
 
     def test_turn_calibration(self):
         altered = Workshop(SOURCE, {'BP01': 4.2})

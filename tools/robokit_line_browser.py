@@ -145,6 +145,7 @@ def cycle_and_restock(t, app):
     try:
         page.goto(t.url + "/tasks")
         page.locator("#cas-task-new").click()
+        page.locator("#cas-task-path-form[aria-busy=false]").wait_for()
         page.locator("[name=taskType]").select_option("transport")
         page.locator("[name=pathName]").fill("stock-cycle")
         for k, v in (
@@ -219,6 +220,7 @@ def check_in(t, app):
         for kind in ("inspection", "maintenance"):
             name = "line-" + kind
             page.locator("#cas-task-new").click()
+            page.locator("#cas-task-path-form[aria-busy=false]").wait_for()
             page.locator("[name=taskType]").select_option(kind)
             page.locator("[name=pathName]").fill(name)
             page.locator("[name=endStation]").select_option("A1")

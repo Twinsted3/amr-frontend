@@ -52,6 +52,7 @@ class OrderIntake:
             require(1 <= len(rows) <= 100, '文件须有 1–100 行业务数据')
             counts = Counter(row[0].strip() for _, row in rows)
             results = []
+            prepared = []
             for line, cells in rows:
                 key = cells[0].strip()
                 row = dict(line=line, id=key, status='invalid', fields=(cells + [''] * 5)[:5])
@@ -59,7 +60,7 @@ class OrderIntake:
                     order = parse_row(cells)
                     require(counts[key] == 1, '文件内编号重复，请保留唯一一行')
                     existing = self.db.execute('SELECT 1 FROM rk_jobs WHERE id=?', (key,)).fetchone()
-                    self.submit([order], self.mid, 0, preview=True)
+                    self.submit([order], self.mid, 0, preview=True, prepared=prepared)
                     row.update(
                         order=order,
                         status='existing' if existing else 'ready',
