@@ -7,13 +7,90 @@ from field.robokit_orders import EMPTY
 
 
 class Following:
+
+    def single_return(self, j):
+        """A single idle relocation is not an interdependent cycle plan.
+
+        Only its original empty, acknowledged route from a common bay
+        directly to the owner's home may retire certified, ordinary edges.
+        """
+        token = j.get('yield_order')
+        case = getattr(self, 'cases', {}).get(token, {})
+        name = j.get('vehicle')
+        if (
+            not self.lab
+            or not token
+            or not name
+            or j.get('kind') != 'move'
+            or j.get('state') != 'executing'
+            or j.get('leg') != 0
+            or j.get('start') not in self.cfg.get('yield_stations', ())
+            or not j.get('grant')
+            or not j.get('segments')
+            or not j.get('wire_sends')
+            or j.get('map_id') != self.mid
+            or case.get('map_id') != self.mid
+            or case.get('id') != token
+            or case.get('kind') != 'idle_release'
+            or case.get('phase') != 'rotating'
+            or case.get('current_blocker') != name
+            or case.get('members') != [name]
+            or case.get('jobs') != {name: j['id']}
+            or case.get('sequence') != [j['id']]
+            or case.get('yield_job') != j['id']
+            or case.get('yield_jobs') != [j['id']]
+            or case.get('specs', {}).get(j['id']) != j.get('spec')
+            or len(case.get('plan', ())) != 1
+            or len(j.get('legs', ())) != 1
+            or any(
+                j.get(k)
+                for k in (
+                    'gate',
+                    'gate_detour',
+                    'rotation_id',
+                    'windows',
+                    'retired',
+                    'cancel',
+                    'dependency',
+                    'next_job',
+                    'cut',
+                    'change',
+                    'interruption',
+                    'exchange',
+                )
+            )
+        ):
+            return False
+        home = self.cfg['zoning']['homes'].get(name)
+        plan = case['plan'][0]
+        sent = j['wire_sends'][-1]
+        route = [tuple(e) for e in j['legs'][0]]
+        return bool(
+            home
+            and home == j['spec'].get('target') == plan.get('target')
+            and j.get('goals') == [home]
+            and name == j['spec'].get('robot') == plan.get('vehicle')
+            and plan.get('start') == j['start']
+            and route
+            and route[0][0] == j['start']
+            and route[-1][1] == home
+            and route == [tuple(e) for e in plan.get('edges', ())]
+            and route == [(s['source_id'], s['id']) for s in j['segments']]
+            and not any(s.get('operation') for s in j['segments'])
+            and sent.get('leg') == 0
+            and sent.get('grant') == j['grant']
+            and sent.get('vehicle') == name
+            and sent.get('task_id') == j['segments'][0]['task_id']
+            and sent.get('reply_ns')
+        )
+
     def retire_driven(self, j, u, p, states):
         if (
             not self.cfg.get('zoning')
             or j['kind'] not in (*EMPTY, 'transport')
             or len(j['segments']) < 3
             or j.get('dependency')
-            or j.get('yield_order')
+            or (j.get('yield_order') and (not self.single_return(j) or not load_matches(p.get('fork'))))
             or j.get('windows')
             or j.get('cut')
             or j.get('exchange')
@@ -85,6 +162,8 @@ class Following:
             push=p['create_on'],
             ns=stamp,
         )
+        if j.get('yield_order'):
+            j['rearmost'].update(vacancy=j['yield_order'], fork_kg=p['fork']['fork_pressure_actual'])
         j.setdefault('road_releases', []).append(dict(j['rearmost']))
 
     @staticmethod
@@ -385,13 +464,14 @@ class Following:
             return mask
 
     def inbound_bay_leg(self, j):
-        """Extend the normal two-edge preference by one acknowledged approach edge."""
+        """Verify a longer final approach before estimating the remaining crossing time."""
         tx = (j.get('wire_sends') or [{}])[-1]
         segments = j.get('segments') or []
         states = j.get('progress') or []
         return bool(
             len(states) == len(segments)
-            and 2 in states[-3:]
+            and 2 in states
+            and states == [4] * states.index(2) + [2] + [1] * (len(states) - 1 - states.index(2))
             and j.get('map_id') == self.mid
             and j.get('grant')
             and j.get('vehicle') == tx.get('vehicle')
@@ -428,7 +508,7 @@ class Following:
                 or j['kind'] != 'move'
                 or j['state'] != 'executing'
                 or j['goals'][-1] != target
-                or 2 not in states[-3:]
+                or 2 not in states
                 or (2 not in states[-2:] and not self.inbound_bay_leg(j))
             ):
                 continue
@@ -436,6 +516,37 @@ class Following:
             if mask and not self.blocking(n, mask, areas):
                 exits[n] = mask
         return exits
+
+    def ready_exit_user(self, blockers, areas):
+        """A holder already on the exit can go first if it can actually clear it.
+
+        Do not wait for another stopped truck that would itself have to wait.
+        This only changes the order among applicants. It never issues a permit.
+        """
+        for name in blockers:
+            row = self.pending_release.get(name)
+            if (
+                not row
+                or row.get('state') != 'holding'
+                or row['kind'] != 'move'
+                or row.get('map_id') != self.mid
+                or row.get('vehicle') != name
+                or row.get('gate_receipt', {}).get('run') != self.run_id
+                or row['spec']['target'] not in self.cfg.get('yield_stations', ())
+                or not self.ordinary_stop(row)
+            ):
+                continue
+            try:
+                _, path, _ = self.path(row['gate'], row['spec']['target'])
+            except ValueError:
+                continue
+            exit_area = self.bay_exit(row)
+            if (
+                exit_area
+                and not self.blocking(name, path, areas)
+                and not self.blocking(name, exit_area, areas)
+            ):
+                return name
 
     def contested_bays(self, queue):
         if not self.lab or not self.cfg.get('zoning'):

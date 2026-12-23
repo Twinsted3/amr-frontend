@@ -292,6 +292,16 @@ class Traffic:
                 for step in item['plan']:
                     for a, b in step['edges']:
                         area.update(self.roads().cells(a, b))
+                # Only the single vehicle's already certified, driven
+                # prefix may leave its reservation. Every multi-truck plan
+                # keeps its complete mask until the case is resolved.
+                row = open_by_id[active]
+                receipt = row.get('rearmost') or {}
+                if (item.get('kind') == 'idle_release' and receipt.get('vacancy') == item['id']
+                        and self.single_return(row)):
+                    kept = self.roads().held(row)
+                    require(kept and kept.issubset(area), '回库尾部占用不在原腾位范围内')
+                    area = kept
                 self.reservations[item['id']] = area
                 for n in item['members']:
                     self.cycle_next[n] = active
@@ -547,6 +557,12 @@ class Traffic:
             blockers = self.blocking(name,claim,areas)
             if owner not in blockers:
                 continue
+            # The parked vehicle and this stopped applicant are already
+            # known. Record that conflict now, even if the rest of the
+            # approach has not cleared. Only a verified aisle may dispatch.
+            risk = self.gate_idle_risk(j,[owner],legs[0],idle)
+            if risk and len(blockers)>1:
+                risk.setdefault('approach_blockers',blockers)
             if len(blockers) > 1:
                 # A verified neighbour can block the *requester's* aisle while
                 # leaving the idle bay user's way home completely available.
@@ -557,9 +573,6 @@ class Traffic:
                     continue
                 if not all(self.verified_aisle_neighbour(n,areas) for n in blockers if n != owner):
                     continue
-            risk = self.gate_idle_risk(j,[owner],legs[0],idle)
-            if risk and len(blockers)>1:
-                risk.setdefault('approach_blockers',blockers)
             if risk and not self.withdraw_gate(j,risk,areas,idle):
                 approved[name]=dict(job=j['id'],blockers=[owner],gate_risk=risk)
                 selected.add(target)

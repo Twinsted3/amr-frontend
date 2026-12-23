@@ -334,6 +334,21 @@ class Roads:
                             and (round(xy[0]*2),round(xy[1]*2)) in remaining
                             and all(math.dist(xy,self.stations[node])>=6.25 and remaining.isdisjoint(self.stop_cells(node))
                                     for node in protected), '转向点或借道未核实车尾已离开')
+            if job.get('yield_order'):
+                # A cycle plan cannot borrow the certificate from a
+                # one-truck idle relocation. Both positions must remain
+                # inside the original unretired envelope on restoration.
+                points = (receipt.get('position'),receipt.get('pushed_pose'))
+                retained=CellMask.combine(self.cells(a,b) for a,b in path[n:])
+                require(
+                    receipt.get('vacancy') == job['yield_order'] and job['kind']=='move'
+                    and job['leg']==0 and len(legs)==1 and not protected
+                    and type(receipt.get('fork_kg')) in (int,float) and receipt['fork_kg']==0
+                    and not any(q.get('operation') for q in segments)
+                    and all(isinstance(pt,(list,tuple)) and len(pt)==2
+                            and all(type(v) in (float,int) and math.isfinite(v) for v in pt)
+                            and (round(pt[0]*2),round(pt[1]*2)) in retained for pt in points)
+                    and math.dist(*points)<=0.4, '单车腾位后方清场凭证不一致')
             path=path[n:]
         # The cache is local to an immutable map and closure revision.
         # Always check the active task, continuity and targets above before using it.

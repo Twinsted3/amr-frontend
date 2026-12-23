@@ -1856,8 +1856,11 @@ class RoboKitFleet(
                 if exit_area:
                     blocked_exit = self.blocking(name,exit_area,areas)
                     if not blocked_exit:
+                        if any(not mask.isdisjoint(exit_area) for mask in imminent.values()):
+                            self.waiting[j['id']] = '同站有后车，先让已进站的车通过共同出口'
+                            continue
                         turnover = exit_area
-                    elif set(blocked_exit) <= crossing:
+                    elif set(blocked_exit) <= crossing or self.ready_exit_user(blocked_exit,areas):
                         self.waiting[j['id']] = '同站有后车，先让在途车辆通过出口 '+','.join(blocked_exit)
                         continue
             withdrawal = None
