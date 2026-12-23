@@ -16,6 +16,55 @@ from robokit_coil_safety import spacing, separation
 
 class WorkshopStrategy(unittest.TestCase):
 
+    def test_return_buffer_needs_an_independent_completion_before_early_release(self):
+        from robokit_coil_timeline import return_clearance
+
+        proof = dict(
+            vacancy='c',
+            vehicle='V1',
+            map_id=2,
+            grant='g',
+            leg=0,
+            last='x',
+            buffer='y',
+            active='z',
+            count=1,
+            ns=55,
+            push='now',
+            fork_kg=0.0,
+        )
+        edges = [['P', 'Q'], ['Q', 'R'], ['R', 'H']]
+        steps = [dict(source_id=a, id=b, task_id=k) for (a, b), k in zip(edges, 'xyz')]
+        case = dict(
+            id='c',
+            kind='idle_release',
+            yield_job='release',
+            members=['V1'],
+            current_blocker='V1',
+            plan=[dict(edges=edges)],
+            map_id=2,
+        )
+        order = dict(yield_order='c', vehicle='V1', grant='g', map_id=2, segments=steps)
+        batch = dict(grant='g', leg=0, vehicle='V1', ack=10, captured_moves=True, ids=list('xyz'))
+
+        def check(modified, terminal):
+            errors = []
+            result = return_clearance(
+                dict(cases=[case], jobs=[dict(id='release', batches=[batch])]),
+                {'release': dict(order, road_releases=[modified])},
+                terminal,
+                errors,
+            )
+            return len(result), len(errors)
+
+        times = {'x': 25, 'y': 50, 'z': 90}
+        self.assertEqual(check(proof, times), (1, 0))
+        for change in (dict(fork_kg=8), dict(count=2), dict(ns=49), dict(active='x'), dict(grant='stale')):
+            self.assertEqual(check(dict(proof, **change), times), (0, 1))
+        self.assertEqual(check(proof, {'x': 20, 'z': 90}), (0, 1))
+        case['kind'] = 'rotation'
+        self.assertEqual(check(proof, times), (0, 1))
+
     def test_alignment_keeps_repeated_unknowns_and_clock_regression_separate(self):
         from robokit_coil_timeline import alignment
 

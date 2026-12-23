@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from robokit_coil_audit import audit, read, records, stats, duration
 from robokit_coil_safety import audit as geometry
-from robokit_coil_timeline import alignment, control_timeline
+from robokit_coil_timeline import alignment, control_timeline, return_clearance
 
 
 def save(name, value):
@@ -597,6 +597,8 @@ def review(root, folder):
     dones = Counter()
     counts = Counter()
     checks = []
+    releases = return_clearance(raw,jobs,terminal,checks)
+    save(folder / 'vacancy-clearance.json', releases)
     for row in raw['jobs']:
         k = row['id']
         j = jobs[k]
@@ -856,6 +858,8 @@ def review(root, folder):
         late_with_dependency=[r['id'] for r in relevant if r['dependencies']],
         paired_exits=pairs,
         alignment=gaps['summary'],
+        vacancy_releases=len(releases),
+        returns_with_releases=len({x['job'] for x in releases}),
         conflict_stages=stages,
         natural_episodes=len(episodes['natural']),
         recorded=Counter(c['kind'] for c in episodes['recorded']),

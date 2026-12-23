@@ -75,6 +75,77 @@ def parked_before(job, command, terminal):
         return job['vehicle'], job['map_id'], goals[-1], stamp
 
 
+def return_clearance(raw, jobs, terminal, issues):
+    """Cross-check every claimed early idle return release against physical segment completions."""
+    cases = {case['id']: case for case in raw['cases']}
+    orders = {r['id']: r for r in raw['jobs']}
+    observations = []
+    for key, job in jobs.items():
+        token = job.get('yield_order')
+        releases = job.get('road_releases', ())
+        if not token or not releases:
+            continue
+        case = cases.get(token, {})
+        owner = job.get('vehicle')
+        records = orders[key]['batches']
+        wire = next(
+            (b for b in records if b['vehicle'] == owner and b['grant'] == job['grant'] and b['leg'] == 0), {}
+        )
+        ids = wire.get('ids', [])
+        previous = 0
+        if (
+            case.get('kind') != 'idle_release'
+            or case.get('yield_job') != key
+            or case.get('members') != [owner]
+            or case.get('current_blocker') != owner
+            or not ids
+            or not wire.get('captured_moves')
+            or not wire.get('ack')
+            or ids != [s['task_id'] for s in job.get('segments', ())]
+            or len(case.get('plan', ())) != 1
+            or case['plan'][0].get('edges') != [[s['source_id'], s['id']] for s in job['segments']]
+        ):
+            issues.append([key, '提前释放仅适用于独立、同号、完整回证的单车回库'])
+            continue
+        for proof in releases:
+            n = proof.get('count')
+            if not (
+                type(n) is int
+                and previous < n < len(ids) - 1
+                and proof.get('vacancy') == token
+                and proof.get('grant') == wire['grant']
+                and proof.get('map_id') == job['map_id'] == case['map_id']
+                and proof.get('vehicle') == owner
+                and proof.get('leg') == 0
+                and proof.get('last') == ids[n - 1]
+                and proof.get('buffer') == ids[n]
+                and proof.get('active') in ids[n + 1 :]
+                and not proof.get('reserved_boundary')
+                and proof.get('push')
+                and type(proof.get('fork_kg')) in (int, float)
+                and proof['fork_kg'] == 0
+                and proof.get('ns')
+                and wire['ack'] <= proof['ns']
+                and all(terminal.get(step) and terminal[step] <= proof['ns'] for step in ids[: n + 1])
+            ):
+                issues.append([key, n, '腾位提前释放缺少同车、空载、连续终态或缓冲段完成证据'])
+                continue
+            previous = n
+            observations.append(
+                dict(
+                    job=key,
+                    vehicle=owner,
+                    case=token,
+                    retired=n,
+                    buffered=ids[n],
+                    buffer_done_ns=terminal[ids[n]],
+                    verified_ns=proof['ns'],
+                    return_arrived_ns=terminal.get(ids[-1]),
+                )
+            )
+    return observations
+
+
 def control_timeline(raw, jobs, terminal, begin):
     """Link the exact effective wire output to motion, stops and completion.
 
