@@ -1121,6 +1121,80 @@ class WorkshopTests(unittest.TestCase):
         self.assertTrue(s.blocking('V73', s.roads().stop_cells('GEXT'), settled))
         self.assertEqual(first['plan'][0]['edges'], proof['edges'])
 
+    def test_secondary_advance_must_leave_adjacent_queue_a_return_window(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        stops = [k for k, (_, r) in self.plan['stations'].items() if r == 'stop']
+        s.cfg = dict(zoning=self.plan, holding_stations=stops, yield_stations=['BW06'])
+        s.barrier_cells, s.reservations, s.controls = set(), {}, dict(zones={})
+        lead = dict(
+            kind='move', vehicle='V12', state='executing', goals=['BS002', 'BW06'], spec=dict(target='BW06')
+        )
+        waiter = dict(
+            kind='move',
+            vehicle='V13',
+            state='holding',
+            leg=0,
+            start='A13',
+            gate='BS103',
+            goals=['BS103'],
+            spec=dict(target='BW06'),
+        )
+        s.pending_release = {'V12': lead}
+        areas = {'V12': s.route('BS002', ['BW06'])[1], 'V13': s.roads().stop_cells('BS103')}
+        edges = s.route('BS103', ['BW06'])[0][0]
+        old = s.roads().approach(edges, s.safe_approach_stops(waiter, ['V12'], stops), areas, 'V13')
+        self.assertIsNotNone(old)
+        self.assertFalse(old[1].isdisjoint(s.route('BW06', ['A12'])[1]))
+        self.assertIsNone(s.next_clear_window(waiter, edges, areas, ['V12'], {'V12'}))
+        s.pending_release = {'V12': dict(lead, spec=dict(target='A12'), goals=['A12'], yield_order='turn')}
+        self.assertIsNotNone(s.next_clear_window(waiter, edges, areas, ['V12'], {'V12'}))
+
+    def test_only_free_imminent_returns_have_precedence_over_gate(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan, yield_stations=['GW05', 'GW06'])
+        s.barrier_cells, s.reservations, s.controls, s.cycle_next = set(), {}, dict(zones={}), {}
+        s.supports = lambda *args: True
+        s.performance = {'V84': {}}
+        lead = dict(
+            vehicle='V84',
+            kind='move',
+            state='executing',
+            spec=dict(target='GW05'),
+            goals=['GW05'],
+            progress=[4, 4, 2, 1],
+            selection=dict(chosen=dict(predicted_soc=0.76)),
+        )
+        wait = dict(kind='move', spec=dict(target='GW05'), state='holding')
+        areas = {'V85': s.roads().stop_cells('GS105'), 'V94': s.roads().stop_cells('GS201')}
+        prior = s.imminent_returns([lead, wait], [wait], areas)
+        self.assertIn('V84', prior)
+        self.assertFalse(prior['V84'].isdisjoint(s.route('GS201', ['GW06'])[1]))
+        self.assertFalse(s.imminent_returns([lead], [], areas))
+        self.assertFalse(s.imminent_returns([lead], [wait], dict(areas, V82=s.roads().stop_cells('GS102'))))
+        for delta in (
+            dict(progress=[4, 2, 1, 1]),
+            dict(state='paused'),
+            dict(kind='standby'),
+            dict(selection={}),
+            dict(goals=['GS101']),
+            dict(rotation_id='r'),
+        ):
+            self.assertFalse(s.imminent_returns([dict(lead, **delta)], [wait], areas), delta)
+
     def test_projection_and_stock(self):
         w = WorkshopAccess()
         stock = dict(self.plan['initial_stock'])

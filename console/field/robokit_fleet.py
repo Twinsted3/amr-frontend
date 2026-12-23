@@ -1812,7 +1812,9 @@ class RoboKitFleet(
         active = {j['grant'] for j in jobs if j['state']=='holding'}
         self.gate_conflicts = {k:v for k,v in getattr(self,'gate_conflicts',{}).items() if k[0] in active}
         moving={x['vehicle'] for x in jobs if x.get('vehicle') and x['state']=='executing'}
-        for j in self.gate_queue(jobs):
+        queue_at_stop = self.gate_queue(jobs)
+        imminent = self.imminent_returns(jobs, queue_at_stop, areas)
+        for j in queue_at_stop:
             if self.ordinary_stop(j) and j.get('gate_receipt',{}).get('run') != self.run_id:
                 continue
             name = j['vehicle']
@@ -1835,6 +1837,11 @@ class RoboKitFleet(
                 legs, claim, cost = self.route(j['gate'], [target])
             blockers = self.blocking(name, claim, areas)
             advance=None if j.get('rotation_id') else self.next_clear_window(j,legs[0],areas,blockers,moving)
+            if not blockers and not plan and not j.get('rotation_id') and j['kind']=='move':
+                closing = [n for n,mask in imminent.items() if not mask.isdisjoint(claim)]
+                if closing:
+                    self.waiting[j['id']] = '已停在 '+j['gate']+'，先保留临近到站车的可用出口 '+','.join(closing)
+                    continue
             withdrawal = None
             if blockers and not advance:
                 risk = self.gate_idle_risk(j, blockers, legs[0], idle or {})
@@ -2092,6 +2099,16 @@ class RoboKitFleet(
         self.admit_sections(jobs,areas,waits)
         self.pending_release = {j['vehicle']:j for j in jobs if j.get('vehicle')}
         departures = self.prepare_gate_vacancies(jobs,idle,areas)
+        if departures:
+            # The bay occupants have stopped and real waiting jobs need their
+            # exits. Dispatch these committed requests first. Resample before
+            # admitting unrelated traffic that might cross the exit.
+            self.flush_conflicts()
+            self.energy_booking, self.material_holds, self.latest_obstructions = {}, {}, {}
+            self.busy_heads = {}
+            self.admit_new_yields(departures, set(), [], initialize=True)
+            self.arrival.set()
+            return
         self.admit_gates(jobs, areas, waits, idle)
         moving = {
             j['vehicle']
@@ -2111,7 +2128,7 @@ class RoboKitFleet(
             and self.supports('automatic_charge')
             and self.plan_energy(idle, areas, pending)
         ):
-            pending = [j for j in self.open_jobs() if j['state'] == 'queued' and j['id'] not in departures]
+            pending = [j for j in self.open_jobs() if j['state'] == 'queued']
         available = self.available_orders(pending, jobs)
         # In the isolated shop, a pending physical return may have a real
         # garage approach independent of the first truck. Keep stock validation
@@ -2136,12 +2153,11 @@ class RoboKitFleet(
         self.latest_obstructions = {}
         self.grant_pending(pending, idle, areas, moving, stops, waits)
         created = self.cycle_report(jobs, idle, areas, waits)
-        created.update(departures)
         created.update(self.vacate_idle(jobs,idle,areas,waits))
         if created and self.can_run() and not self.deferred_path:
             self.admit_new_yields(created, moving, stops)
 
-    def admit_new_yields(self, created, moving, stops):
+    def admit_new_yields(self, created, moving, stops, *, initialize=False):
         # The first parking order is already durable. Do not make it wait for unrelated
         # controllers to finish their next push cycle. Rebuild the entire occupancy and
         # all reservations. Only newly created heads may enter this single extra pass.
@@ -2163,7 +2179,11 @@ class RoboKitFleet(
                 continue
             ready.append(j)
         if ready:
-            self.rank_pending(ready, idle)
+            if initialize:
+                self.prepare_selection(ready,jobs,idle)
+                self.prepare_quotes(ready,idle)
+            else:
+                self.rank_pending(ready, idle)
             self.grant_pending(ready, idle, areas, moving, stops, {})
             self.flush_conflicts()
 
