@@ -318,6 +318,9 @@ class RoboKitFleet(
             if isinstance(batch,ConcurrentFirstLegs):
                 self.write_case(batch.case)
             for j, _, changes in batch:
+                gate_case=j.pop('_gate_case',None)
+                if gate_case:
+                    self.write_case(gate_case)
                 partner=j.pop('_bay_owner',None)
                 if partner:
                     self.write_job(partner,partner['state'],partner.get('detail',''))
@@ -1837,8 +1840,9 @@ class RoboKitFleet(
                 legs, claim, cost = self.route(j['gate'], [target])
             blockers = self.blocking(name, claim, areas)
             advance=None if j.get('rotation_id') else self.next_clear_window(j,legs[0],areas,blockers,moving)
-            if not blockers and not plan and not j.get('rotation_id') and j['kind']=='move':
-                closing = [n for n,mask in imminent.items() if not mask.isdisjoint(claim)]
+            if (not blockers or advance) and not plan and not j.get('rotation_id') and j['kind']=='move':
+                planned_area = advance[1] if advance else claim
+                closing = [n for n,mask in imminent.items() if not mask.isdisjoint(planned_area)]
                 if closing:
                     self.waiting[j['id']] = '已停在 '+j['gate']+'，先保留临近到站车的可用出口 '+','.join(closing)
                     continue

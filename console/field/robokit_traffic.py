@@ -287,7 +287,7 @@ class Traffic:
             if not active:
                 self.save_case(item, 'resolved', '所有原业务与让行任务均已核实完成')
                 continue
-            if item['phase'] == 'rotating':
+            if item['phase'] == 'rotating' and item.get('kind')!='gate_detour':
                 area = set()
                 for step in item['plan']:
                     for a, b in step['edges']:
@@ -615,6 +615,18 @@ class Traffic:
                 )
             if self.recheck.get(found['id'], 0) > time.monotonic():
                 continue
+            if self.lab and self.cfg.get('zoning') and all(active[k]['state']=='holding' for k in mapping.values()):
+                if not found.get('risk_id'):
+                    name=group[0]
+                    found['risk_id']=key()
+                    stamp=found['first_ns']
+                    self.deferred_conflicts[found['risk_id']]=dict(
+                        id=found['risk_id'],run=found['run'],map_id=self.mid,job=mapping[name],candidate=name,
+                        phase='held_cycle',case_id=found['id'],detected_ns=stamp,confirmed_ns=stamp,
+                        blockers=waits[name]['blockers'],via=[],action='gate_detour')
+                    self.flush_conflicts()
+                if self.dispatch_held_cycle(found,active,idle,areas):
+                    continue
             if self.split_cycle(found,active,idle,areas):
                 continue
             plan, reason = self.rotation(found, active, idle, areas, waits)

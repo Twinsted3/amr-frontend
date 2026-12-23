@@ -100,6 +100,179 @@ class GarageRotations:
         require(self.stock_available(job, {j['id'] for j in jobs}), '接续前实物归属发生变化')
         return True
 
+    def gate_detour(self, case, rows, idle, areas):
+        """Find a complete empty egress for a stopped cycle without releasing a live claim.
+
+        In the projected sequence each participant keeps its own target, car
+        and grant. A resting third party may go to its home only if it really
+        is idle. Issue just the first original job. Recheck the rest on new
+        observations after each arrival.
+        """
+        if (
+            not self.lab
+            or not self.cfg.get('zoning')
+            or not self.cfg.get('reroute', True)
+            or self.barrier_cells
+            or self.controls['zones']
+            or self.reservations
+            or not 2 <= len(case['members']) <= 6
+            or case.get('phase') == 'rotating'
+            or case['map_id'] != self.mid
+        ):
+            return
+        group = case['members']
+        jobs = {n: rows[case['jobs'][n]] for n in group}
+        bays = self.cfg['yield_stations']
+        for name, j in jobs.items():
+            if (
+                name in self.busy
+                or name in self.cycle_next
+                or j.get('vehicle') != name
+                or j['state'] != 'holding'
+                or not self.ordinary_stop(j)
+                or j['kind'] not in ('move', 'return')
+                or j['spec']['target'] not in bays
+                or j['spec'] != case['specs'][j['id']]
+                or j['map_id'] != self.mid
+                or j.get('gate_receipt', {}).get('run') != self.run_id
+                or j.get('gate_detour')
+                or j.get('yield_order')
+                or j.get('energy')
+                or j.get('cancel')
+                or j['leg'] >= 62
+                or not self.supports('detour', name)
+                or not self.workshop_match(name, j['spec']['target'])
+            ):
+                return
+        targets = {j['spec']['target'] for j in jobs.values()}
+        if len(targets) != len(jobs):
+            return
+        booked = {selected_vehicle(j) for j in rows.values() if j['state'] == 'queued'}
+        available = {
+            p['current_station']: n
+            for n, p in idle.items()
+            if n not in booked
+            and n not in self.cycle_next
+            and n not in self.busy
+            and p['current_station'] in targets
+            and self.supports('yield', n)
+        }
+        samples = {n: self.units[n].observe() for n in group}
+        roads = self.roads()
+
+        def step(name, start, goal, claims, sample):
+            try:
+                path = self.route(start, [goal])
+            except ValueError:
+                return
+            if self.blocking(name, path[1], claims):
+                if not self.supports('detour', name):
+                    return
+                path = roads.alternative(start, goal, self.routing_exclusions(name, claims), name)
+            if not path or self.blocking(name, path[1], claims):
+                return
+            legs, mask, cost = path
+            if (
+                sample['current_station'] != start
+                or not all(self.workshop_match(name, b) for a, b in legs[0])
+                or sample['battery_level']
+                < 0.2 + cost * max(0.0005, self.performance[name].get('empty_soc_per_m', 0.0005))
+            ):
+                return
+            return dict(vehicle=name, start=start, target=goal, edges=legs[0], distance=cost)
+
+        deadline = time.monotonic() + 0.040
+        best = None
+
+        def search(left, claims, plan, cost):
+            nonlocal best
+            if not left:
+                if best is None or cost < best[0]:
+                    best = cost, plan
+                return
+            for name in sorted(left):
+                if time.monotonic() >= deadline:
+                    return
+                j = jobs[name]
+                goal = j['spec']['target']
+                forecast = dict(claims)
+                route = list(plan)
+                added = 0.0
+                owner = available.get(goal)
+                if owner:
+                    if not plan:
+                        continue
+                    home = self.cfg['zoning']['homes'][owner]
+                    leave = step(owner, goal, home, forecast, idle[owner])
+                    if not leave:
+                        continue
+                    forecast[owner] = roads.stop_cells(home)
+                    route.append(leave)
+                    added += leave['distance']
+                advance = step(name, j['gate'], goal, forecast, samples[name])
+                if not advance:
+                    continue
+                forecast[name] = roads.stop_cells(goal)
+                route.append(dict(advance, job=j['id'], grant=j['grant'], leg=j['leg'] + 1))
+                search(left - {name}, forecast, route, cost + added + advance['distance'])
+
+        search(set(group), dict(areas), [], 0.0)
+        return best and best[1]
+
+    def dispatch_held_cycle(self, case, active, idle, areas):
+        plan = self.gate_detour(case, active, idle, areas)
+        if not plan:
+            return False
+        first = plan[0]
+        name = first['vehicle']
+        job = active[first['job']]
+        mask = self.route_area([first['edges']])
+        if self.blocking(name, mask, areas):
+            return False
+        for step in plan:
+            if 'job' not in step:
+                continue
+            row = active[step['job']]
+            p = self.confirm_gate(row)
+            self.check_intent(row, row['leg'], row['segments'])
+            if (
+                p['battery_level']
+                < 0.2 + self.projected(step['vehicle'], row, [step['edges']], step['distance'])[2]
+            ):
+                return False
+        self.verify_fleet_control(name, mask)
+        stamp = time.perf_counter_ns()
+        item = dict(
+            case,
+            kind='gate_detour',
+            plan=plan,
+            sequence=[q['job'] for q in plan if 'job' in q],
+            phase='rotating',
+            last_ns=stamp,
+            decision_ns=stamp,
+            controller_run=self.run_id,
+            reason='按原车原单绕开等候线互阻，后车仍须逐一申请',
+        )
+        # The case, revised route and intent for that leg commit together.
+        job['_gate_case'] = item
+        job['gate_detour'] = dict(
+            case=item['id'],
+            station=job['gate'],
+            approved_ns=stamp,
+            leg=first['leg'],
+            grant=job['grant'],
+            old_ids=job['gate_receipt']['ids'],
+        )
+        job.setdefault('completed_legs', []).append(job['segments'])
+        job['leg'] += 1
+        job['legs'].append(first['edges'])
+        job['goals'].append(first['target'])
+        job.setdefault('crossing_ns', stamp)
+        self.dispatch_leg(job, self.units[name])
+        self.cases[item['id']] = item
+        areas[name] = mask
+        return True
+
     def split_cycle(self, case, by_id, idle, areas):
         names = case['members']
         if (

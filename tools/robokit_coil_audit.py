@@ -491,6 +491,7 @@ def audit(root):
             begins = [
                 motions[x][z]
                 for b in batches[k]
+                if b.get('issued') and b['issued'] >= case['first_ns']
                 for x in b['ids']
                 for z in ('forward', 'reverse')
                 if z in motions[x]
@@ -517,6 +518,46 @@ def audit(root):
         ):
             errors.append([identity, '解锁计划缺少逐车独立终态'])
         first = timeline[0]
+        if case.get('kind') == 'gate_detour':
+            step = case['plan'][0]
+            original = by_id[step['job']]
+            data = original.get('gate_detour', {})
+            out = next(
+                (b for b in batches[step['job']] if b['leg'] == step['leg'] and b['grant'] == step['grant']),
+                {},
+            )
+            ids = out.get('ids', ())
+            route = [[by_task[q][2]['source_id'], by_task[q][2]['id']] for q in ids]
+            prior = [motions[x].get('completed') for x in data.get('old_ids', ())]
+            if not (
+                data.get('case') == identity
+                and first.get('job') == step['job']
+                and ids
+                and route == step['edges']
+                and first.get('segment') == ids[0]
+                and first.get('motion_ns')
+                and all(not by_task[q][2].get('operation') for q in ids)
+                and prior
+                and all(prior)
+                and step['grant'] == data.get('grant') == original.get('grant') == first.get('grant')
+                and step['vehicle'] == original.get('vehicle') == first.get('vehicle')
+                and step['target'] == original['spec']['target']
+                and step['start'] == data.get('station')
+                and max(prior) <= data['approved_ns'] <= out['commit_ns'] <= out['before_send']
+                and out['enter'] <= first['motion_ns']
+                and out.get('ack')
+            ):
+                errors.append([identity, '等待线改道车号、段序、停稳时间或新指令不符'])
+            else:
+                first['action'] = 'gate_detour'
+                case['first_control_ms'] = duration(first['output_ns'], case['first_ns'])
+                case['first_clearance_ms'] = duration(first['clearance_ns'], case['first_ns'])
+                case['resume_ms'] = duration(first['motion_ns'], case['first_ns'])
+                case['all_clear_ms'] = (
+                    duration(case.get('last_ns'), case['first_ns']) if case['phase'] == 'resolved' else None
+                )
+                for k in members:
+                    controls[k].append((identity, first))
         if case.get('kind') == 'split_cycle':
             held = []
             resume = []
@@ -612,7 +653,7 @@ def audit(root):
             if t0 <= control['output_ns'] < (c['output_ns'] or math.inf):
                 c.update(
                     case_id=identity,
-                    effective_action='yield',
+                    effective_action=control.get('action', 'yield'),
                     effective_job=control['job'],
                     effective_segment=control['segment'],
                     output_ns=control['output_ns'],

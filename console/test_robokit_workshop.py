@@ -1195,6 +1195,162 @@ class WorkshopTests(unittest.TestCase):
         ):
             self.assertFalse(s.imminent_returns([dict(lead, **delta)], [wait], areas), delta)
 
+    def test_final_clearance_precedes_even_short_crossing_advance(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+        from field.robokit_policy import checked_policy
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        stops = [k for k, (_, r) in self.plan['stations'].items() if r == 'stop']
+        s.cfg = dict(zoning=self.plan, yield_stations=['BW05', 'BW06'], holding_stations=stops)
+        s.policy = checked_policy({'mode': 'adaptive'})
+        s.barrier_cells, s.reservations, s.controls, s.cycle_next = set(), {}, dict(zones={}), {}
+        s.supports = lambda *args: True
+        s.performance = {'V2': {}}
+        s.run_id = 'live'
+        lead = dict(
+            id='lead',
+            vehicle='V2',
+            kind='move',
+            state='executing',
+            spec=dict(target='BW05'),
+            goals=['BF1', 'BW05'],
+            progress=[2, 1],
+            selection=dict(chosen=dict(predicted_soc=0.8)),
+        )
+        crossing = dict(
+            id='cross',
+            vehicle='V11',
+            kind='move',
+            state='holding',
+            leg=0,
+            priority=0,
+            created=1,
+            spec=dict(target='BW06'),
+            grant='w',
+            start='A11',
+            gate='BS101',
+            goals=['BS101'],
+            gate_receipt=dict(run='live'),
+            stopped_ns=2,
+            received_ns=1,
+        )
+        waiting = dict(
+            crossing,
+            id='next',
+            vehicle='V3',
+            start='A3',
+            spec=dict(target='BW05'),
+            gate='BS003',
+            goals=['BS003'],
+            grant='x',
+            gate_receipt=dict(run='restore'),
+        )
+        s.pending_release = {'V2': lead}
+        s.waiting = {}
+        areas = {
+            'V2': s.route('BF1', ['BW05'])[1],
+            'V11': s.roads().stop_cells('BS101'),
+            'V3': s.roads().stop_cells('BS003'),
+        }
+        route = s.route('BS101', ['BW06'])[0][0]
+        ahead = s.next_clear_window(crossing, route, areas, ['V2'], {'V2'})
+        self.assertIsNotNone(ahead)
+        self.assertFalse(ahead[1].isdisjoint(s.route('BW05', ['A2'])[1]))
+        s.confirm_gate = lambda *_: self.fail('the approach crosses the imminent exit')
+        s.admit_gates([lead, crossing, waiting], areas, {}, {})
+        self.assertIn('V2', s.waiting['cross'])
+        self.assertEqual(crossing['gate'], 'BS101')
+
+    def test_held_cycle_requires_a_complete_escape_and_signed_original_legs(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+        from types import SimpleNamespace
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        stops = [k for k, (_, r) in self.plan['stations'].items() if r == 'stop']
+        s.cfg = dict(zoning=self.plan, yield_stations=['BW05', 'BW07'], holding_stations=stops)
+        s.barrier_cells, s.reservations, s.controls, s.cycle_next = set(), {}, dict(zones={}), {}
+        s.run_id = 'gate-cycle'
+        s.busy, s.cases = set(), {}
+        s.supports = lambda *args: True
+        cars = {'V5': 'BS003', 'V22': 'BS002', 'V21': 'BW07'}
+        areas = {k: s.roads().stop_cells(place) for k, place in cars.items()}
+        idle = {'V21': dict(current_station='BW07', battery_level=0.8)}
+        samples = {name: dict(current_station=place, battery_level=0.8) for name, place in cars.items()}
+        s.units = {n: SimpleNamespace(observe=lambda n=n: samples[n]) for n in cars}
+        s.performance = {n: {} for n in cars}
+        rows = {}
+        for name, goal in [('V5', 'BW05'), ('V22', 'BW07')]:
+            place = cars[name]
+            target = 'order-' + name
+            rows[target] = dict(
+                id=target,
+                vehicle=name,
+                state='holding',
+                kind='move',
+                grant='g-' + name,
+                leg=0,
+                gate=place,
+                goals=[place],
+                map_id=2,
+                legs=[[('previous', place)]],
+                progress=[4],
+                segments=[dict(task_id='stopped-' + name, id=place)],
+                gate_receipt=dict(run=s.run_id, ids=['stopped-' + name]),
+                spec=dict(target=goal, robot=name),
+            )
+        case = dict(
+            members=['V22', 'V5'],
+            jobs={j['vehicle']: k for k, j in rows.items()},
+            id='mutual',
+            map_id=2,
+            specs={k: dict(j['spec']) for k, j in rows.items()},
+            first_ns=5,
+        )
+        plan = s.gate_detour(case, rows, idle, areas)
+        self.assertEqual(
+            [(x['vehicle'], x['target']) for x in plan], [('V5', 'BW05'), ('V21', 'A21'), ('V22', 'BW07')]
+        )
+        self.assertAlmostEqual(plan[0]['distance'], 40.0)
+        self.assertFalse(s.gate_detour(case, rows, {}, areas))
+        self.assertFalse(s.gate_detour(case, rows, idle, dict(areas, V4=s.roads().stop_cells('BS004'))))
+        self.assertFalse(s.gate_detour(case, rows, idle, dict(areas, V2=s.roads().stop_cells('BS201'))))
+        self.assertFalse(s.gate_detour(case, rows, {'V21': dict(idle['V21'], battery_level=0.2)}, areas))
+        for delta in (
+            dict(state='unknown'),
+            dict(gate_receipt=dict(run='before')),
+            dict(kind='transport'),
+            dict(gate_detour={'case': 'before'}),
+            dict(change=True),
+            dict(map_id=1),
+        ):
+            changed = dict(rows)
+            changed['order-V5'] = dict(rows['order-V5'], **delta)
+            self.assertFalse(s.gate_detour(case, changed, idle, areas))
+        verified = []
+        s.check_intent = lambda row, k, commands: verified.append(row['id'])
+        s.verify_fleet_control = lambda name, mask: self.assertFalse(s.blocking(name, mask, areas))
+        s.confirm_gate = lambda row: samples[row['vehicle']]
+        sent = []
+        s.dispatch_leg = lambda row, unit: sent.append(
+            (row['id'], row['grant'], row['leg'], row['goals'][-1])
+        )
+        self.assertTrue(s.dispatch_held_cycle(case, rows, idle, areas))
+        self.assertEqual(set(verified), set(rows))
+        self.assertEqual(sent, [('order-V5', 'g-V5', 1, 'BW05')])
+        self.assertEqual(rows['order-V22']['leg'], 0)
+        self.assertEqual(s.cases['mutual']['phase'], 'rotating')
+        self.assertFalse(s.dispatch_held_cycle(case, rows, idle, areas))
+
     def test_projection_and_stock(self):
         w = WorkshopAccess()
         stock = dict(self.plan['initial_stock'])
