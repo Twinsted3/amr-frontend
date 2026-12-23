@@ -164,6 +164,92 @@ def window_info(root, names, group, events):
     )
 
 
+def return_windows(root, jobs, tasks, terminal, begin, issues):
+    """Check actual departure grants and traversals without importing the planner or virtual vehicles."""
+    groups = defaultdict(list)
+    for item in jobs.values():
+        permit = item.get('bay_pair')
+        if permit:
+            groups[permit['id']].append(item)
+    if not groups:
+        return []
+    pts = {
+        p['instanceName']: (p['pos']['x'], p['pos']['y'])
+        for p in read(root / 'demo.smap')['advancedPointList']
+    }
+
+    def box(edge):
+        return tuple((min(a, b), max(a, b)) for a, b in zip(pts[edge[0]], pts[edge[1]]))
+
+    def common(a, b):
+        # Reference envelopes use conservative axis bounds on each straight
+        # workshop return. Count the entire edge if the bounds can meet.
+        return math.hypot(*(max(0, lo - y, x - hi) for (lo, hi), (x, y) in zip(box(a), box(b)))) <= 4.8
+
+    pairs = []
+    for token, group in groups.items():
+        if len(group) != 2:
+            issues.append([token, '缺少共用出口的另一张原单'])
+            continue
+        a, b = group
+        pair = dict(id=token, windows=[])
+        for j, other in ((a, b), (b, a)):
+            k = j['id']
+            p = j['bay_pair']
+            if (
+                p['other'] != other['id']
+                or p['other_grant'] != other['grant']
+                or p['other_car'] != other['vehicle']
+                or p['grant'] != j['grant']
+                or p['map_id'] != j['map_id']
+                or p['path'] != j['legs'][-1]
+            ):
+                issues.append([token, k, '出口配对关系或路径变化'])
+            batches = {x['leg']: x for x in tasks[k]['batches'] if x['grant'] == p['grant']}
+            last = len(j['legs']) - 1
+            drop = batches.get(last - 2, {})
+            leave = batches.get(last - 1, {})
+            run = batches.get(last, {})
+            stop = j.get('bay_stop', {})
+            if leave or run or j['state'] == 'succeeded':
+                times = [
+                    terminal.get((drop.get('ids') or [None])[-1]),
+                    stop.get('ns'),
+                    p.get('released_ns'),
+                    leave.get('before_send'),
+                    leave.get('enter'),
+                    begin.get((leave.get('ids') or [None])[0]),
+                ]
+                if not all(times) or times != sorted(times) or stop.get('ids') != drop.get('ids'):
+                    issues.append([k, '卸货、停稳、出口复核、驶离顺序不完整', times])
+            shared = []
+            for e, uid in zip(p['path'], run.get('ids', ())):
+                if any(common(e, f) for f in other['bay_pair']['path']):
+                    shared.append(dict(edge=e, id=uid, move=begin.get(uid), end=terminal.get(uid)))
+            if j['state'] == 'succeeded' and not (shared and all(x['move'] and x['end'] for x in shared)):
+                issues.append([k, '共享返回段缺独立运动或完成回证'])
+            pair['windows'].append(
+                dict(
+                    job=k,
+                    vehicle=j['vehicle'],
+                    paired=p['paired_ns'],
+                    station=p['station'],
+                    stopped=stop.get('ns'),
+                    release=p.get('released_ns'),
+                    first_out=leave.get('enter'),
+                    shared=shared,
+                )
+            )
+        windows = sorted(pair['windows'], key=lambda x: x['release'] or math.inf)
+        if windows[1]['release']:
+            first = max((s['end'] or 0 for s in windows[0]['shared']), default=0)
+            if not first or first > windows[1]['release']:
+                issues.append([token, '后车取得出口前未确认先车通过共享段'])
+            pair['gap_ms'] = duration(windows[1]['release'], first)
+        pairs.append(pair)
+    return pairs
+
+
 def review(root, folder):
     root = root.resolve()
     sessions = runs(root)
@@ -352,6 +438,7 @@ def review(root, folder):
         ),
         raw['conflicts'],
     )
+    pairs = return_windows(root, jobs, tasks, terminal, begin, checks)
     episodes = components(raw['conflicts'], raw['cases'], tasks)
     save(folder / 'episodes.json', episodes)
     spatial = geometry(root)
@@ -383,6 +470,7 @@ def review(root, folder):
         waiting_line_s=stats(r.get('at_gate_s') for r in original),
         late=[r['id'] for r in relevant],
         late_with_dependency=[r['id'] for r in relevant if r['dependencies']],
+        paired_exits=pairs,
         natural_episodes=len(episodes['natural']),
         recorded=Counter(c['kind'] for c in episodes['recorded']),
         issues=raw['errors'] + spatial['issues'] + checks,

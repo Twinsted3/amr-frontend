@@ -268,15 +268,51 @@ class WorkshopAccess:
         # Placeholder for route validation only. Bind to the winning car before granting any leg.
         return next(h for h in homes.values() if stations[h][0] == stations[target][0])
 
-    def workshop_job(self, job, name):
-        if (
-            not self.cfg.get('zoning')
-            or not job.get('auto_park')
-            or self.workshop_role(job['spec']['exit']) != 'home'
-        ):
+    @staticmethod
+    def parking_requests(jobs):
+        owners = {}
+        for item in jobs:
+            spec = item['spec']
+            owners.setdefault(spec.get('exit') or spec.get('target'), set()).add(item['id'])
+        return owners
+
+    def workshop_job(self, job, name, start=None, *, previous=None, owners=None):
+        if not self.cfg.get('zoning') or not job.get('auto_park'):
             return job
-        home = self.cfg['zoning']['homes'][name]
-        return dict(job, spec=dict(job['spec'], exit=home), goals=job['goals'][:-1] + [home])
+        spec = job['spec']
+        original = spec['exit']
+        chosen = self.cfg['zoning']['homes'][name] if self.workshop_role(original) == 'home' else original
+        data = {}
+        if (
+            start
+            and job.get('stock_after')
+            and job['kind'] == 'transport'
+            and not job.get('exchange')
+            and not job.get('cycle_pallet')
+            and self.workshop_match(name, start)
+            and self.workshop_role(start) == 'wait'
+            and start != chosen
+        ):
+            # This car can clear and later re-use its own vacated wait bay.
+            # Do not displace a different customer or a manual destination.
+            owners = getattr(self, 'requested_stops', {}) if owners is None else owners
+            if not (owners.get(start, set()) - {job['id'], previous}):
+                try:
+                    before = self.path(spec['target'], chosen)[2]
+                    after = self.path(spec['target'], start)[2]
+                    if after + 1e-4 < before:
+                        data['parking_reuse'] = dict(
+                            original=chosen,
+                            chosen=start,
+                            saved_m=round(before - after, 3),
+                            released_by=previous,
+                        )
+                        chosen = start
+                except ValueError:
+                    pass
+        if chosen == original:
+            return job
+        return dict(job, spec=dict(spec, exit=chosen), goals=job['goals'][:-1] + [chosen], **data)
 
     def check_workshop_grant(self, j, name):
         policy = self.cfg.get('zoning')

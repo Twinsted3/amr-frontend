@@ -529,6 +529,24 @@ class SiteTests(unittest.TestCase):
         self.submit(dict(id='test', target='B1'))
         self.task('succeeded')
 
+    def test_cannot_defer_road_closure_across_unissued_sections(self):
+        from unittest.mock import patch
+
+        self.start(profiles=[dict(interfaces=['routes'])])
+        self.provision()
+        request = dict(operation='close_path', map_id=self.mid, path='A1-B1', confirm=True, defer=True)
+        before = self.peer.calls[3059]
+        # Existing authorities must be able to clear without a new arbitration
+        # pass. Otherwise a deferred closure would prevent its own prerequisite.
+        for field in ('gate', 'approach_stop', 'bay_pair'):
+            job = dict(vehicle='V1', state='executing', **{field: 'reserved'})
+            with self.subTest(field=field), self.site.lock, patch.object(self.site, 'open_jobs', return_value=[job]):
+                with self.assertRaisesRegex(ValueError, '清场'):
+                    self.site.request(request, time.perf_counter_ns())
+                self.assertFalse(self.site.deferred_path)
+                self.assertFalse(self.site.closure_pending)
+                self.assertEqual(self.peer.calls[3059], before)
+
     def test_partial_closure_recovery_without_reapplying_first_vehicle(self):
         self.start(n=2, profiles=[dict(interfaces=['routes'])] * 2)
         self.provision(n=2)

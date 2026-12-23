@@ -109,7 +109,7 @@ class ApproachGrants:
         peers = getattr(self, 'gate_contenders', ()) if jobs is None else jobs
         rank = business_rank(job, clock, self.policy)[0]
         for other in peers:
-            if other['state'] != 'awaiting_road' or other['id'] == job['id']:
+            if other['state'] != 'awaiting_road' or other['id'] == job['id'] or other.get('bay_stop'):
                 continue
             prior = business_rank(other, clock, self.policy)[0]
             if rank[:2] < prior[:2]:
@@ -206,7 +206,7 @@ class ApproachGrants:
         if not self.cfg.get('zoning'):
             return
         clock = time.time()
-        waiting = [j for j in jobs if j['state'] == 'awaiting_road']
+        waiting = [j for j in jobs if j['state'] == 'awaiting_road' and not j.get('bay_stop')]
         waiting.sort(
             key=lambda j: (
                 business_rank(j, clock, self.policy)[0][:2],
@@ -219,7 +219,8 @@ class ApproachGrants:
             u = self.units[name]
             claim = self.work_exits[name]
             blockers = self.blocking(name, claim, areas)
-            if blockers:
+            paired = self.pair_candidate(j, jobs, areas, blockers, claim) if blockers else None
+            if blockers and not paired:
                 waits[name] = dict(blockers=blockers, job=j['id'])
                 self.waiting[j['id']] = '入口 ' + j['approach_stop'] + '，等候 ' + ','.join(blockers) + ' 清场'
                 continue
@@ -228,5 +229,7 @@ class ApproachGrants:
             j['approach_receipt']['released_ns'] = time.perf_counter_ns()
             j.setdefault('completed_legs', []).append(j['segments'])
             j['leg'] = 1
+            if paired:
+                self.bind_bays(paired, j, areas, claim)
             areas[name] = claim
             self.dispatch_leg(j, u)

@@ -48,6 +48,7 @@ from field.robokit_sections import ApproachGrants
 from field.robokit_quotes import FinishQuotes
 from field.robokit_interruption import Interruptions
 from field.robokit_direct import DirectDispatch
+from field.robokit_bays import BayInterlock, reserve_pair
 from field.robokit_follow import Following
 from field.robokit_circular import GarageRotations,ConcurrentFirstLegs
 from warehouse_sim.route_graph import occupied_cells
@@ -149,7 +150,7 @@ class FirstMoves(list):
 
 
 class RoboKitFleet(
-    GarageRotations, Following, DirectDispatch, Interruptions, FinishQuotes, ApproachGrants, OrderIntake, Continuations, WorkshopAccess, Commissioning, RoadOperations, Recovery, CargoOperations, OrderOperations, Selection, Traffic
+    GarageRotations, Following, BayInterlock, DirectDispatch, Interruptions, FinishQuotes, ApproachGrants, OrderIntake, Continuations, WorkshopAccess, Commissioning, RoadOperations, Recovery, CargoOperations, OrderOperations, Selection, Traffic
 ):
     def __init__(self, dispatch, cfg, enable=False):
         self.load_policy(cfg, dispatch)
@@ -317,6 +318,9 @@ class RoboKitFleet(
             if isinstance(batch,ConcurrentFirstLegs):
                 self.write_case(batch.case)
             for j, _, changes in batch:
+                partner=j.pop('_bay_owner',None)
+                if partner:
+                    self.write_job(partner,partner['state'],partner.get('detail',''))
                 cleared=j.pop('_cleared',None)
                 if cleared:
                     self.write_job(cleared,'succeeded','已清场，按新路权直达下一取货点')
@@ -1335,6 +1339,11 @@ class RoboKitFleet(
             elif delay and time.time() - j['parked_at'] >= delay:
                 self.finish_standby(j, u)
             return
+        if j.get('bay_stop') and not j['bay_pair'].get('released_ns'):
+            self.verify_bay_stop(j,u,p)
+            if j['state']!='awaiting_road':
+                self.save(j,'awaiting_road','原卸货已核实，保留工位等待出口')
+            return
         if j['state'] == 'awaiting_road':
             self.recheck_approach(j,u,p)
             return
@@ -1552,6 +1561,9 @@ class RoboKitFleet(
             if self.dock_timeout(j):
                 j['dock_stopped'] = True
                 raise ValueError('工位动作超时且已停稳，待人工复核工位与货物')
+            if j.get('bay_pair') and k==len(j['legs'])-3:
+                self.stop_unloaded(j,u,p,states)
+                return
             if self.direct_job(j,u,p,states):
                 return
         if j['kind'] in ('maintenance', 'inspection') and k == len(j['legs']) - 2 and not j.get('receipt'):
@@ -1719,6 +1731,8 @@ class RoboKitFleet(
             require(occupied.isdisjoint(cells), '车辆占用重叠')
             occupied.update(cells)
             areas[name] = cells
+        if any(j.get('bay_pair') for j in jobs):
+            reserve_pair(jobs,areas,self.roads())
         self.monitor_obstacles(jobs)
         return idle, areas
 
@@ -2028,6 +2042,8 @@ class RoboKitFleet(
                 )
             )
             return
+        self.release_bays(jobs,areas,waits)
+        self.requested_stops=self.parking_requests(jobs) if self.cfg.get('zoning') else {}
         self.prepare_sections(jobs)
         self.admit_sections(jobs,areas,waits)
         self.admit_gates(jobs, areas, waits)
@@ -2147,7 +2163,7 @@ class RoboKitFleet(
                     refusals[reason] += 1
                     continue
                 try:
-                    binding = self.workshop_job(j, name)
+                    binding = self.workshop_job(j, name, start)
                     if self.cfg.get('zoning') and binding['spec'].get('exit') and not self.workshop_match(name, binding['spec']['exit']):
                         raise ValueError('退出车位不属于候选车')
                     legs, cells, distance, plan = (self.planned_route(start,binding,pieces=True) if checks
@@ -2155,6 +2171,8 @@ class RoboKitFleet(
                     if binding is not j:
                         plan.setdefault('goals', binding['goals'])
                         plan['spec'] = binding['spec']
+                        if 'parking_reuse' in binding:
+                            plan['parking_reuse']=binding['parking_reuse']
                 except ValueError as exc:
                     reason = str(exc)
                     refusals[reason] += 1

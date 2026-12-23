@@ -234,6 +234,29 @@ class Roads:
             require(previous == job['goals'][index], '授权目标冲突')
         if job.get('charge_entry') is not None:
             path = self.docked_path(job)
+        pair=job.get('bay_pair')
+        pending_exit=False
+        if pair:
+            require(job['kind']=='transport' and job.get('auto_park') and len(legs)>=6
+                    and pair['job']==job['id'] and pair['grant']==job['grant'] and pair['map_id']==job['map_id']
+                    and pair['vehicle']==job['vehicle'] and pair['other_car']!=job['vehicle']
+                    and pair['station']==job['goals'][-3] and pair['turn']==job['goals'][-2]
+                    and pair['park']==job['goals'][-1] and pair['path']==[list(e) for e in legs[-1]]
+                    and self.roles[pair['station']]=='work' and self.roles[pair['turn']]=='turn'
+                    and self.roles[pair['park']] in ('home','wait')
+                    and job['dock_steps'][-3]['stage']=='dropoff' and job['dock_steps'][-2]['motion']=='egress',
+                    '并行作业的原车、图版、工位或保留出口不一致')
+            if pair.get('released_ns'):
+                stop=job.get('bay_stop') or {}
+                require(job['leg']>=len(legs)-2 and pair['released_ns']>=stop.get('ns',0)>=pair['paired_ns']>0
+                        and stop.get('station')==pair['station'] and stop.get('map_id')==pair['map_id']
+                        and stop.get('vehicle')==pair['vehicle'] and stop.get('grant')==pair['grant']
+                        and stop.get('ids')==[s['task_id'] for s in job['completed_legs'][len(legs)-3]],
+                        '并行作业驶离前缺少卸货与出口复核记录')
+            else:
+                require(job['leg']<=len(legs)-3,'出口尚未获准，不得离开作业位')
+                path=path[:-len(legs[-1])]
+                pending_exit=True
         receipt=job.get('rearmost')
         if receipt:
             n=receipt['count']
@@ -277,6 +300,8 @@ class Roads:
             if len(base) <= self.MAX_HELD_CELLS:
                 self.held_cells += len(base)
                 self.remaining[key] = base
+        if pending_exit:
+            base=CellMask.combine((base,self.stop_cells(pair['park'])))
         if forks.options(job):
             return CellMask.combine([base, *forks.margins(job, job['leg'], self.stations)])
         return base
@@ -463,7 +488,9 @@ class RoadOperations:
             require(
                 body.get('defer') is True
                 and not self.closure_pending
-                and not any(j.get('gate') for j in active),
+                # A pending closure suppresses new grants. Vehicles waiting
+                # for a second section or an exit would never clear the route.
+                and not any(j.get('gate') or j.get('approach_stop') or j.get('bay_pair') for j in active),
                 '请等待既有授权清场，禁止改写在途路线',
             )
             self.persist(rk_deferred_path=change)

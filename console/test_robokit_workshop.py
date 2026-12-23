@@ -376,6 +376,81 @@ class WorkshopTests(unittest.TestCase):
         old['state'] = 'executing'
         self.assertIsNone(w.earlier_at_gate(job, {'red'}, clock=22))
 
+    def test_loan_keeps_both_exits_out_of_every_third_grant(self):
+        from field.robokit_bays import reserve_pair
+        from field.robokit_roads import CellMask
+        from types import SimpleNamespace
+
+        # Each stationary work area is distinct. Only the two future empty
+        # returns have cell 3 in common. The second approach currently uses it.
+        def mask(*xs):
+            return CellMask((x, 0) for x in xs)
+
+        roads = SimpleNamespace(cells=lambda x, y: {0: mask(1, 2, 3, 4), 1: mask(3, 5, 6)}[x])
+
+        def job(n, other, i):
+            return dict(
+                id=n,
+                vehicle=n,
+                grant='g' + n,
+                map_id=2,
+                legs=[[(i, 0)]],
+                bay_pair=dict(id='pair', other=other, other_grant='g' + other, other_car=other),
+            )
+
+        first, second = job('A', 'B', 0), job('B', 'A', 1)
+        areas = {'A': mask(1), 'B': mask(3, 6), 'C': mask(7)}
+        reserve_pair([first, second], areas, roads)
+        self.assertTrue(areas['A'].isdisjoint(areas['B']))
+        self.assertEqual(areas['A'] | areas['B'], mask(1, 2, 3, 4, 5, 6))
+        for x in (2, 4, 5):
+            with self.assertRaises(ValueError):
+                reserve_pair([first, second], {'A': mask(1), 'B': mask(6), 'C': mask(x)}, roads)
+        for k in ('other', 'id', 'other_car', 'other_grant'):
+            wrong = copy.deepcopy(second)
+            wrong['bay_pair'][k] = 'wrong'
+            with self.assertRaises(ValueError):
+                reserve_pair([first, wrong], {'A': mask(1), 'B': mask(3, 6)}, roads)
+        first['bay_pair']['released_ns'] = 1
+        areas = {'A': mask(1, 2, 3, 4), 'B': mask(6)}
+        reserve_pair([first, second], areas, roads)
+        self.assertEqual(areas['B'], mask(5, 6))
+        areas = {'B': mask(6), 'C': mask(10)}
+        reserve_pair([second], areas, roads)
+        self.assertEqual(areas['B'], mask(3, 5, 6))
+
+    def test_dependent_job_may_reuse_its_own_closer_waiting_place(self):
+        w = WorkshopAccess()
+        w.cfg = {'zoning': self.plan}
+        w.path = lambda target, exit: (None, None, {'BW05': 15, 'BW01': 90, 'A1': 46}[exit])
+        job = dict(
+            id='back',
+            kind='transport',
+            spec=dict(pickup='BP02', target='BP01', exit='BW01'),
+            auto_park=True,
+            stock_after=['first'],
+            goals=['BP02', 'BP01', 'BW01'],
+        )
+        w.requested_stops = {'BW05': {'first'}}
+        self.assertIs(w.workshop_job(job, 'V1', 'BW05'), job)
+        back = w.workshop_job(job, 'V1', 'BW05', previous='first')
+        self.assertEqual(
+            (back['spec']['exit'], back['goals'][-1], back['parking_reuse']['saved_m']), ('BW05', 'BW05', 75)
+        )
+        self.assertEqual(job['spec']['exit'], 'BW01')
+        self.assertIs(w.workshop_job(job, 'V1', 'YW04'), job)
+        w.requested_stops = {}
+        for patch in (
+            dict(auto_park=False),
+            dict(stock_after=[]),
+            dict(exchange={'tag': 1}),
+            dict(cycle_pallet=1),
+        ):
+            self.assertEqual(w.workshop_job(dict(job, **patch), 'V1', 'BW05')['spec']['exit'], 'BW01')
+        self.assertEqual(
+            w.workshop_job(dict(job, spec=dict(job['spec'], exit='A9')), 'V1', 'BW05')['spec']['exit'], 'BW05'
+        )
+
     def test_candidate_areas_match_full_geometry(self):
         from common.maps import parse_map
         from field.robokit_roads import CellMask, Roads

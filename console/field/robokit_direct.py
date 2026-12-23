@@ -15,6 +15,7 @@ class DirectDispatch:
             not self.cfg.get('zoning')
             or not head.get('auto_park')
             or head.get('exchange')
+            or head.get('bay_pair')
             or head['kind'] != 'transport'
             or not head.get('dock_steps')
             or head.get('cut')
@@ -68,6 +69,7 @@ class DirectDispatch:
         except (ValueError, OSError):
             return False
         idle[u.name] = p
+        released = self.parking_requests(jobs)
         quotes = []
         excluded = Counter()
         winner = None
@@ -80,11 +82,16 @@ class DirectDispatch:
             ):
                 continue
             try:
-                bound = self.workshop_job(job, name)
                 initial = sample['current_station']
+                vacant = head['spec']['exit'] if name == u.name else initial
+                bound = self.workshop_job(
+                    job, name, vacant, previous=head['id'] if name == u.name else None, owners=released
+                )
                 legs, mask, distance, plan = self.planned_route(initial, bound)
                 if bound is not job:
                     plan['spec'] = bound['spec']
+                    if 'parking_reuse' in bound:
+                        plan['parking_reuse'] = bound['parking_reuse']
                 candidate = dict(job, **plan)
                 if not self.workshop_match(name, candidate['goals'][-1]):
                     continue

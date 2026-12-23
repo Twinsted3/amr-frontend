@@ -92,6 +92,7 @@ class Continuations:
                 for k in (
                     'exchange',
                     'linked_cut',
+                    'bay_pair',
                     'gate',
                     'change',
                     'cancel',
@@ -215,13 +216,15 @@ class Continuations:
                 require(load_matches(p['fork']), '忙车尚未空载')
                 remaining = self.time_left(head, p)
                 require(remaining >= 0.45, '前序即将结束，等停稳后再发')
-                bound = self.workshop_job(job, name)
+                bound = self.workshop_job(job, name, start, previous=head['id'])
                 if bound['spec'].get('exit'):
                     require(self.workshop_match(name, bound['spec']['exit']), '后单退出车位不符')
                 legs, claim, meters, plan = self.planned_route(start, bound)
                 if bound is not job:
                     plan.setdefault('goals', bound['goals'])
                     plan['spec'] = bound['spec']
+                    if 'parking_reuse' in bound:
+                        plan['parking_reuse'] = bound['parking_reuse']
                 if job['kind'] == 'transport':
                     require(
                         plan.get('dock_steps') and plan['dock_steps'][0].get('motion') == 'approach',

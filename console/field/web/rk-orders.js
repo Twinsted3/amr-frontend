@@ -406,7 +406,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     const active=s.tasks.filter(j=>j.vehicle&&!['succeeded','cancelled','failed','rejected'].includes(j.state));
     const queued=s.deferred_path?.path;
     const locked=blocked||!path||!ready||!!queued||!!Object.keys(s.road_holds||{}).length||
-      active.some(j=>j.gate)||s.traffic?.cases.some(c=>c.phase==='rotating');
+      active.some(j=>j.gate||j.approach_stop||j.bay_pair)||s.traffic?.cases.some(c=>c.phase==='rotating');
     $('rk-close-road').textContent=active.length?'清场后关闭路线':'关闭路线';
     $('rk-open-road').textContent=active.length?'清场后恢复通行':'恢复通行';
     $('rk-withdraw').hidden=!queued;
