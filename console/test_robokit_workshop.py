@@ -1376,6 +1376,34 @@ class WorkshopTests(unittest.TestCase):
             [(x['vehicle'], x['target']) for x in plan], [('V5', 'BW05'), ('V21', 'A21'), ('V22', 'BW07')]
         )
         self.assertAlmostEqual(plan[0]['distance'], 40.0)
+        # A release in a separate aisle is not a global lock. The
+        # reservation itself, even apart from the owner, cannot be crossed.
+        s.cases['other'] = dict(
+            id='other',
+            kind='idle_release',
+            map_id=2,
+            members=['V52'],
+            current_blocker='V52',
+            jobs={'V52': 'return-52'},
+            yield_job='return-52',
+            phase='rotating',
+        )
+        s.cycle_next['V52'] = 'return-52'
+        s.reservations['other'] = s.route('YW05', ['A52'])[1]
+        peer = s.gate_detour(case, rows, idle, areas)
+        self.assertEqual(peer, plan)
+        self.assertTrue(s.route_area([q['edges'] for q in peer]).isdisjoint(s.reservations['other']))
+        s.cases['other']['map_id'] = 1
+        self.assertIsNone(s.gate_detour(case, rows, idle, areas))
+        s.cases['other']['map_id'] = 2
+        s.reservations['other'] = s.roads().stop_cells('BS004')
+        self.assertFalse(s.gate_detour(case, rows, idle, areas))
+        s.reservations['other'] = s.roads().stop_cells('BS201')
+        self.assertFalse(s.gate_detour(case, rows, idle, areas))
+        s.cases.clear()
+        self.assertFalse(s.gate_detour(case, rows, idle, areas))
+        s.reservations.clear()
+        s.cycle_next.clear()
         self.assertFalse(s.gate_detour(case, rows, {}, areas))
         self.assertFalse(s.gate_detour(case, rows, idle, dict(areas, V4=s.roads().stop_cells('BS004'))))
         self.assertFalse(s.gate_detour(case, rows, idle, dict(areas, V2=s.roads().stop_cells('BS201'))))

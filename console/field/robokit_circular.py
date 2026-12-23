@@ -100,6 +100,32 @@ class GarageRotations:
         require(self.stock_available(job, {j['id'] for j in jobs}), '接续前实物归属发生变化')
         return True
 
+    def separate_vacancies(self, group):
+        """All active reservations must be known single-truck returns.
+
+        They remain hard exclusions in blocking() and routing_exclusions()
+        throughout the search, including the steps that will be rechecked
+        after the first detour completes.
+        """
+        for token, cells in self.reservations.items():
+            item = self.cases.get(token, {})
+            owner = item.get('current_blocker')
+            if (
+                not cells
+                or not owner
+                or owner in group
+                or item.get('id') != token
+                or item.get('map_id') != self.mid
+                or item.get('kind') != 'idle_release'
+                or item.get('phase') != 'rotating'
+                or item.get('members') != [owner]
+                or not item.get('yield_job')
+                or self.cycle_next.get(owner) != item['yield_job']
+                or item.get('jobs') != {owner: item['yield_job']}
+            ):
+                return False
+        return True
+
     def gate_detour(self, case, rows, idle, areas):
         """Find a complete empty egress for a stopped cycle without releasing a live claim.
 
@@ -114,7 +140,7 @@ class GarageRotations:
             or not self.cfg.get('reroute', True)
             or self.barrier_cells
             or self.controls['zones']
-            or self.reservations
+            or not self.separate_vacancies(case['members'])
             or not 2 <= len(case['members']) <= 6
             or case.get('phase') == 'rotating'
             or case['map_id'] != self.mid
@@ -245,6 +271,7 @@ class GarageRotations:
         item = dict(
             case,
             kind='gate_detour',
+            simultaneous_returns=sorted(self.reservations),
             plan=plan,
             sequence=[q['job'] for q in plan if 'job' in q],
             phase='rotating',
