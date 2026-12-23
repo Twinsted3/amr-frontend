@@ -182,6 +182,55 @@ class WorkshopTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=key):
                 validate_workshop(bad, self.plan)
 
+    def test_handover_assigns_distinct_exits_and_preserves_source_home(self):
+        w = WorkshopAccess()
+        w.cfg = dict(zoning=self.plan)
+        w.units = {}
+        cost = {'BW05': 1, 'BW06': 2}
+        w.path = lambda origin, bay: (None, None, cost.get(bay, 9))
+        hand = dict(station='BP02', robot='V10', exit='BW05', rfid=1001)
+        spec = dict(type='transport', robot='V1', pickup='BP01', target='BP04', handover=hand)
+        self.assertEqual(w.auto_park(spec, []), 'BW06')
+        job = dict(
+            id='relay',
+            spec=dict(spec, exit='BW06'),
+            kind='transport',
+            auto_park=True,
+            goals=['BP01', 'BP02', 'BW05'],
+            exchange=dict(receiver='V10', source='V1', phase='source'),
+        )
+        self.assertEqual(w.parking_requests([job]), {'BW05': {'relay'}, 'BW06': {'relay'}})
+        self.assertNotIn(w.auto_park(dict(target='BP10'), [job]), ('BW05', 'BW06'))
+        with self.assertRaisesRegex(ValueError, '不同'):
+            w.validate_workshop_order(dict(spec, exit='BW05'))
+        busy = [dict(id=k, spec=dict(target=k)) for k in self.plan['stations'] if k.startswith('BW')]
+        exit2 = w.auto_park(spec, busy)
+        self.assertEqual(exit2, 'A10')
+        job['spec'] = dict(spec, exit=exit2)
+        w.validate_workshop_order(job['spec'])
+        self.assertIs(w.workshop_job(job, 'V1', 'A1'), job)
+        w.validate_workshop_order(dict(job['spec'], handover=dict(hand, exit='A1')))
+        for first, second, receiver in [
+            ('A10', 'A1', 'V10'),
+            ('A1', 'A11', 'V10'),
+            ('A1', 'A41', 'V41'),
+            ('A1', 'A10', 'V999'),
+        ]:
+            with self.assertRaises(ValueError):
+                w.validate_workshop_order(
+                    dict(spec, exit=second, handover=dict(hand, exit=first, robot=receiver))
+                )
+        with self.assertRaises(ValueError):
+            w.auto_park(dict(spec, handover=dict(hand, robot='V999')), busy)
+
+    def test_last_dropoff_controls_multi_stop_parking(self):
+        w = WorkshopAccess()
+        w.cfg = dict(zoning=self.plan)
+        w.units = {}
+        w.path = lambda origin, bay: (None, None, 1 if (origin, bay) == ('BP04', 'BW08') else 5)
+        spec = dict(target='BP02', additional=[dict(pickup='BP03', target='BP04')])
+        self.assertEqual(w.auto_park(spec, []), 'BW08')
+
     def test_projection_and_stock(self):
         w = WorkshopAccess()
         stock = dict(self.plan['initial_stock'])

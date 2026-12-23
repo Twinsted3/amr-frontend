@@ -2164,7 +2164,7 @@ class RoboKitFleet(
                     continue
                 try:
                     binding = self.workshop_job(j, name, start)
-                    if self.cfg.get('zoning') and binding['spec'].get('exit') and not self.workshop_match(name, binding['spec']['exit']):
+                    if self.cfg.get('zoning') and binding['spec'].get('exit') and not self.workshop_match(name, binding['goals'][-1]):
                         raise ValueError('退出车位不属于候选车')
                     legs, cells, distance, plan = (self.planned_route(start,binding,pieces=True) if checks
                                                    else self.planned_route(start,binding))

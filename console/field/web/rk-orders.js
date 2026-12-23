@@ -126,10 +126,18 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     const targetKind=cargo?ap:mode==='charge'?cp:lm;
     options('rk-target',targetKind);
     options('rk-pick',ap);
-    options('rk-exit',lm,zone?'自动停靠':undefined);
-    options('rk-first-exit',lm);
     options('rk-handover',ap);
     options('rk-second',Object.keys(s.vehicles).filter(n=>n!==first&&(!color||zone.cars[n]===color)),'请选择');
+    // A relay has two separate drivers. Keep a valid explicit exit when
+    // switching the form, and never silently substitute the other car's home.
+    const parking=(id,values,placeholder)=>{
+      const selected=$(id).value;
+      options(id,values,placeholder);
+      if(selected&&values.includes(selected))$(id).value=selected;
+    };
+    const homeFor=n=>zone&&handover&&zone.homes[n]?[...lm,zone.homes[n]]:lm;
+    parking('rk-first-exit',homeFor(first));
+    parking('rk-exit',homeFor($('rk-second').value),zone?'自动停靠':undefined);
     options('rk-model',[...new Set(s.roster.catalog.map(r=>r.model))],'不限车型');
     $('rk-wait-label').hidden=!wait;
     $('rk-wait').disabled=!wait;
@@ -143,7 +151,8 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     $('rk-tag').disabled=!handover;
     $('rk-exit-label').hidden=empty.includes(mode);
     let hint=wait?'0 秒表示等待人工结束。到站停稳后进入待命，车辆不会接收新任务。':
-      handover?'请指定首车、交接点、清场站和接续车。两车均须配置库位和 RFID 检测。':
+      handover?'请指定首车、交接点、首车清场站和接续车。两车须核实库位及 RFID'+
+        (zone?'，各自停靠不同车位。可为接续车选择自动停靠。':'。'):
       more?'附加取卸在第一组完成后执行，最后统一驶离。每对用逗号隔开，多组用 / 分隔。':
       cargo?'先到取货 AP，再到目标 AP 卸货，驶离至 LM 后才结束。':'';
     if(!s.active_map_id)hint='请先应用地图并确认车辆定位。';
@@ -151,7 +160,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     $('rk-hint').textContent=hint;
     $('rk-hint').hidden=!hint;
   }
-  $('rk-kind').onchange=$('rk-transfer').onchange=$('rk-robot').onchange=inputState;
+  $('rk-kind').onchange=$('rk-transfer').onchange=$('rk-robot').onchange=$('rk-second').onchange=inputState;
   function buildOrder(){
     const type=$('rk-kind').value, s=getState();
     const order={type,id:$('rk-id').value.trim(),robot:$('rk-robot').value||null,
@@ -177,6 +186,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
                         robot:$('rk-second').value,rfid:$('rk-tag').valueAsNumber};
         if(!order.robot||!order.handover.robot||!Number.isInteger(order.handover.rfid))
           throw Error('须明确两台车和货物标签');
+        if(s.workshop&&order.exit===order.handover.exit)throw Error('首车和接续车须选择不同的停靠位');
       }
     }
     return order;

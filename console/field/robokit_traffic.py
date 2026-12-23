@@ -6,6 +6,7 @@ import uuid
 from warehouse_sim.traffic_policy import capacity_blockers, passage_blockers, wait_cycles
 from warehouse_sim.cycle_recovery import CycleVehicle, ring_order
 from field.robokit_orders import EMPTY, timestamp
+from field.robokit_cargo import selected_vehicle
 from field.robokit_evidence import require
 
 
@@ -368,13 +369,13 @@ class Traffic:
         """Free a requested shared pause bay. Never move active standby, pending or unknown vehicles."""
         if not self.cfg.get('zoning') or not self.lab:
             return set()
-        booked={j['spec'].get('robot') for j in jobs if j.get('state')=='queued'}
+        booked = {selected_vehicle(j) for j in jobs if j.get('state') == 'queued'}
         result=set()
         for job in jobs:
             if (job['state']!='queued' or job.get('vehicle') or job.get('yield_order')
                     or job.get('energy') or job.get('waiting_for') or job['id'] not in self.conflicts):
                 continue
-            desired=job['spec'].get('exit') or job['spec']['target']
+            desired = job['goals'][-1] if job.get('exchange') else job['spec'].get('exit') or job['spec']['target']
             if desired not in self.cfg.get('yield_stations',()):
                 continue
             risk=self.conflicts[job['id']]

@@ -202,6 +202,8 @@ class WorkshopAccess:
         policy = self.cfg.get('zoning')
         if not policy:
             return True
+        if not isinstance(name, str) or name not in policy['homes']:
+            return False
         home = policy['homes'][name]
         group, role = policy['stations'].get(node, (None, None))
         return policy['stations'][home][0] == group and (role != 'home' or home == node)
@@ -224,11 +226,22 @@ class WorkshopAccess:
         via = spec.get('work', {}).get('via', [])
         points += via + spec.get('chain', [])
         for row in spec.get('additional', []):
+            require(isinstance(row, dict) and set(row) == {'pickup', 'target'}, '附加工位格式无效')
             points.extend((row['pickup'], row['target']))
         points = [x for x in points if x is not None]
-        require(points and all(s in stations for s in points), '请核实当前车间站点')
+        require(points and all(isinstance(s, str) and s in stations for s in points), '请核实当前车间站点')
         require(len({stations[s][0] for s in points}) == 1, '取卸、途经和停车必须属于同一颜色')
-        require(all(self.workshop_match(r, s) for r in robots for s in points), '车辆与工位颜色或固定车位不符')
+        if hand:
+            require(len(robots) == 2 and len(set(r for r in robots if isinstance(r, str))) == 2, '须指定两台交接车')
+            require(hand.get('exit') != spec.get('exit'), '首车和接续车须选择不同的停靠位')
+            require(
+                all(self.workshop_match(r, spec['target']) for r in robots)
+                and self.workshop_match(robots[0], hand.get('exit'))
+                and self.workshop_match(robots[1], spec.get('exit')),
+                '首车或接续车的颜色、固定停车位不符',
+            )
+        else:
+            require(all(self.workshop_match(r, s) for r in robots for s in points), '车辆与工位颜色或固定车位不符')
         parks = ('wait', 'home', 'store')
         for s in (spec.get('exit'), hand.get('exit')):
             if s and not internal:
@@ -250,7 +263,16 @@ class WorkshopAccess:
     def auto_park(self, spec, jobs):
         target = spec['target']
         stations = self.cfg['zoning']['stations']
-        reserved = {j['spec'].get('exit', j['spec'].get('target')) for j in jobs}
+        extra = spec.get('additional', [])
+        require(isinstance(extra, list) and all(isinstance(row, dict) for row in extra), '附加工位须按取卸成对给出')
+        if extra:
+            target = extra[-1].get('target')
+            require(isinstance(target, str) and target in stations, '最后的卸货站无效')
+        hand = spec.get('handover', {})
+        reserved = set(self.parking_requests(jobs))
+        if hand:
+            require(isinstance(hand.get('exit'), str), '请指定首车清场站')
+            reserved.add(hand['exit'])
         occupied = {u.observe().get('current_station') for u in self.units.values()}
         candidates = []
         for k, (zone, role) in stations.items():
@@ -264,7 +286,9 @@ class WorkshopAccess:
             return min(candidates)[1]
         homes = self.cfg['zoning']['homes']
         if spec.get('robot'):
-            return homes[spec['robot']]
+            last = hand.get('robot') if hand else spec['robot']
+            require(isinstance(last, str) and last in homes, '请指定已登记的接续车')
+            return homes[last]
         # Placeholder for route validation only. Bind to the winning car before granting any leg.
         return next(h for h in homes.values() if stations[h][0] == stations[target][0])
 
@@ -274,10 +298,12 @@ class WorkshopAccess:
         for item in jobs:
             spec = item['spec']
             owners.setdefault(spec.get('exit') or spec.get('target'), set()).add(item['id'])
+            if spec.get('handover') and not item.get('exchange', {}).get('released_ns'):
+                owners.setdefault(spec['handover']['exit'], set()).add(item['id'])
         return owners
 
     def workshop_job(self, job, name, start=None, *, previous=None, owners=None):
-        if not self.cfg.get('zoning') or not job.get('auto_park'):
+        if not self.cfg.get('zoning') or not job.get('auto_park') or job.get('exchange'):
             return job
         spec = job['spec']
         original = spec['exit']
