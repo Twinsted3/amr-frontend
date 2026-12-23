@@ -309,6 +309,60 @@ class ApproachGrants:
                 '入口停点或原段终态未确认',
             )
 
+    def advance_after_delivery(self, j, u, areas, release):
+        """Use at most one extra garage permit while the main aisle is still blocked."""
+        stage = j.get('material_stage') or {}
+        if (
+            not self.lab or not release or not release.get('parked')
+            or release.get('grant') != stage.get('grant') or release.get('vehicle') != stage.get('vehicle')
+            or not (stage.get('forecast') or {}).get('joint_exit')
+            or j.get('garage_pass') or j.get('rotation_id') or j.get('bay_pair')
+            or j.get('leg') != 0 or j['state'] != 'awaiting_road'
+            or self.controls['zones'] or self.barrier_cells or self.reservations
+            or self.deferred_path or self.road_holds or self.stop.is_set()
+            or u.name in self.busy or j.get('cancel') or j.get('change')
+            or not j.get('approach_receipt') or j.get('completed_legs')
+        ):
+            return False
+        path = j['legs'][1]
+        # Never cross the first production edge. A later permit still needs
+        # the final position check and both independent bin observations.
+        limit = 0
+        for i, (_, end) in enumerate(path[:-1], 1):
+            if self.workshop_role(end) not in ('stop', 'gate') and end != 'YOUT':
+                break
+            if end in WORK_APPROACH:
+                limit = i
+        if not limit:
+            return False
+        name = u.name
+        roads = self.roads()
+        node = path[limit - 1][1]
+        claim = roads.window_cells(path[:limit], j['goals'][-1])
+        if self.blocking(name, claim, areas) or any(
+            peer != name and not claim.isdisjoint(mask) for peer, mask in self.work_exits.items()
+        ):
+            return False
+        self.check_workshop_grant(j, name)
+        self.recheck_approach(j, u, u.observe(), active=True)
+        self.verify_fleet_control(name, claim)
+        import uuid
+
+        new = uuid.uuid4().hex
+        j['garage_pass'] = dict(
+            start=j['start'], station=j['approach_stop'], vehicle=name, grant=j['grant'],
+            receipt=j.pop('approach_receipt'), segments=j['segments'], delivery=dict(release),
+            map_id=self.mid, destination=node, successor=new, checked_ns=time.perf_counter_ns(),
+        )
+        j['start'] = j['approach_stop']
+        j['grant'] = stage['authority'] = new
+        j['approach_stop'] = j['goals'][0] = j['dock_steps'][0]['goal'] = node
+        j['legs'][0], j['legs'][1] = path[:limit], path[limit:]
+        self.work_exits[name] = self.route_area(j['legs'][1:])
+        areas[name] = claim
+        self.dispatch_leg(j, u)
+        return True
+
     def admit_sections(self, jobs, areas, waits):
         if not self.cfg.get('zoning'):
             return
@@ -337,6 +391,8 @@ class ApproachGrants:
             blockers = self.blocking(name, claim, areas)
             paired = self.pair_candidate(j, jobs, areas, blockers, claim) if blockers else None
             if blockers and not paired:
+                if stage and self.advance_after_delivery(j, u, areas, release):
+                    continue
                 waits[name] = dict(blockers=blockers, job=j['id'])
                 self.waiting[j['id']] = '入口 ' + j['approach_stop'] + '，等候 ' + ','.join(blockers) + ' 清场'
                 continue

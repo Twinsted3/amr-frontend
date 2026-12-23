@@ -644,6 +644,30 @@ class WorkshopAccess:
             ),
             '待料空驶超出车库或绑定信息不符',
         )
+        step = job.get('garage_pass')
+        if step:
+            prior = step['receipt']
+            delivery = step['delivery']
+            commands = step['segments']
+            require(
+                step['grant'] != step['successor'] == job['grant']
+                and prior['grant'] == step['grant']
+                and prior['map_id'] == step['map_id'] == delivery['map_id'] == self.mid
+                and prior['vehicle'] == step['vehicle'] == name
+                and prior['station'] == step['station'] == job['start'] == job['legs'][0][0][0]
+                and step['destination'] == job['approach_stop']
+                and not prior.get('released_ns') and commands
+                and prior['ids'] == [c['task_id'] for c in commands]
+                and commands[0]['source_id'] == step['start'] and commands[-1]['id'] == step['station']
+                and all(not c.get('operation') and not c.get('recognize') for c in commands)
+                and delivery.get('parked') and delivery['job'] == stage['job']
+                and delivery['vehicle'] == stage['vehicle'] and delivery['grant'] == stage['grant']
+                and delivery['tag'] == stage['tag'] and delivery['station'] == stage['source']
+                and 0 < prior['stopped_ns'] <= step['checked_ns']
+                and 0 < delivery['verified_ns'] <= step['checked_ns'],
+                '上次车库停稳、前车交货或两次许可衔接不符',
+            )
+            self.check_intent(dict(job, grant=step['grant']), 0, commands)
         if job['leg'] == 0:
             require(not stage.get('release') and not job.get('cargo_tag'), '取货条件未核清前只允许首段空驶')
             return

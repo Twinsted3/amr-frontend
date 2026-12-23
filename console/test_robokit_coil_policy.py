@@ -16,6 +16,46 @@ from robokit_coil_safety import spacing, separation
 
 class WorkshopStrategy(unittest.TestCase):
 
+    def test_independent_garage_advance_needs_both_real_stops_and_the_parent_terminal(self):
+        from robokit_coil_review import material_receipt
+        from copy import deepcopy
+
+        old = dict(ids=['one'], vehicle='V21', grant='first', leg=0, captured_moves=True,
+                   commit_ns=3, before_send=4, enter=5, ack=6)
+        new = dict(old, ids=['two'], grant='next', commit_ns=11, before_send=12, enter=13, ack=14)
+        road = dict(new, ids=['three'], leg=1, commit_ns=20, before_send=21, enter=22, ack=23)
+        tasks = dict(back=dict(batches=[old, new, road]),
+                     out=dict(complete_ns=9, batches=[dict(grant='g', ids=['outbound'], vehicle='V1', ack=1)]))
+        release = dict(parked=True, job='out', vehicle='V1', grant='g', station='BP10', source='BP09',
+                       tag=1005, map_id=2, verified_ns=9)
+        receipt = dict(grant='first', vehicle='V21', station='BL1', map_id=2, ids=['one'], stopped_ns=8)
+        job = dict(
+            id='back', grant='next', map_id=2, vehicle='V21', start='BL1', approach_stop='BL0',
+            stock_after=['out'], stock_moves=[['BP10', 'BP09', 1005]],
+            completed_legs=[[dict(source_id='BL1', id='BL0', task_id='two')]],
+            garage_pass=dict(receipt=receipt, start='BL2', station='BL1', grant='first', delivery=release,
+                             vehicle='V21', destination='BL0', map_id=2, successor='next', checked_ns=10,
+                             segments=[dict(source_id='BL2', id='BL1', task_id='one')]),
+            material_stage=dict(job='out', vehicle='V1', grant='g', segment='outbound', map_id=2, tag=1005,
+                                source='BP10', target='BP09', authority='next', assigned='V21',
+                                release=release, observed_ns=2, bins=[14,15], rechecked_ns=17),
+            approach_receipt=dict(receipt, grant='next', ids=['two'], station='BL0', stopped_ns=16, released_ns=19),
+        )
+
+        def check(row, terminal):
+            errors = []
+            material_receipt(row, old, tasks, terminal, errors, {'BL1':['B','gate'], 'BL0':['B','gate']})
+            return errors
+
+        times = {'one': 7, 'two': 15}
+        self.assertEqual(check(job, times), [])
+        self.assertTrue(check(job, dict(times, one=9)))
+        self.assertTrue(check(job, dict(times, two=17)))
+        for field, value in [('checked_ns', 8), ('successor','stale'), ('delivery',dict(release,verified_ns=8))]:
+            changed = deepcopy(job)
+            changed['garage_pass'][field] = value
+            self.assertTrue(check(changed, times))
+
     def test_confirmation_requires_a_fresh_matching_admission_for_each_13066(self):
         from robokit_coil_audit import controller_receipts
 

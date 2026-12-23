@@ -2290,6 +2290,71 @@ class WorkshopTests(unittest.TestCase):
         old['state'] = 'executing'
         self.assertIsNone(w.earlier_at_gate(job, {'red'}, clock=22))
 
+    def test_new_garage_permit_keeps_old_receipt_and_cannot_cross_the_first_aisle(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures, s.busy = {}, [], set()
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan)
+        s.controls, s.barrier_cells, s.reservations, s.deferred_path = dict(zones={}), set(), {}, None
+        s.road_holds, s.stop, s.work_exits = {}, SimpleNamespace(is_set=lambda: False), {}
+        gates = [('BS201', 'BL2'), ('BL2', 'BL1')]
+        commands = [dict(task_id=str(i), source_id=a, id=b) for i,(a,b) in enumerate(gates)]
+        u = SimpleNamespace(name='V21', observe=lambda: {})
+        old = dict(grant='first', station='BL1', vehicle='V21', map_id=2, ids=['0', '1'], stopped_ns=8)
+        stage = dict(
+            job='out', tag=1005, source='BP10', target='BP09', map_id=2, vehicle='V1', grant='parent',
+            segment='original', observed_ns=2, assigned='V21', authority='first', forecast=dict(joint_exit=True),
+        )
+        j = dict(
+            id='back', spec=dict(pickup='BP10',target='BP09'), kind='transport',
+            vehicle='V21', grant='first', leg=0, state='awaiting_road', map_id=2, start='BS201',
+            legs=[gates, [('BL1','BL0'),('BL0','B0'),('B0','BLOW')]], approach_stop='BL1',
+            goals=['BL1','BLOW','BW06'], stock_after=['out'], stock_moves=[['BP10','BP09',1005]],
+            dock_steps=[dict(motion='staging',goal='BL1'), dict(motion='approach')],
+            material_stage=stage, approach_receipt=old, segments=commands,
+        )
+        release = dict(job='out', tag=1005, station='BP10', vehicle='V1', grant='parent', parked=True,
+                       map_id=2, verified_ns=9)
+        s.dispatch_leg = Mock()
+        s.check_intent = Mock()
+        s.recheck_approach = Mock()
+        s.verify_fleet_control = Mock()
+        saved = copy.deepcopy(j)
+        for evidence in (None, dict(release, parked=False), dict(release, grant='stale')):
+            self.assertFalse(s.advance_after_delivery(j, u, {}, evidence))
+        block = s.roads().stop_cells('BL0')
+        self.assertFalse(s.advance_after_delivery(j, u, {'V1':block}, release))
+        s.work_exits['V1'] = block
+        self.assertFalse(s.advance_after_delivery(j, u, {}, release))
+        self.assertEqual(j, saved)
+        s.work_exits.clear()
+        s.recheck_approach.side_effect = ValueError('旧段未核清')
+        with self.assertRaisesRegex(ValueError, '旧段未核清'):
+            s.advance_after_delivery(j, u, {}, release)
+        self.assertEqual(j, saved)
+        s.dispatch_leg.assert_not_called()
+        s.recheck_approach.side_effect = None
+        self.assertTrue(s.advance_after_delivery(j, u, {}, release))
+        self.assertEqual(j['legs'][0], [('BL1','BL0')])
+        self.assertEqual(j['legs'][1][0], ('BL0','B0'))
+        self.assertNotEqual(j['grant'], old['grant'])
+        self.assertEqual(j['garage_pass']['segments'], commands)
+        s.check_material_stage(j, 'V21')
+        self.assertEqual(s.check_intent.call_args.args[0]['grant'], 'first')
+        s.dispatch_leg.assert_called_once()
+        self.assertFalse(s.advance_after_delivery(j, u, {}, release))
+        for delta in [dict(successor='other'), dict(station='BL0'), dict(delivery=dict(release,tag=1111)),
+                      dict(receipt=dict(old,ids=['unrelated']))]:
+            with self.assertRaises(ValueError):
+                s.check_material_stage(dict(j,garage_pass=dict(j['garage_pass'],**delta)), 'V21')
+
     def test_pallet_return_predicts_only_a_confirmed_pair_of_crossing_exits(self):
         from common.maps import parse_map
         from field.robokit_fleet import RoboKitFleet

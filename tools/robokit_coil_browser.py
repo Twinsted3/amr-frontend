@@ -99,7 +99,14 @@ def verify_returns(jobs):
             assert stage['authority'] == gate['grant'] == b['grant']
             assert release['station'] == target and stage['source'] == target
             assert release['verified_ns'] <= stage['rechecked_ns'] <= gate['released_ns']
-            assert gate['stopped_ns'] <= gate['released_ns'] <= b['wire_sends'][1]['begin_send_ns']
+            onward = next(w for w in b['wire_sends'] if w['grant'] == gate['grant'] and w['leg'] == 1)
+            assert gate['stopped_ns'] <= gate['released_ns'] <= onward['begin_send_ns']
+            if b.get('garage_pass'):
+                prior = b['garage_pass']
+                assert prior['receipt']['grant'] == b['wire_sends'][0]['grant'] != gate['grant']
+                assert prior['receipt']['stopped_ns'] <= prior['checked_ns'] <= b['wire_sends'][1]['begin_send_ns']
+                assert prior['delivery']['verified_ns'] >= a['complete_ns']
+                assert b['wire_sends'][1]['leg'] == 0 and b['wire_sends'][1]['grant'] == gate['grant']
             first = b['dock_steps'][0]
             assert b['legs'][0][-1][1] == gate['station'] == first['goal']
             assert first['stage'] == 'approach' and first['motion'] == 'staging'

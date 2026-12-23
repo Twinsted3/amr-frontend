@@ -470,6 +470,43 @@ def material_receipt(job, first, tasks, terminal, issues, stations):
         ),
         {},
     )
+    step = job.get('garage_pass')
+    if step:
+        old = step['receipt']
+        commands = step['segments']
+        delivery = step['delivery']
+        current = batches[1] if len(batches) >= 2 else {}
+        previous_done = terminal.get(first['ids'][-1])
+        first_times = [
+            parent.get('ack'), stage.get('observed_ns'), first.get('commit_ns'), first.get('before_send'),
+            first.get('enter'), first.get('ack'), previous_done, old.get('stopped_ns'),
+            step.get('checked_ns'), current.get('commit_ns'), current.get('before_send'), current.get('enter'),
+        ]
+        if not (
+            all(first_times) and first_times == sorted(first_times)
+            and first.get('captured_moves') and not first.get('before') and first['leg'] == 0
+            and old['vehicle'] == step['vehicle'] == first['vehicle'] == current['vehicle']
+            and step['map_id'] == old['map_id'] == delivery['map_id'] == job['map_id']
+            and first['grant'] == old['grant'] == step['grant'] != step['successor'] == current['grant']
+            and current['grant'] == job['grant'] and not old.get('released_ns')
+            and old['ids'] == first['ids'] == [c['task_id'] for c in commands]
+            and commands[0]['source_id'] == step['start']
+            and commands[-1]['id'] == old['station'] == step['station'] == job['start']
+            and all(
+                not c.get('operation') and not c.get('recognize')
+                and (stations[c['id']][1] in ('stop', 'gate') or c['id'] == 'YOUT')
+                for c in commands
+            )
+            and step['destination'] == job['approach_stop']
+            and delivery.get('parked') and delivery['job'] == stage['job']
+            and delivery['station'] == stage['source'] and delivery['tag'] == stage['tag']
+            and delivery['vehicle'] == stage['vehicle'] and delivery['grant'] == stage['grant']
+            and tasks[stage['job']]['complete_ns'] <= delivery['verified_ns'] <= step['checked_ns']
+        ):
+            issues.append([k, '车库前移前的实收、到位、交货或逐次授权缺证', first_times])
+        if not current:
+            return {}
+        first = current
     second = next((b for b in batches if b['grant'] == first['grant'] and b['leg'] == 1), {})
     gate = job.get('approach_receipt', {})
     commands = (job.get('completed_legs') or [job.get('segments', [])])[0]
