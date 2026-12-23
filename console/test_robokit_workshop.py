@@ -2392,6 +2392,73 @@ class WorkshopTests(unittest.TestCase):
                 expected = sorted(k for k, v in areas.items() if k != name and not full.isdisjoint(v))
                 self.assertEqual(check.blocked(name, parts), expected)
 
+    def test_staged_same_batch_preserves_an_independent_line_for_the_fourth_return(self):
+        import copy
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan)
+        s.policy = dict(mode='adaptive')
+
+        def transfer(source, target, parking):
+            return dict(
+                id=source,
+                kind='transport',
+                spec=dict(pickup=source, target=target, exit=parking),
+                auto_park=True,
+                received_ns=100,
+            )
+
+        head = transfer('YP02', 'YP01', 'YW03')
+        following = [
+            transfer('YP06', 'YP05', 'YW02'),
+            transfer('YP08', 'YP07', 'A41'),
+            transfer('YP04', 'YP03', 'A41'),
+        ]
+        s.material_holds = {r['id']: {'job': 'out-' + r['id']} for r in [head, *following]}
+        bids, offers = [], []
+        for number, gate, seconds in [
+            (43, 'YS003', 254.7),
+            (44, 'YS004', 258.4),
+            (45, 'YS005', 262.0),
+            (52, 'YS102', 258.8),
+            (62, 'YL2', 256.6),
+            (63, 'YL2', 256.6),
+        ]:
+            home, car = f'A{number}', f'V{number}'
+            stops = [gate, 'YT02', 'YP02', 'YT02', 'YT01', 'YP01', 'YT01', 'YW03']
+            path, _, distance = s.route(home, stops)
+            early = s.roads().window_cells(path[0], 'YW03')
+            offers.append((seconds, car, home, path, early, True, dict(approach_stop=gate, goals=stops)))
+            bids.append(
+                dict(robot=car, score=seconds, finish_s=seconds, empty_m=distance, predicted_soc=0.70)
+            )
+
+        def select(row=head, options=offers, others=following):
+            return s.staged_group_choice(row, options[0], options, bids, others)
+
+        before = copy.deepcopy((head, bids, following, s.material_holds))
+        best, proof = select()
+        self.assertIs(best, offers[4])
+        self.assertAlmostEqual(proof['extra_s'], 1.9)
+        self.assertEqual(set(proof['before']), {'YS004', 'YS005'})
+        self.assertEqual(set(proof['after']), {'YS003', 'YS004', 'YS005'})
+        self.assertEqual((head, bids, following, s.material_holds), before)
+        # No pressure if there are only two following jobs; no substitution
+        # from another release, for a nominated vehicle, or from a stale offer.
+        self.assertIsNone(select(others=following[:2])[1])
+        self.assertIsNone(select(others=[*following[:2], dict(following[2], received_ns=130)])[1])
+        self.assertIsNone(select(dict(head, spec=dict(head['spec'], robot='V43')))[1])
+        self.assertIsNone(select(options=offers[:3])[1])
+        self.assertIs(select(options=offers[:4])[0], offers[3])
+        s.policy['mode'] = 'classic'
+        self.assertIsNone(select()[1])
+
     def test_single_stall_departure_is_not_a_free_choice_of_hold_point(self):
         from common.maps import parse_map
         from field.robokit_fleet import RoboKitFleet, sweep

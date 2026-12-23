@@ -2412,6 +2412,9 @@ class RoboKitFleet(
                 best, future = self.protect_next_move(
                     j, best, offers, pending[index + 1 : index + 9], idle, areas
                 )
+            staging = None
+            if material and checks:
+                best, staging = self.staged_group_choice(j,best,offers,bids,pending[index+1:index+32])
             _, name, start, legs, cells, detoured, plan = best
             if checks:
                 # Independently reconstruct the chosen envelope before dispatch.
@@ -2427,6 +2430,10 @@ class RoboKitFleet(
             if material:
                 require(j.get('material_stage') and j.get('approach_stop'), '准备接货必须分段授权')
                 j['selection']['reason'] += ' · 仅进车库等候点，待前车实物清场复核'
+            if staging:
+                j['selection']['staging'] = staging
+                j['selection']['reason'] += (' · 预计为同批后单保留的独立出库点由 '
+                                             +str(len(staging['before']))+' 增至 '+str(len(staging['after'])))
             if j.get('cooperation'):
                 j['selection']['reason']+=' · 留出 '+','.join(j['cooperation']['vehicles'])+' 出库通道'
             if joint:

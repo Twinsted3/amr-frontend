@@ -110,6 +110,101 @@ class ApproachGrants:
             return [early, rest, *legs[1:]], claim, section
         return None
 
+    def staged_group_choice(self, job, best, offers, bids, following):
+        """Do not consume the last independent approach for another return in this batch.
+
+        Only compare actual, otherwise eligible bids for *this* order.
+        A free first leg is an opportunity, not a promise that any future
+        pallet, parking place or production route will be available.
+        """
+        if (
+            not self.lab
+            or not self.cfg.get('zoning')
+            or self.policy['mode'] != 'adaptive'
+            or len(offers) < 2
+            or job['id'] not in self.material_holds
+            or job['kind'] != 'transport'
+            or not job.get('auto_park')
+            or job['spec'].get('robot')
+            or self.workshop_role(job['spec']['exit']) != 'wait'
+            or not all(o[6].get('approach_stop') and o[6]['goals'][-1] == job['spec']['exit'] for o in offers)
+        ):
+            return best, None
+        group = [
+            row
+            for row in following[:31]
+            if row['id'] in self.material_holds
+            and row['received_ns'] == job['received_ns']
+            and row['kind'] == 'transport'
+            and row.get('auto_park')
+            and not row['spec'].get('robot')
+            and self.workshop_match(best[1], row['spec']['pickup'])
+        ]
+        if not group:
+            return best, None
+        exits = []
+        for row in group:
+            end = row['spec']['exit']
+            if self.workshop_role(end) == 'wait':
+                try:
+                    exits.append(self.path(row['spec']['target'], end)[1])
+                except ValueError:
+                    return best, None
+        roads = self.roads()
+        quotes = {q['robot']: q for q in bids}
+        ranked = sorted(offers, key=lambda o: self.bid_order(quotes[o[1]]))
+        gates = {}
+        for _, name, _, legs, _, _, plan in ranked:
+            stop = plan['approach_stop']
+            at = roads.stop_cells(stop)
+            if any(not at.isdisjoint(exit_area) for exit_area in exits):
+                continue
+            gates[name] = (stop, at, self.route_area([legs[0]]))
+
+        def remaining(offer):
+            # Each following truck must have its own disjoint garage
+            # segment. Count a shared stop at most once. The chosen car's
+            # remaining work includes its protected return into the garage.
+            own = offer[1]
+            claim = self.route_area([offer[3][0]])
+            tail = self.route_area(offer[3][1:])
+            usable = {}
+            for n, (gate, at, entry) in gates.items():
+                if n == own or gate in usable or not at.isdisjoint(tail) or not entry.isdisjoint(claim):
+                    continue
+                if any(not used.isdisjoint(entry) for used in usable.values()):
+                    continue
+                usable[gate] = entry
+                if len(usable) == len(group):
+                    break
+            return tuple(usable)
+
+        baseline = remaining(best)
+        if len(baseline) == len(group):
+            return best, None
+        winner, free = best, baseline
+        # Once all following starts can fit, the sorted bids make this
+        # the earliest-finishing qualifying offer at the current weights.
+        for candidate in ranked:
+            if candidate[1] == best[1]:
+                continue
+            after = remaining(candidate)
+            if len(after) > len(free):
+                winner, free = candidate, after
+                if len(free) == len(group):
+                    break
+        if winner is best:
+            return best, None
+        return winner, dict(
+            original=best[1],
+            selected=winner[1],
+            following=[r['id'] for r in group],
+            before=list(baseline),
+            after=list(free),
+            parking=job['spec']['exit'],
+            extra_s=round(quotes[winner[1]]['finish_s'] - quotes[best[1]]['finish_s'], 4),
+        )
+
     def earlier_at_gate(self, job, mask, jobs=None, clock=None):
         """A departure must not acquire a new extension ahead of a stopped peer."""
         if not self.cfg.get('zoning'):
