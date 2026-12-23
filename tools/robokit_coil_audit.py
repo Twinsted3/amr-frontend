@@ -40,6 +40,52 @@ def duration(end, start):
     return round((end - start) / 1e6, 4) if end and start else None
 
 
+def calibrated_submission(ms, clocks, remote, lo, hi):
+    """Timestamp at submission, retaining the full observed drift for the 1 s test.
+
+    Use only the Edge and two-host monotonic samples. Do not fit against any
+    HTTP, queue or wire event. The local display interval stays in Edge time.
+    """
+    midpoint = (lo + hi) // 2
+    if not remote:
+        return midpoint, math.ceil((hi - lo) / 2), None
+    browser = min(clocks, key=lambda c: abs(c['samples'][0][1] - ms))['samples']
+    a = max(t0 - stamp * 1e6 for t0, stamp, t1 in browser)
+    b = min(t1 - stamp * 1e6 for t0, stamp, t1 in browser)
+    local = round((a + b) / 2)
+    sample_ns = round(ms * 1e6) + local
+    before = [r for r in remote if r['times'][-1][2] <= sample_ns]
+    after = [r for r in remote if r['times'][0][0] >= sample_ns]
+    if not before or not after:
+        raise ValueError('前端提交未被跨机采样包围')
+    bounds = []
+    for row in [before[-1], after[0]]:
+        times = row['times']
+        if not times or any(t1 < t0 for t0, server, t1 in times):
+            raise ValueError('跨机时钟样本倒序')
+        low = max(server - t1 for t0, server, t1 in times)
+        high = min(server - t0 for t0, server, t1 in times)
+        if high < low:
+            # No common intersection. Keep the outer hull, never a fitted latency.
+            low = min(server - t1 for t0, server, t1 in times)
+            high = max(server - t0 for t0, server, t1 in times)
+        bounds.append((low, high))
+    left = round(min(a, b)) + min(x[0] for x in bounds) - 300000
+    right = round(max(a, b)) + max(x[1] for x in bounds) + 300000
+    center = (left + right) // 2
+    return (
+        center,
+        max(center - lo, hi - center, right - center),
+        dict(
+            sample_ns=sample_ns,
+            offset_ns=center,
+            bracket_ns=[left, right],
+            before_ns=before[-1]['times'][-1][2],
+            after_ns=after[0]['times'][0][0],
+        ),
+    )
+
+
 def browser_times(root, errors):
     submits, shown, sources = {}, {}, []
     for path in sorted(root.glob('run-*/**/browser.json')):
@@ -64,14 +110,24 @@ def browser_times(root, errors):
             sources[-1]['skipped'] = '页面未完成初始化，无提交事件'
             if data.get('requests'):
                 errors.append([str(path), '页面未计时但已有写请求'])
+        anchors = {}
+        series = path.with_name('ssh-clock.json')
+        remote = read(series) if series.is_file() else None
+        if remote:
+            sources[-1]['brackets'] = []
         for event in data.get('events') or []:
-            stamp = round(event['ms'] * 1e6) + offset
             if event['event'] in ('form', 'submitted', 'execute'):
+                local, radius, pair = calibrated_submission(event['ms'], clocks, remote, lo, hi)
+                stamp = round(event['ms'] * 1e6) + local
+                if pair:
+                    sources[-1]['brackets'].append(dict(pair, ids=event['ids'], uncertainty_ns=radius))
                 for key in event['ids']:
-                    if key:
-                        submits.setdefault(key, (stamp, uncertainty))
+                    if key and key not in submits:
+                        submits[key] = stamp, radius
+                        anchors[key] = local
             elif event['event'] == 'shown' and event.get('received'):
-                shown.setdefault(event['id'], round((event.get('afterPaint') or event['ms']) * 1e6) + offset)
+                origin = anchors.get(event['id'], offset)
+                shown.setdefault(event['id'], round((event.get('afterPaint') or event['ms']) * 1e6) + origin)
     return submits, shown, sources
 
 
@@ -382,7 +438,12 @@ def audit(root):
                 accepted_ms=duration(a.get('enter'), start),
                 confirmation=a.get('kind'),
                 ms=ts,
-                within=ts is not None and ts >= 0 and ts + error / 1e6 <= 1000,
+                within=(
+                    ts is not None
+                    and j['received_ns'] >= start - error
+                    and start <= a['ack']
+                    and a['ack'] - start + error <= 1_000_000_000
+                ),
                 server_ack_ms=duration(a.get('reply_ns') or a.get('feedback_ns'), start),
                 displayed_ms=duration(shown.get(k), start),
                 first_movement_ms=duration(first_move, start),

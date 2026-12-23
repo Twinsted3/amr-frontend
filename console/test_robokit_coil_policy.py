@@ -15,6 +15,24 @@ from robokit_coil_safety import spacing, separation
 
 
 class WorkshopStrategy(unittest.TestCase):
+    def test_submission_clock_tracks_local_bracket_but_keeps_full_drift(self):
+        from robokit_coil_audit import calibrated_submission
+
+        clocks = [dict(samples=[[1000000, 0.0, 1200000], [2000000, 1.0, 2200000]])]
+        remote = [
+            dict(times=[[2000000, 3100000, 2200000]]),
+            dict(times=[[4000000, 5300000, 4200000]]),
+            dict(times=[[200000000, 251100000, 200200000]]),
+        ]
+        origin, error, evidence = calibrated_submission(2.0, clocks, remote, 1000000, 53000000)
+        self.assertEqual(origin, 2200000)
+        self.assertEqual(error, 50800000)
+        self.assertEqual(evidence['before_ns'], 2200000)
+        self.assertEqual(evidence['after_ns'], 4000000)
+        self.assertEqual(calibrated_submission(2.0, clocks, [], 0, 11), (5, 6, None))
+        with self.assertRaises(ValueError):
+            calibrated_submission(2.0, clocks, remote[1:], 1000000, 53000000)
+
     def test_minimax_then_sum(self):
         # Greedy would pick A for order 1 and delay order 2 by 40 seconds.
         rows = {1: {'A': 6.67, 'B': 20}, 2: {'A': 8, 'B': 60}}
