@@ -506,11 +506,26 @@ class Traffic:
                 continue
             owner = occupied[target]
             blockers = self.blocking(name,claim,areas)
-            if blockers != [owner]:
+            if owner not in blockers:
                 continue
-            risk = self.gate_idle_risk(j,blockers,legs[0],idle)
+            if len(blockers) > 1:
+                # A stopped neighbour can block the *requester's* aisle while
+                # leaving the idle bay user's way home completely available.
+                # Check the bay as a separate resource. Never clear the aisle
+                # or give the waiting vehicle a permit through that neighbour.
+                if (self.controls['zones'] or self.barrier_cells or owner not in areas
+                        or self.blocking(name,self.roads().stop_cells(target),areas) != [owner]):
+                    continue
+                neighbours = [self.pending_release.get(n, {}) for n in blockers if n != owner]
+                if not all(r.get('state')=='holding' and r.get('map_id')==self.mid
+                           and r.get('gate_receipt',{}).get('run')==self.run_id
+                           and r.get('vehicle') not in self.cycle_next for r in neighbours):
+                    continue
+            risk = self.gate_idle_risk(j,[owner],legs[0],idle)
+            if risk and len(blockers)>1:
+                risk.setdefault('approach_blockers',blockers)
             if risk and not self.withdraw_gate(j,risk,areas,idle):
-                approved[name]=dict(job=j['id'],blockers=blockers,gate_risk=risk)
+                approved[name]=dict(job=j['id'],blockers=[owner],gate_risk=risk)
                 selected.add(target)
         if not approved:
             return set()

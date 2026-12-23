@@ -1121,6 +1121,58 @@ class WorkshopTests(unittest.TestCase):
         self.assertTrue(s.blocking('V73', s.roads().stop_cells('GEXT'), settled))
         self.assertEqual(first['plan'][0]['edges'], proof['edges'])
 
+    def test_vacate_bay_with_stopped_neighbour_still_in_approach(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan, yield_stations=['BW06'])
+        s.busy, s.barrier_cells, s.cases, s.cycle_next, s.reservations = set(), set(), {}, {}, {}
+        s.controls, s.run_id = dict(zones={}), 'turn'
+        s.performance = {'V11': dict(empty_speed_mps=1.8)}
+        s.conflicts, s.gate_conflicts, s.deferred_conflicts, s.latest_obstructions = {}, {}, {}, {}
+        from field.robokit_policy import checked_policy
+        s.policy = checked_policy({'mode': 'adaptive'})
+        s.supports = lambda *args: True
+        idle = {'V11': dict(current_station='BW06', battery_level=0.75)}
+        where = {'V11': 'BW06', 'V3': 'BS002', 'V12': 'BS102', 'V4': 'BS004'}
+        areas = {n: s.roads().stop_cells(z) for n, z in where.items()}
+        request = dict(
+            id='peak-V12', spec=dict(robot='V12', target='BW06'), kind='move', state='holding',
+            vehicle='V12', map_id=2, gate='BS102', grant='original', stopped_ns=6, received_ns=1,
+            created=1, priority=0, leg=0, goals=['BS102'], progress=[4],
+            segments=[dict(task_id='v12', id='BS102')],
+            gate_receipt=dict(run='turn'),
+        )
+        parked = dict(state='holding', map_id=2, vehicle='V3', gate_receipt=dict(run='turn'))
+        s.pending_release = {'V3': parked, 'V12': request}
+        orders = []
+        s.submit = lambda items, *args, **kw: orders.extend(items)
+        approach = s.route('BS102', ['BW06'])[1]
+        self.assertEqual(s.blocking('V12', approach, areas), ['V11', 'V3'])
+        for delta in [dict(state='unknown'), dict(gate_receipt=dict(run='old')), dict(map_id=1)]:
+            s.pending_release['V3'] = dict(parked, **delta)
+            self.assertFalse(s.prepare_gate_vacancies([request], idle, areas))
+        s.pending_release['V3'] = parked
+        blocked = dict(areas, V25=s.roads().stop_cells('BS101'))
+        s.pending_release['V25'] = dict(parked, vehicle='V25')
+        self.assertFalse(s.prepare_gate_vacancies([request], idle, blocked))
+        self.assertFalse(orders)
+        first = next(iter(s.deferred_conflicts.values()))
+        self.assertEqual(first['blockers'], ['V11'])
+        self.assertIn('V3', first['approach_blockers'])
+        self.assertEqual(len(s.prepare_gate_vacancies([request], idle, areas)), 1)
+        case = next(iter(s.cases.values()))
+        self.assertEqual(case['first_ns'], first['detected_ns'])
+        self.assertEqual([(o['robot'], o['target']) for o in orders], [('V11', 'A11')])
+        self.assertTrue(s.reservations[case['id']].isdisjoint(areas['V3']))
+        self.assertIn('V3', s.blocking('V12', approach, areas))
+        self.assertEqual(request['state'], 'holding')
+
     def test_secondary_advance_must_leave_adjacent_queue_a_return_window(self):
         from common.maps import parse_map
         from field.robokit_fleet import RoboKitFleet
@@ -1316,6 +1368,9 @@ class WorkshopTests(unittest.TestCase):
             specs={k: dict(j['spec']) for k, j in rows.items()},
             first_ns=5,
         )
+        # Match startup in the full fleet. Cold raster construction belongs to
+        # map initialization, outside the live arbitration time limit.
+        s.roads().prime()
         plan = s.gate_detour(case, rows, idle, areas)
         self.assertEqual(
             [(x['vehicle'], x['target']) for x in plan], [('V5', 'BW05'), ('V21', 'A21'), ('V22', 'BW07')]
