@@ -117,6 +117,47 @@ class Following:
             )
         return queue
 
+    def bay_predecessors(self, jobs, queue):
+        """Identify earlier users before choosing an optional second stop.
+
+        A truck may have advanced beyond its own garage aisle without yet
+        reaching the bay. It still needs the aisle to return later. Stopped
+        users keep their arbitration order. Moving users keep their grant.
+        """
+        if not self.lab or not self.cfg.get('zoning') or not queue:
+            return {}
+        bays = set(self.cfg.get('yield_stations', ()))
+        earlier, before = {}, {}
+        for row in jobs:
+            if row['state'] not in ('sending', 'checking', 'executing'):
+                continue
+            target = row['spec']['target']
+            if (
+                target in bays
+                and row['kind'] == 'move'
+                and row.get('vehicle')
+                and row.get('grant')
+                and row.get('map_id') == self.mid
+                and not any(row.get(k) for k in ('rotation_id', 'yield_order', 'dependency', 'windows'))
+                and row.get('goals')
+                and row['goals'][-1] in (row.get('gate'), target)
+            ):
+                earlier.setdefault(target, []).append(row['vehicle'])
+        for row in queue:
+            target = row['spec']['target']
+            if (
+                target not in bays
+                or row['kind'] != 'move'
+                or row.get('gate_receipt', {}).get('run') != self.run_id
+                or row.get('rotation_id')
+                or row.get('windows')
+            ):
+                continue
+            users = earlier.setdefault(target, [])
+            before[row['vehicle']] = tuple(users)
+            users.append(row['vehicle'])
+        return before
+
     def safe_approach_stops(self, job, blockers, stops):
         """Leave each preceding user's only way into its home bay available."""
         if (
@@ -317,12 +358,58 @@ class Following:
             return
         return ([retreat], claim, back), sum(roads.edges[e]['length'] for e in retreat) + length
 
-    def imminent_returns(self, jobs, queue, areas):
-        """A short ordering preference for the last two segments into a contested bay.
+    def bay_exit(self, j):
+        """Forecast only. An actual departure always goes through vacate_idle."""
+        name = j['vehicle']
+        if (
+            j['kind'] != 'move'
+            or not name
+            or name not in self.cfg['zoning']['homes']
+            or j.get('yield_order')
+            or j.get('rotation_id')
+            or j.get('windows')
+            or j.get('cancel')
+            or j.get('cut')
+            or j.get('dependency')
+            or j.get('next_job')
+            or name in self.cycle_next
+            or not self.supports('yield', name)
+        ):
+            return
+        try:
+            _, mask, meters = self.path(j['spec']['target'], self.cfg['zoning']['homes'][name])
+        except ValueError:
+            return
+        soc = j.get('selection', {}).get('chosen', {}).get('predicted_soc', 0.0)
+        if soc >= 0.2 + meters * max(0.0005, self.performance[name].get('empty_soc_per_m', 0.0005)):
+            return mask
 
-        These masks are not occupancy or permissions. A free exit that the
-        next arrival would cut off can go first. Never wait for a forecast
-        across a parked obstruction or for a vehicle that is no longer moving.
+    def inbound_bay_leg(self, j):
+        """Extend the normal two-edge preference by one acknowledged approach edge."""
+        tx = (j.get('wire_sends') or [{}])[-1]
+        segments = j.get('segments') or []
+        states = j.get('progress') or []
+        return bool(
+            len(states) == len(segments)
+            and 2 in states[-3:]
+            and j.get('map_id') == self.mid
+            and j.get('grant')
+            and j.get('vehicle') == tx.get('vehicle')
+            and tx.get('grant') == j['grant']
+            and tx.get('leg') == j.get('leg')
+            and tx.get('reply_ns')
+            and segments
+            and tx.get('task_id') == segments[0]['task_id']
+            and segments[-1]['id'] == j['spec']['target']
+            and all(not step.get('operation') for step in segments)
+        )
+
+    def imminent_returns(self, jobs, queue, areas):
+        """Do not send a crossing approach across an available exit.
+
+        An inbound vehicle needs an actual final approach, a competing
+        follower and a free route all the way home. A forecast never
+        replaces a road grant or makes an occupied cell free.
         """
         if not queue or not self.lab or not self.cfg.get('zoning'):
             return {}
@@ -337,32 +424,73 @@ class Following:
             states = j.get('progress') or []
             if (
                 target not in due
+                or not n
                 or j['kind'] != 'move'
                 or j['state'] != 'executing'
                 or j['goals'][-1] != target
-                or j.get('yield_order')
-                or j.get('rotation_id')
-                or j.get('cancel')
-                or j.get('cut')
-                or j.get('dependency')
-                or not n
-                or n in self.cycle_next
-                or 2 not in states[-2:]
-                or not self.supports('yield', n)
+                or 2 not in states[-3:]
+                or (2 not in states[-2:] and not self.inbound_bay_leg(j))
             ):
                 continue
-            try:
-                _, mask, meters = self.route(target, [self.cfg['zoning']['homes'][n]])
-            except ValueError:
-                continue
-            soc = j.get('selection', {}).get('chosen', {}).get('predicted_soc', 0.0)
-            if soc >= 0.2 + meters * max(
-                0.0005, self.performance[n].get('empty_soc_per_m', 0.0005)
-            ) and not self.blocking(n, mask, areas):
+            mask = self.bay_exit(j)
+            if mask and not self.blocking(n, mask, areas):
                 exits[n] = mask
         return exits
 
-    def next_clear_window(self, j, edges, areas, blockers, moving):
+    def contested_bays(self, queue):
+        if not self.lab or not self.cfg.get('zoning'):
+            return set()
+        first, due = set(), set()
+        for j in queue:
+            target = j['spec']['target']
+            if j.get('kind') not in EMPTY or target not in self.cfg.get('yield_stations', ()):
+                continue
+            if target in first:
+                due.add(target)
+            first.add(target)
+        return due
+
+    def meeting_at_stop(self, j, stop, tail, blockers):
+        """Avoid creating two opposing queues with an optional short advance.
+
+        The incoming neighbour is still moving. Look at both shortest
+        continuations from the two proposed stops, without changing either
+        current claim. Never require another truck to follow a forecast.
+        """
+        if not self.lab or not self.cfg.get('zoning') or not tail:
+            return False
+        roads = self.roads()
+        for name in blockers:
+            other = getattr(self, 'pending_release', {}).get(name)
+            if (
+                not other
+                or other.get('state') != 'executing'
+                or other.get('map_id') != self.mid
+                or not other.get('grant')
+                or other.get('vehicle') != name
+                or not self.ordinary_stop(other)
+                or not other.get('goals')
+                or other['goals'][-1] != other['gate']
+                or other.get('yield_order')
+                or other.get('cancel')
+                or other['gate'] == other['spec']['target']
+                or other['spec']['target'] == j['spec']['target']
+            ):
+                continue
+            gate = other['gate']
+            if all(roads.stop_cells(gate).isdisjoint(roads.cells(a, b)) for a, b in tail):
+                continue
+            try:
+                _, other_tail, _ = self.path(gate, other['spec']['target'])
+            except ValueError:
+                continue
+            if not other_tail.isdisjoint(roads.stop_cells(stop)) and other_tail.isdisjoint(
+                roads.stop_cells(j['gate'])
+            ):
+                return True
+        return False
+
+    def next_clear_window(self, j, edges, areas, blockers, moving, predecessors=()):
         if (
             not self.cfg.get('zoning')
             or j['kind'] not in ('move', 'return')
@@ -398,7 +526,9 @@ class Following:
                 exclusions['return', n] = exit_route
         granted = self.roads().approach(
             edges,
-            self.safe_approach_stops(j, blockers, self.cfg.get('holding_stations', [])),
+            self.safe_approach_stops(
+                j, set(blockers).union(predecessors), self.cfg.get('holding_stations', [])
+            ),
             exclusions,
             name,
         )
@@ -407,5 +537,7 @@ class Following:
         legs, mask = granted
         node = legs[0][-1][1]
         if node == j['gate'] or node in j['goals'] or node == j['start']:
+            return
+        if self.meeting_at_stop(j, node, edges[len(legs[0]) :], blockers):
             return
         return legs, mask, node

@@ -1817,6 +1817,9 @@ class RoboKitFleet(
         moving={x['vehicle'] for x in jobs if x.get('vehicle') and x['state']=='executing'}
         queue_at_stop = self.gate_queue(jobs)
         imminent = self.imminent_returns(jobs, queue_at_stop, areas)
+        predecessors = self.bay_predecessors(jobs, queue_at_stop)
+        contested = self.contested_bays(queue_at_stop)
+        crossing = set(moving)
         for j in queue_at_stop:
             if self.ordinary_stop(j) and j.get('gate_receipt',{}).get('run') != self.run_id:
                 continue
@@ -1839,13 +1842,24 @@ class RoboKitFleet(
             else:
                 legs, claim, cost = self.route(j['gate'], [target])
             blockers = self.blocking(name, claim, areas)
-            advance=None if j.get('rotation_id') else self.next_clear_window(j,legs[0],areas,blockers,moving)
+            advance=None if j.get('rotation_id') else self.next_clear_window(
+                j,legs[0],areas,blockers,moving,predecessors.get(name,()))
             if (not blockers or advance) and not plan and not j.get('rotation_id') and j['kind']=='move':
                 planned_area = advance[1] if advance else claim
                 closing = [n for n,mask in imminent.items() if not mask.isdisjoint(planned_area)]
                 if closing:
                     self.waiting[j['id']] = '已停在 '+j['gate']+'，先保留临近到站车的可用出口 '+','.join(closing)
                     continue
+            turnover = None
+            if not blockers and target in contested and not plan and not j.get('rotation_id'):
+                exit_area = self.bay_exit(j)
+                if exit_area:
+                    blocked_exit = self.blocking(name,exit_area,areas)
+                    if not blocked_exit:
+                        turnover = exit_area
+                    elif set(blocked_exit) <= crossing:
+                        self.waiting[j['id']] = '同站有后车，先让在途车辆通过出口 '+','.join(blocked_exit)
+                        continue
             withdrawal = None
             if blockers and not advance:
                 risk = self.gate_idle_risk(j, blockers, legs[0], idle or {})
@@ -1882,6 +1896,9 @@ class RoboKitFleet(
             j['goals'].append(legs[0][-1][1])
             areas[name] = claim
             self.dispatch_leg(j, self.units[name])
+            crossing.add(name)
+            if turnover:
+                imminent[name]=turnover
 
     def observe_use(self, job):
         # Learn only from completed business grants on this map and this vehicle.

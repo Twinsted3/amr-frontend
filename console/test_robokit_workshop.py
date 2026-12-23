@@ -1332,6 +1332,118 @@ class WorkshopTests(unittest.TestCase):
         s.pending_release = {'V12': dict(lead, spec=dict(target='A12'), goals=['A12'], yield_order='turn')}
         self.assertIsNotNone(s.next_clear_window(waiter, edges, areas, ['V12'], {'V12'}))
 
+    def test_do_not_advance_two_trucks_into_opposing_stops(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        stops = [k for k, (_, r) in self.plan['stations'].items() if r == 'stop']
+        s.cfg = dict(zoning=self.plan, holding_stations=stops, yield_stations=['BW05', 'BW07'])
+        s.barrier_cells, s.reservations, s.controls = set(), {}, dict(zones={})
+        front = dict(
+            kind='move',
+            vehicle='V21',
+            state='executing',
+            grant='incoming',
+            map_id=2,
+            gate='BS003',
+            goals=['BS201', 'BS001', 'BS003'],
+            spec=dict(target='BW07'),
+        )
+        cross = dict(
+            kind='move',
+            vehicle='V5',
+            state='holding',
+            grant='next',
+            map_id=2,
+            leg=0,
+            start='A5',
+            gate='BS005',
+            goals=['BS005'],
+            spec=dict(target='BW05'),
+        )
+        s.pending_release = {'V21': front}
+        areas = {'V21': s.path('BS001', 'BS003')[1], 'V5': s.roads().stop_cells('BS005')}
+        edges = s.route('BS005', ['BW05'])[0][0]
+        original = s.roads().approach(edges, stops, areas, 'V5')
+        self.assertEqual(original[0][0][-1][1], 'BS004')
+        self.assertTrue(s.meeting_at_stop(cross, 'BS004', edges[1:], ['V21']))
+        self.assertIsNone(s.next_clear_window(cross, edges, areas, ['V21'], {'V21'}))
+        # Both heads now run toward BW05. An optional advance no longer
+        # occupies an opposing continuation.
+        s.pending_release['V21'] = dict(front, spec=dict(target='BW05'))
+        self.assertFalse(s.meeting_at_stop(cross, 'BS004', edges[1:], ['V21']))
+        self.assertEqual(s.next_clear_window(cross, edges, areas, ['V21'], {'V21'})[2], 'BS004')
+        self.assertEqual(areas['V21'], s.path('BS001', 'BS003')[1])
+
+    def test_same_bay_predecessor_preserves_its_aisle_even_before_the_final_leg(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures, s.run_id = {}, [], 'trial'
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        stops = [k for k, (_, r) in self.plan['stations'].items() if r == 'stop']
+        s.cfg = dict(zoning=self.plan, holding_stations=stops, yield_stations=['BW06', 'BW07'])
+        s.barrier_cells, s.reservations, s.controls, s.cycle_next = set(), {}, dict(zones={}), {}
+        front = dict(
+            kind='move',
+            vehicle='V21',
+            state='executing',
+            grant='first',
+            map_id=2,
+            gate='BS003',
+            goals=['BS201', 'BS001', 'BS003'],
+            spec=dict(target='BW07'),
+        )
+        second = dict(
+            id='second',
+            kind='move',
+            vehicle='V22',
+            state='holding',
+            grant='next',
+            map_id=2,
+            leg=0,
+            start='A22',
+            gate='BS202',
+            goals=['BS202'],
+            spec=dict(target='BW07'),
+            gate_receipt=dict(run='trial'),
+        )
+        crossing = dict(
+            kind='move', vehicle='V12', state='executing', goals=['BS002'], spec=dict(target='BW06')
+        )
+        s.pending_release = {'V21': front, 'V12': crossing, 'V22': second}
+        areas = {
+            'V21': s.route('BS001', ['BS003'])[1],
+            'V12': s.route('BS101', ['BS002'])[1],
+            'V22': s.roads().stop_cells('BS202'),
+        }
+        # A different line can be the only physical blocker at this instant.
+        # The permitted prefix must not strand the first user in BW07.
+        edges = s.route('BS202', ['BW07'])[0][0]
+        prev = s.bay_predecessors([front, second, crossing], [second])
+        self.assertEqual(prev, {'V22': ('V21',)})
+        self.assertNotIn('BS201', s.safe_approach_stops(second, prev['V22'], stops))
+        self.assertIn('BS201', s.safe_approach_stops(second, ['V12'], stops))
+        before = s.next_clear_window(second, edges, areas, ['V12'], {'V12'})
+        self.assertEqual(before[2], 'BS201')
+        self.assertFalse(before[1].isdisjoint(s.path('BW07', 'A21')[1]))
+        self.assertIsNone(s.next_clear_window(second, edges, areas, ['V12'], {'V12'}, prev['V22']))
+        prior = dict(front, state='holding', gate_receipt=dict(run='trial'))
+        self.assertEqual(s.bay_predecessors([prior, second], [prior, second])['V22'], ('V21',))
+        self.assertEqual(s.bay_predecessors([prior, second], [second, prior])['V21'], ('V22',))
+        self.assertEqual(s.contested_bays([prior, second]), {'BW07'})
+        self.assertFalse(s.contested_bays([second]))
+        self.assertFalse(s.bay_predecessors([dict(front, map_id=1), second], [second])['V22'])
+        self.assertEqual(second['gate'], 'BS202')
+
     def test_only_free_imminent_returns_have_precedence_over_gate(self):
         from common.maps import parse_map
         from field.robokit_fleet import RoboKitFleet
@@ -1361,6 +1473,30 @@ class WorkshopTests(unittest.TestCase):
         self.assertFalse(prior['V84'].isdisjoint(s.route('GS201', ['GW06'])[1]))
         self.assertFalse(s.imminent_returns([lead], [], areas))
         self.assertFalse(s.imminent_returns([lead], [wait], dict(areas, V82=s.roads().stop_cells('GS102'))))
+        # A longer active inbound segment must also have grant-bound wire evidence.
+        current = dict(
+            lead,
+            leg=1,
+            grant='live',
+            map_id=2,
+            progress=[2, 1, 1],
+            segments=[
+                dict(task_id='first', id='GF1'),
+                dict(task_id='middle', id='GF2'),
+                dict(task_id='bay', id='GW05'),
+            ],
+            wire_sends=[dict(vehicle='V84', grant='live', leg=1, task_id='first', reply_ns=10)],
+        )
+        self.assertIn('V84', s.imminent_returns([current], [wait], areas))
+        for change in (
+            dict(wire_sends=[]),
+            dict(grant='new'),
+            dict(map_id=4),
+            dict(next_job='carried'),
+            dict(progress=[2, 1, 1, 1], segments=[dict(task_id='first', id='GF0'), *current['segments']]),
+            dict(segments=[dict(task_id='first', id='GW05', operation='ForkLoad')]),
+        ):
+            self.assertFalse(s.imminent_returns([dict(current, **change)], [wait], areas), change)
         for delta in (
             dict(progress=[4, 2, 1, 1]),
             dict(state='paused'),
