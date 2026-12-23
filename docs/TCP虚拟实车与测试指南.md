@@ -2,6 +2,77 @@
 
 此处用真实本机套接字和合成车辆验证完整服务。操作人员先按[README](../README.md)做首单。需要查找按钮、停机与处置步骤时用[手动操作指南](../手动操作指南.md)。需要读帧时对照[接口说明](系统接口与RoboKit对接说明.md)。下面命令在完整工程根目录运行。每轮使用独立目录，所有地址均为回环，勿接入现场。
 
+## 同图百车的复跑方法
+
+按[手动操作](../手动操作指南.md)配置回环机器。以下 PowerShell 在完整工程根目录运行。示例假定 `python` 已有 Playwright 和 psutil，并且安装了 Edge。浏览器脚本只访问本机实时 PID 匹配的 `simulated=true` 场景。每场用一个新目录，先准备车辆，再起采样，最后操作页面。不要在用户的业务库上执行。
+
+~~~powershell
+python -B tools/robokit_local.py runtime/coil-01 --scenario coil --source runtime/coil-1223/source.json --http 19060 --base 24004 --charge-rate 0.02
+~~~
+
+在第二个终端开启采样，第三个终端执行浏览器脚本。首次示例实际选取该目录的 `demo-orders.csv`。
+
+~~~powershell
+python -B tools/robokit_coil_monitor.py runtime/coil-01
+~~~
+
+~~~powershell
+python -B tools/robokit_coil_browser.py runtime/coil-01 sample
+python -B tools/robokit_local.py runtime/coil-01 --stop
+python -B tools/robokit_coil_review.py runtime/coil-01 runtime/coil-01/review-01
+~~~
+
+回环浏览器脚本默认目录为本次 `run-000N/edge`，如需在同库继续，使用新 `--name` 并先复核原号。脚本超时仅表示观察器未能按期确认，必须检查未结与车端状态。停止只在业务结束或有意保存保护现场时执行。停机后用新输出目录复算，禁止用覆盖结果的方式替换一次失败。
+
+| 浏览器场景 | 首次部署的额外参数与核对重点 |
+|---|---|
+| `sample`、`cas` | 三色示例原文件，或 BP09→BP10 的主表单与有效、无效行混合导入。两个模式使用不同空白目录。 |
+| `working-queue` | 仅标速，在 V1 已卸货清场但未停妥时再下独立的 BP01→BP02 自动搬运。核实车端追加和暂停期间后单无误动作，以原号继续。 |
+| `junction-rush`、`junction-equal`、`junction-aged` | 分别使用三套空白库。将 BRED、YBR、G0 临时设为容量 1。V1 先到，V41 后到。只改变后到优先级或提级阈值。绿车清场后，核对实际第二段放行顺序。 |
+| `timed-energy` | 固定 6 个低电初值，6 次各 3 笔，网页按 0、35、90、125、180、215 秒的计划提交。实测到达偏差、首次增电和 300 秒可用时间独立计量。 |
+| `staged` | 先给三辆车明确停靠要求。车端首批真实接单后再下三张同标签回程单。空载取货接近只能在独立车库等候点停稳。分别核首段确认、前车卸货驶离、站点复读和后车进场。 |
+| `parallel`、`hold-pair` → `resume-pair` | 分别验证蓝黄共用驶离线路、双工位同时作业。后两步在同一目录执行，按黄车暂停、蓝车卸完等出口、停止、`--resume --reacquire`、复核原号并继续的顺序。 |
+| `mixed` | 蓝 V1/V11 和绿 V71/V81/V91 先停指定站，再同时下两车与三车交叉停位的搬运订单。V1 实际载货后追加黄色高优先单，核实六次取卸、实际出口与两环所有成员复工。 |
+| `burst` | 一次 CSV 提交 100 笔，蓝 40、黄 30、绿 30，每个暂停位 5 辆依次占用。观察首批实收、等候点、闲车回库和全部原单排空，主动腾位另列。 |
+| `traffic`、`store-sharing` | 依次在两套新库复核封唯一出口后拒单、开通后设置容量 1 虚拟区段，以及 GIN/GOUT 同口待命、自动腾位和后续搬运。 |
+| `pickup-cas`、`pickup-recovery` | 前者通过原任务管理 CSV 及详情的“途中插充”，后者用车队页。分别使用空白库。 `--disturb V1=empty-failure --soc V71=0.66 --charge-rate 0.02`。V1 取货前实故障、同色车接手，V71 在途先插充后继续取货，V41 并行业务。 |
+| `peak-power` | 高于 20 桩的需求压力测试，与 300 秒同条件效率对照分开。将下方 24 车低电参数与标准部署参数放在同一条命令中，`--charge-rate` 只传一次。 |
+| `production` | 12 对工位全覆盖，去程在约 0、38、80、120 秒分别提交 3、1、2、6 单，第 210 秒提交 12 笔反向搬运。按实际网页事件计时，等积压清空。可另用 `--speed 6` 诊断，缩短到单间隔并取消标速惯性，不能并入标速结果。 |
+| `waves`、`flow` | 20 批指定车辆出库、返程各一次，用于逐车检查。另一场景为 3 单去程、3 单依赖实物返回，检查同货争用和安全直达。还要核对按共享出口切换车辆时的空驶停点、原托盘标签和清场后第二次授权。两种接续的原单都从前端提交计时。 |
+| `full` | 20 位全满，2/3/3 互等、满位自动回库、空闲车腾位。场景开跑前定义为可解。等待人工、重启或取消不视为自动成功。 |
+| `passing`、`follow`、`stores` | 各用新目录，查绿线分向会车、封路同向跟进和入出库待停位。 |
+| `ops` | `--disturb V10=empty-failure --soc V49=0.65 --soc V80=0.72`，核 V10 退役后由同色车接原单、V49 在途插充、V80 急单和恢复。 |
+| `forecast` | `--soc V49=0.215 --soc V79=0.218 --charge-rate 0.02`，区分指定低电业务前补能和已有行驶记录后的空闲预测。 |
+| `changes`、`cycle`、`variety` | 分别验原列表变更、同标签循环和回补、车队页多工位与交接待命。 |
+| `incident`、`restore` | 首启加 `--disturb V1=loaded-lock --disturb V41=wrong-token --disturb V71=empty-lock`。第一步结束时保存带货失权现场，`--stop`，同目录 `--resume --reacquire`，再以 `restore` 核对原授权、队列、实物和受限操作后继续。 |
+| `deviations` | `--navigation-error-mm V1=32 --alignment-error-mm V1=-4 --navigation-error-mm V41=53 --navigation-error-mm V71=-15 --alignment-error-mm V71=19`。应有 1 张完整搬运单和 2 张未决保护单。 |
+| `unavailable` | `--disturb V10=empty-failure --disturb V80=empty-failure --disturb V41=loaded-failure`。保持在线，先缩小同色可派池，再释放待命车。指定车故障和带货保护单保留原状态。 |
+
+在 Windows 的 PowerShell 中可以这样为高峰组生成参数。这里的电量与补能速度都是仿真初值。
+
+~~~powershell
+$ids = 9,10,19,20,29,30,39,40,2,4,49,50,59,60,69,70,42,79,80,89,90,99,100,72
+$low = foreach ($n in $ids) { '--soc', "V$n=0.18" }
+python -B tools/robokit_local.py runtime/peak-power-01 --scenario coil --source runtime/coil-1223/source.json --http 19060 --base 24004 --charging-strategy adaptive --charge-rate 0.02 @low
+~~~
+
+**充电对照。** 两个全新目录分别显式传入 `--charging-strategy fixed` 和 `--charging-strategy adaptive`。都加 `--charge-rate 0.02 --soc V9=0.18 --soc V10=0.18 --soc V49=0.18 --soc V50=0.18 --soc V79=0.18 --soc V80=0.18`。各运行一次浏览器场景 `timed-energy`，记录固定提交节奏和实际到单偏差。早期 `energy` 为上一批结束后才提交下一批的对照，两个场景的测量不要混用。监视器要覆盖首个低电需求后的 300 秒，且业务全部排空后再停。建议从就绪后至少记录 310 秒。若仍未排空，保留未达事实。两次同机顺序运行，逐车核对触发、接桩、增电、停供、离桩与完成。
+
+~~~powershell
+python -B tools/robokit_coil_compare.py runtime/fixed runtime/adaptive runtime/energy-comparison.json --seconds 300
+~~~
+
+**单向与回证回归。** 在工程根按前文配置好 Python 包搜索路径后执行以下测试。使用临时回环 TCP 控制器。构造 A1→S→T 单向边，验证未取权、反向、错向和重复段被拒。再检查 13066 重复或无对应入队的反例，以及部分 1110 不能提前结束计时。独立运行的 Windows 例子如下。
+
+~~~powershell
+$env:PYTHONPATH='tools;console;.'
+python -B -m unittest -v test_robokit_workshop.DirectedRouteTests test_robokit_workshop.ContinuationTests test_robokit_coil_policy.WorkshopStrategy
+~~~
+
+**两车忙车对照。** 改用 `--scenario pair --pair-distance 6.6 --http 19062 --base 45104`，省略车间源文件。执行 `short-cargo` 和 `long-cargo` 各一场，在 V1 剩余接近 5 秒或 40 秒时再下 C→D 的独立业务。`position-near-cargo` 和 `position-far-cargo` 用两套相同的空白 6.6 米双车图，只用定位接口设 V2 在 SIDE 和 A2，V1 均剩约 12 秒时提交新单。短余时加 `--soc V1=0.25` 检查低电淘汰，`detour-cargo` 关 B-X，`isolated-cargo` 再关 B-ALT，`blocked-cargo` 关 X-C 后复开，观察等待与原号恢复。`recover-blocked` 仅在确实保留 X-C 关闭与未发原单的断点使用。另可复核 `busy`、`both`、`pause`、`cancel`、`restart`。用 `--pair-fault fail-parent` 或 `--pair-fault drop-append` 配 `busy` 验连带取消和丢答。停机后执行 `python -B tools/robokit_coil_audit.py runtime/pair-01 --output runtime/pair-01/independent.json`。保留 `wire.jsonl` 的原始请求、回复与序号。
+
+**读取结果。** `review.json` 有原单、额外业务、即时和排空结果，`ledger.json` 可追溯至授权、入队、回包和动作，`replay.json` 为位姿和库存复算，`episodes.json` 保留去重关系，`dependencies.json` 区分车库空驶确认和前车交货后获准进入生产通道。`alignment.json` 列状态待同步的区间，使用本机事件时钟，独立于性能计时。`vacancy-clearance.json` 把提前释放的单车回库路段与控制器的缓冲段终态逐项交叉核实。冲突 CSV 中两车均到位、核实风险、提交意图、发布控制、车端入队与发送确认、末段完成和整单结束分列。订单、车辆、冲突 CSV 用于筛查。纳秒级长整数请在导入表格时按文本保留，统计使用 JSON 原值。没有可靠时钟或缺回证不补值。无碰撞或复核脚本成功退出只说明其核查项，没有自动给七项门槛判通过。端口、地址、脚本生成的场景和调查接口均限受控回环环境。
+
 ## 环境与隔离
 
 - 已用 Ubuntu 24.04、Python 3.12、Windows PowerShell 和 Edge 验证。回环服务、控制器、任务及几何核查工具依赖 Python 标准库和完整仓库中的共享模块。保留 `console`、`tools`、`dispatch_core` 和 `warehouse_dispatch_ws_20261104`，不需要启动 ROS 2 或机器人。运行 Git 来源对照或旧库升级另需 Git 和相应本地历史。自动 Edge 试验需在调用脚本的 Windows Python 环境中安装 Playwright 和 Microsoft Edge。

@@ -7,6 +7,15 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 from robokit_trial import Trial
+from robokit_coil_scenarios import (
+    SCENARIOS,
+    finish_variety,
+    pickup_recovery,
+    peak_power,
+    store_sharing,
+    traffic,
+    variety,
+)
 from robokit_orders_browser import FleetPage
 from robokit_local import read, latest, check_settings
 
@@ -20,7 +29,7 @@ OBSERVE = """
  const table = document.querySelector('#rk-jobs') || document.querySelector('#cas-task-table');
  new MutationObserver(()=>{
     for(const tr of table.querySelectorAll('tr[data-order]')){
-       const id=tr.dataset.order, state=(tr.querySelector('[data-state]')?.parentElement||tr.cells[3]).innerText, key=id+'|'+state;
+       const id=tr.dataset.order, state=(tr.querySelector('[data-state]')?.parentElement||tr.cells[3]).innerText, key=id+'|'+state+'|'+tr.dataset.received;
        if(seen.has(key))continue;
        seen.add(key);
        const row={event:'shown',id,state,vehicle:tr.querySelector('.cas-task-car')?.textContent.split(' ')[0] || tr.cells[1].textContent,received:tr.dataset.received==='true',ms:performance.now()};
@@ -64,10 +73,45 @@ def local(root, folder):
     return t
 
 
+def verify_returns(jobs):
+    """Reconcile original labels through either a direct return or a verified second truck."""
+    modes = {}
+    for k in ('blue', 'yellow', 'green'):
+        a, b = jobs[k], jobs[k + '-back']
+        source, target, tag = a['stock_moves'][0]
+        assert a['state'] == b['state'] == 'succeeded' and a['map_id'] == b['map_id']
+        assert tag and a['cargo_tag'] == b['cargo_tag'] == tag
+        assert b['stock_after'] == [a['id']] and b['stock_moves'] == [[target, source, tag]]
+        assert a['custody']['holder'] == target and b['custody']['holder'] == source
+        if a['vehicle'] == b['vehicle']:
+            proof = b['from_clearance']
+            assert a['successor'] == b['id'] and a['custody']['cleared'] == b['start']
+            assert proof['grant'] == a['grant'] and proof['job'] == a['id']
+            assert proof['verified_ns'] <= b['wire_sends'][0]['begin_send_ns']
+            modes[k] = 'direct'
+        else:
+            stage, gate = b['material_stage'], b['approach_receipt']
+            release = stage['release']
+            for proof in (stage, release):
+                assert proof['job'] == a['id'] and proof['grant'] == a['grant']
+                assert proof['map_id'] == a['map_id'] and proof['tag'] == tag and proof['vehicle'] == a['vehicle']
+            assert stage['assigned'] == gate['vehicle'] == b['vehicle']
+            assert stage['authority'] == gate['grant'] == b['grant']
+            assert release['station'] == target and stage['source'] == target
+            assert release['verified_ns'] <= stage['rechecked_ns'] <= gate['released_ns']
+            assert gate['stopped_ns'] <= gate['released_ns'] <= b['wire_sends'][1]['begin_send_ns']
+            first = b['dock_steps'][0]
+            assert b['legs'][0][-1][1] == gate['station'] == first['goal']
+            assert first['stage'] == 'approach' and first['motion'] == 'staging'
+            modes[k] = 'staged'
+    assert 'direct' in modes.values()
+    return modes
+
+
 class Session:
-    def __init__(self, t, page):
+    def __init__(self, t, page, *, prompt=None):
         self.t = t
-        self.ui = FleetPage(t, page)
+        self.ui = FleetPage(t, page, prompt=prompt)
         self.page = page
         self.clocks = []
         self.samples = []
@@ -107,7 +151,9 @@ class Session:
     def fill(self, order):
         ui = self.ui
         ui.enter(order['id'], order.get('type', 'move'), order.get('robot', ''), order['target'])
-        for name, value in [('pickup', 'pick'), ('exit', 'exit'), ('priority', 'priority')]:
+        # The real form retains the last priority between additions to the basket.
+        ui.select('priority', str(order.get('priority', 0)))
+        for name, value in [('pickup', 'pick'), ('exit', 'exit')]:
             if name in order:
                 ui.select(value, str(order[name]))
         if 'wait_s' in order:
@@ -272,7 +318,7 @@ class Session:
         page.screenshot(path=self.t.folder / 'finished.png')
         assert not self.ui.errors, self.ui.errors
 
-    def import_orders(self, name, rows, *, invalid=()):
+    def import_orders(self, name, rows, *, invalid=(), source=None):
         page = self.page
 
         def ctl(key):
@@ -280,8 +326,9 @@ class Session:
 
         if len(rows) > int(ctl('size').input_value()):
             ctl('size').select_option(str(next(k for k in (20, 50, 100) if k >= len(rows))))
-        csv = self.t.folder / (name + '.csv')
-        csv.write_text('单号,任务类型,车辆,取货点,目标点,停靠点,优先级,待命秒数\n' + '\n'.join(rows) + '\n', encoding='utf-8-sig')
+        csv = source or self.t.folder / (name + '.csv')
+        if not source:
+            csv.write_text('单号,任务类型,车辆,取货点,目标点,停靠点,优先级,待命秒数\n' + '\n'.join(rows) + '\n', encoding='utf-8-sig')
         ctl('import').click()
         with page.expect_response(lambda r: r.url.endswith('/api/field/preview-csv')) as response:
             ctl('file').set_input_files(csv)
@@ -459,10 +506,11 @@ class Session:
         self.page.wait_for_timeout(1500)
         self.page.screenshot(path=self.t.folder / 'dependent.png')
         self.drain(ids, 840)
-        for k in ('blue', 'yellow', 'green'):
-            a, b = self.job(k), self.job(k + '-back')
-            assert a['successor'] == b['id'] and a['vehicle'] == b['vehicle']
-            assert a['custody']['cleared'] == b['start'] and b['from_clearance']['grant'] == a['grant']
+        result = {k: self.job(k) for k in ids}
+        modes = verify_returns(result)
+        (self.t.folder / 'returns.json').write_text(
+            json.dumps(dict(modes=modes, jobs=result), ensure_ascii=False, indent=2), encoding='utf8'
+        )
         self.page.wait_for_timeout(1000)
         self.page.screenshot(path=self.t.folder / 'done.png')
         assert not self.ui.errors, self.ui.errors
@@ -507,7 +555,7 @@ class Session:
         self.page.wait_for_timeout(1500)
         self.page.screenshot(path=self.t.folder / 'finished.png')
 
-    def energy(self):
+    def energy(self, seconds=160):
         for i in range(3):
             for returning in (False, True):
                 orders = []
@@ -522,7 +570,7 @@ class Session:
                     )
                 self.send(*orders)
                 for order in orders:
-                    self.wait(order['id'], lambda j: j.get('state') == 'succeeded', 160)
+                    self.wait(order['id'], lambda j: j.get('state') == 'succeeded', seconds)
         self.page.wait_for_timeout(1200)
         self.page.screenshot(path=self.t.folder / 'energy.png')
         assert not self.ui.errors, self.ui.errors
@@ -577,9 +625,61 @@ class Session:
         assert not self.ui.errors, self.ui.errors
 
     def bid_trial(self, case):
+        closed = {'detour-cargo': ['B-X'], 'isolated-cargo': ['B-X', 'B-ALT'], 'blocked-cargo': ['X-C']}.get(
+            case, []
+        )
+
+        def switch(road, close):
+            self.ui.select('road', road)
+            with self.page.expect_response(lambda r: r.url.endswith('/api/field/fleet/tasks')) as r:
+                self.ui.click('close-road' if close else 'open-road')
+            assert r.value.ok, r.value.text()
+            assert (road in self.t.state()['closed_paths']) is close
+
+        if case == 'recover-blocked':
+            assert self.t.state()['closed_paths'] == ['X-C']
+            self.wait('running', lambda j: j['state'] == 'succeeded', 40)
+            assert self.job('late')['state'] == 'queued' and not self.job('late').get('wire_sends')
+            self.page.locator('#rk-traffic > summary').click()
+            self.ui.capture('blocked')
+            switch('X-C', False)
+            self.drain(['running', 'late'], 180)
+            self.page.wait_for_timeout(1000)
+            self.ui.capture('after')
+            assert self.job('late')['custody']['holder'] == 'D'
+            assert not self.ui.errors, self.ui.errors
+            return
+        if case.startswith('position-'):
+            settings = read(self.t.folder.parent.parent / 'demo.json')
+            state = self.t.state()
+            if (
+                settings.get('scenario') != 'pair'
+                or settings.get('pair_distance') != 6.6
+                or state.get('active_map_name') != 'continuation'
+                or not state['simulated']
+                or set(state['vehicles']) != {'V1', 'V2'}
+                or state['tasks']
+                or any(
+                    not v['online'] or not v['owned'] or not v['stopped'] for v in state['vehicles'].values()
+                )
+            ):
+                raise ValueError('位置对照仅用于空白 6.6 米双车隔离场景')
+            station = 'SIDE' if case == 'position-near-cargo' else 'A2'
+            result = self.t.command('locate', 'V2', station=station, angle=0, map_id=state['active_map_id'])
+            from robokit_trial import wait
+
+            wait(lambda: self.t.state()['vehicles']['V2']['station'] == station)
+            (self.t.folder / 'placement.json').write_text(
+                json.dumps(dict(result=result, vehicles=self.t.state()['vehicles']), ensure_ascii=False),
+                encoding='utf8',
+            )
+        if closed:
+            self.page.locator('#rk-traffic > summary').click()
+            for road in closed:
+                switch(road, True)
         self.send(dict(id='running', robot='V1', target='B'))
         self.wait('running', lambda j: j.get('state') == 'executing', 20)
-        remaining = 40 if case == 'long' else 5
+        remaining = 12 if case.startswith('position-') else 40 if case.startswith('long') else 5
         while True:
             state = self.t.state()
             x = state['vehicles']['V1']['pose'][0]
@@ -591,11 +691,36 @@ class Session:
         (self.t.folder / 'before-second.json').write_text(
             json.dumps(dict(state=state, remaining=seconds), ensure_ascii=False), encoding='utf8'
         )
-        self.send(dict(id='late', target='X'))
+        late = dict(id='late', target='X')
+        if case.endswith('-cargo'):
+            late.update(type='transport', pickup='C', target='D', exit='E')
+        self.send(late)
+        if case == 'blocked-cargo':
+            self.wait('running', lambda j: j.get('state') == 'succeeded', 30)
+            self.page.wait_for_timeout(1200)
+            row = self.job('late')
+            assert row['state'] == 'queued' and not row.get('wire_sends') and not row.get('vehicle')
+            (self.t.folder / 'unreachable.json').write_text(
+                json.dumps(self.t.state(), ensure_ascii=False), encoding='utf8'
+            )
+            self.ui.capture('blocked')
+            switch('X-C', False)
         self.wait('late', lambda j: j.get('state') in ('accepted', 'executing'), 15)
         self.page.wait_for_timeout(700)
         self.ui.capture('choice')
-        self.drain(['running', 'late'], 70)
+        self.drain(['running', 'late'], 160)
+        if case.startswith('position-'):
+            done = self.job('late')
+            assert done['vehicle'] == ('V2' if station == 'SIDE' else 'V1')
+            assert done['custody']['holder'] == 'D' and self.job('running')['state'] == 'succeeded'
+            assert len(done['selection']['alternatives']) >= 1
+        if case in ('detour-cargo', 'isolated-cargo'):
+            assert self.job('late')['vehicle'] == 'V2'
+            for road in reversed(closed):
+                switch(road, False)
+        if closed:
+            assert not self.t.state()['closed_paths']
+            assert self.job('late')['custody']['holder'] == 'D'
         assert not self.ui.errors, self.ui.errors
 
     def pair(self, case):
@@ -642,11 +767,27 @@ def run(root, case, name):
     t = local(root, folder)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel='msedge', headless=True)
-        page = browser.new_page(viewport={'width': 1600, 'height': 1000})
-        session = Session(t, page)
+        page = browser.new_context(viewport={'width': 1600, 'height': 1000}).new_page()
+        session = Session(t, page, prompt='2' if case == 'cycle' else None)
         try:
-            session.begin(case in ('cas', 'cs1', 'flow', 'passing', 'waves', 'full', 'changes'))
-            if case == 'cas':
+            session.begin(
+                case in ('cas', 'cs1', 'flow', 'passing', 'waves', 'full', 'changes') or case in SCENARIOS
+            )
+            if case in SCENARIOS:
+                SCENARIOS[case](session)
+            elif case == 'peak-power':
+                peak_power(session)
+            elif case == 'store-sharing':
+                store_sharing(session)
+            elif case == 'pickup-recovery':
+                pickup_recovery(session)
+            elif case == 'traffic':
+                traffic(session)
+            elif case == 'finish-variety':
+                finish_variety(session)
+            elif case == 'variety':
+                variety(session)
+            elif case == 'cas':
                 session.cas(case)
             elif case == 'cs1':
                 session.cs1()
@@ -664,7 +805,18 @@ def run(root, case, name):
                 session.waves()
             elif case == 'energy':
                 session.energy()
-            elif case in ('short', 'long'):
+            elif case in (
+                'short',
+                'long',
+                'short-cargo',
+                'long-cargo',
+                'position-far-cargo',
+                'position-near-cargo',
+                'isolated-cargo',
+                'blocked-cargo',
+                'detour-cargo',
+                'recover-blocked',
+            ):
                 session.bid_trial(case)
             elif case == 'forecast':
                 session.forecast()
@@ -686,8 +838,23 @@ if __name__ == '__main__':
     p.add_argument(
         'case',
         choices=[
+            *SCENARIOS,
+            'traffic',
+            'peak-power',
+            'store-sharing',
+            'pickup-recovery',
+            'variety',
+            'finish-variety',
             'short',
             'long',
+            'short-cargo',
+            'long-cargo',
+            'position-far-cargo',
+            'position-near-cargo',
+            'isolated-cargo',
+            'blocked-cargo',
+            'detour-cargo',
+            'recover-blocked',
             'busy',
             'cargo',
             'both',

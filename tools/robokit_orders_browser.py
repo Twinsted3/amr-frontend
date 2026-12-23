@@ -12,13 +12,13 @@ from robokit_trial import roster, wait
 
 
 class FleetPage:
-    def __init__(self, test, page):
+    def __init__(self, test, page, *, prompt=None):
         self.test = test
         self.page = page
         self.errors = []
         self.evidence = []
         page.on('pageerror', lambda exc: self.errors.append(str(exc)))
-        page.on('dialog', lambda d: d.accept())
+        page.on('dialog', lambda d: d.accept(prompt) if prompt is not None and d.type=='prompt' else d.accept())
         page.on('response', self.read)
         page.set_default_timeout(16000)
 
