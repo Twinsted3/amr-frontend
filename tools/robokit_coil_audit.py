@@ -40,6 +40,15 @@ def duration(end, start):
     return round((end - start) / 1e6, 4) if end and start else None
 
 
+def control_in_time(detected_ns, output_ns, confirmation_ns):
+    """Only a verified control can pass. Compare the publication clock before display rounding."""
+    return bool(
+        detected_ns and output_ns and confirmation_ns
+        and confirmation_ns >= detected_ns
+        and 0 <= output_ns - detected_ns <= 100_000_000
+    )
+
+
 def calibrated_submission(ms, clocks, remote, lo, hi):
     """Timestamp at submission, retaining the full observed drift for the 1 s test.
 
@@ -438,6 +447,7 @@ def audit(root):
                 accepted_ms=duration(a.get('enter'), start),
                 confirmation=a.get('kind'),
                 ms=ts,
+                response_ns=(a['ack'] - start) if ts is not None else None,
                 within=(
                     ts is not None
                     and j['received_ns'] >= start - error
@@ -660,6 +670,7 @@ def audit(root):
                     confirmed_ns_tcp=control['feedback_ns'],
                 )
         c['ms'] = duration(c['output_ns'], t0)
+        c['within'] = control_in_time(t0, c['output_ns'], c.get('confirmed_ns_tcp'))
         c['vehicle_feedback_ms'] = duration(c.get('confirmed_ns_tcp'), t0)
         if c['effective_job']:
             command = evidence[c['effective_job']]
@@ -696,8 +707,11 @@ def audit(root):
         else None,
         missing_display=sum(r['displayed_ms'] is None for r in timings),
         missing_server_ack=sum(r['server_ack_ms'] is None for r in timings),
-        above_1000=sum(r['ms'] is not None and r['ms'] > 1000 for r in timings),
-        uncertain=sum(r['ms'] is not None and r['ms'] <= 1000 and not r['within'] for r in timings),
+        above_1000=sum(r['response_ns'] is not None and r['response_ns'] > 1_000_000_000 for r in timings),
+        uncertain=sum(
+            r['response_ns'] is not None and r['response_ns'] <= 1_000_000_000 and not r['within']
+            for r in timings
+        ),
         **{
             metric: stats(r[metric] for r in timings)
             for metric in ('queue_ms', 'server_ack_ms', 'displayed_ms', 'first_movement_ms', 'complete_ms')
@@ -743,7 +757,7 @@ def audit(root):
         worst=next((r['id'] for r in sorted(timings, key=lambda r: r['ms'] or 0, reverse=True)), None),
         conflict_count=len(conflicts),
         conflict_ms=stats(c['ms'] for c in conflicts),
-        conflict_timely=sum(c['ms'] is not None and 0 <= c['ms'] <= 100 for c in conflicts),
+        conflict_timely=sum(c['within'] for c in conflicts),
         locks=Counter(c['phase'] for c in cases if c.get('kind') != 'idle_release'),
         relocations=Counter(c['phase'] for c in cases if c.get('kind') == 'idle_release'),
         original_control_ms=stats(c['original_ms'] for c in conflicts),

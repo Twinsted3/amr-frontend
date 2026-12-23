@@ -724,6 +724,7 @@ def review(root, folder):
             output_ns='输出 ns',
             confirmed_ns_tcp='车端回证 ns',
             ms='输出耗时 ms',
+            within='含真实回证且在 100 毫秒内发布',
             original_ms='本单真实输出 ms',
             vehicle_feedback_ms='回证耗时 ms',
             control_end_ns='控制单完成 ns',
@@ -742,7 +743,7 @@ def review(root, folder):
         folder / 'dependencies.json',
         {r['id']: r['stock_timeline'] for r in original if r.get('stock_timeline')},
     )
-    relevant = [r for r in original if r.get('ms') is not None and r['ms'] > 1000]
+    relevant = [r for r in original if r.get('response_ns') is not None and r['response_ns'] > 1_000_000_000]
     summary = dict(
         source=[read(run / 'ready.json').get('source') for run in sessions if (run / 'ready.json').is_file()],
         settings=settings,

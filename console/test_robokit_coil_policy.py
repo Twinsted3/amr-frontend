@@ -33,6 +33,20 @@ class WorkshopStrategy(unittest.TestCase):
         with self.assertRaises(ValueError):
             calibrated_submission(2.0, clocks, remote[1:], 1000000, 53000000)
 
+    def test_controls_use_integer_nanoseconds_and_need_independent_feedback(self):
+        from robokit_coil_audit import control_in_time, duration
+
+        t0 = 100000000000000
+        border = t0 + 100000000
+        self.assertEqual(duration(border + 1, t0), 100.0)
+        self.assertTrue(control_in_time(t0, border, border + 10000000))
+        self.assertTrue(control_in_time(t0, border, border - 1000))
+        self.assertFalse(control_in_time(t0, border + 1, border + 2))
+        self.assertFalse(control_in_time(t0, t0 - 1, border))
+        self.assertFalse(control_in_time(t0, border, None))
+        self.assertFalse(control_in_time(t0, None, border))
+        self.assertFalse(control_in_time(t0, border, t0 - 1))
+
     def test_minimax_then_sum(self):
         # Greedy would pick A for order 1 and delay order 2 by 40 seconds.
         rows = {1: {'A': 6.67, 'B': 20}, 2: {'A': 8, 'B': 60}}
