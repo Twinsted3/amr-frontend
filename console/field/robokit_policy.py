@@ -449,6 +449,8 @@ class Selection:
         chosen = next(b for b in ordered if b['robot'] == name)
         rank = self.priority_text[j['id']]
         reason = rank + ' · ' + MODE_NAMES[mode] + ' · ' + name + ' 预计 ' + str(chosen['distance_m']) + ' m'
+        if 'finish_s' in chosen:
+            reason+=f" · 预计 {chosen['finish_s']:.1f} 秒完工"
         alternative = j.get('energy', {}).get('alternative')
         if alternative:
             reason += f" · 选 {j['goals'][0]}，往返多 {alternative['extra_m']:.2f} m，"

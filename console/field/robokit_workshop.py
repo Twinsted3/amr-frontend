@@ -5,10 +5,18 @@ from field.robokit_evidence import require
 
 
 def validate_workshop(doc, policy):
+    require(isinstance(doc, dict), '须提交完整地图文档')
     require(bool(doc.get('coil')) == bool(policy), '车间图与受信分色清单必须同时使用')
     if not policy:
         return
-    require(doc['coil'].get('schema') == 1, '车间图缺少版本')
+    require(isinstance(doc['coil'], dict) and doc['coil'].get('schema') == 1, '车间图缺少版本')
+    if 'basis' in policy:
+        require(doc['coil'] == policy['basis'], '坐标基准或共享路段限制发生变化')
+        require(
+            len(doc['advancedPointList']) == len(policy['stations'])
+            and len(doc['advancedCurveList']) == len(policy['directions']),
+            '受信点或道路数发生变化',
+        )
     points = {p['instanceName']: p for p in doc['advancedPointList']}
     stations = policy['stations']
     require(set(stations) == set(points), '站点清单与受信车间部署不符')
@@ -25,7 +33,17 @@ def validate_workshop(doc, policy):
             require(
                 [p['pos']['x'], p['pos']['y']] == policy['coordinates'][name], '受限站点位置已变，请重新审核坐标及入口 ' + name
             )
+        if 'headings' in policy:
+            require([p.get('dir'), p.get('ignoreDir')] == policy['headings'][name], name + ' 停靠朝向有变')
         if role == 'work':
+            if 'cells' in policy:
+                cell = p.get('workcell')
+                require(
+                    isinstance(cell, dict)
+                    and {k: v for k, v in cell.items() if k != 'map_version'} == policy['cells'][name]
+                    and cell.get('map_version') == str(doc['header']['version']),
+                    name + ' 工艺或图版未核准',
+                )
             cell = p.get('workcell') or {}
             entry = cell.get('ingress', [None])[0]
             require(
@@ -47,6 +65,16 @@ def validate_workshop(doc, policy):
                     require(
                         abs(edge[f'controlPos{i}'][axis] - (x + i * (y - x) / 3)) < 1e-6, '禁止修改受限道路轨迹绕过车间分区'
                     )
+        if 'basis' in policy:
+            directions = [
+                p.get('int32Value') for p in edge.get('property', []) if p.get('key') == 'direction'
+            ]
+            require(
+                edge.get('clearance_width_m') == 5
+                and type(edge.get('drive_reverse')) is bool
+                and directions == [int(edge['drive_reverse'])],
+                '通道或行驶方向配置不符',
+            )
         seen[edge['instanceName']] = int(edge.get('drive_reverse', False))
     require(seen == policy['directions'], '有向道路、倒入或退出限制丢失，请核对车间图')
     for a, b in [('BRED', 'YRED'), ('BBR', 'YBR')]:

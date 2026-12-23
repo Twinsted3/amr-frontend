@@ -11,7 +11,7 @@
   };
   const priorities = {low: '低', medium: '中', high: '高'};
   const groups = {
-    holding:['paused','等待通行'],awaiting_receipt:['paused','待人工确认'],queued:['pending','待分配'], sending:['running','发送中'], checking:['running','核对中'],
+    awaiting_road:['paused','入口等候'],holding:['paused','等待通行'],awaiting_receipt:['paused','待人工确认'],queued:['pending','待分配'], sending:['running','发送中'], checking:['running','核对中'],
     paused:['paused','已暂停'], charging:['running','充电中'],
     standby:['running','待命中'],
     draft: ['pending', '待执行'], QUEUED: ['pending', '待分配'],

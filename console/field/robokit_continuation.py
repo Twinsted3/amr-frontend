@@ -37,11 +37,48 @@ def supports_append(u):
     )
 
 
+def live_prefix(dep):
+    """An earlier 3068 may have cancelled a suffix. Its IDs remain in the original intent."""
+    n = len(dep['segments'])
+    cut = dep.get('cut')
+    if not cut:
+        return n
+    index = cut['index']
+    require(
+        type(index) is int
+        and 0 <= index < n - 1
+        and dep['segments'][index]['task_id'] == cut['task_id']
+        and dep['segments'][index]['id'] == cut['target'] == dep['end'],
+        '插队截停点与授权不符',
+    )
+    return index + 1
+
+
+def after_cut(dep, states):
+    n = live_prefix(dep)
+    require(len(states) >= len(dep['segments']), '旧单缺少段回读')
+    require(all(s == 6 for s in states[n : len(dep['segments'])]), '未核清旧单截停点后的全部撤销段')
+    return states[:n] + states[len(dep['segments']) :]
+
+
 class Continuations:
     def appendable(self, j):
+        cut = j.get('cut')
+        urgent = (
+            cut
+            and self.cfg.get('zoning')
+            and j.get('interruption', {}).get('operation') == 'interpose'
+            and j['kind'] in ('move', 'return')
+            and j['leg'] == 0
+            and cut['index'] < len(j['segments']) - 1
+            and len(j['progress']) == len(j['segments'])
+            and all(s == 6 for s in j['progress'][cut['index'] + 1 :])
+            and 2 in j['progress'][: cut['index'] + 1]
+        )
         if (
             not self.cfg.get('append_routes')
             or not self.lab
+            or (cut and not urgent)
             or j['state'] != 'executing'
             or j['vehicle'] in self.busy
             or j['vehicle'] in self.cycle_next
@@ -53,7 +90,7 @@ class Continuations:
                 j.get(k)
                 for k in (
                     'exchange',
-                    'cut',
+                    'linked_cut',
                     'gate',
                     'change',
                     'cancel',
@@ -80,6 +117,8 @@ class Continuations:
 
     def time_left(self, parent, p):
         segs = parent['segments']
+        if parent.get('cut'):
+            segs = segs[: parent['cut']['index'] + 1]
         cursor = parent['progress'].index(2)
         seg = segs[cursor]
         endpoint = self.geometry['stations'][seg['id']]
@@ -124,7 +163,18 @@ class Continuations:
                 or head['received_ns'] >= job['received_ns']
             ):
                 continue
-            start = head['goals'][-1]
+            cut = head.get('cut')
+            if cut:
+                if (
+                    head['interruption']['ticket'] != job['id']
+                    or job['priority'] != 100
+                    or selected_vehicle(job) != name
+                ):
+                    continue
+            elif job['priority'] == 100 and selected_vehicle(job) and self.cfg.get('zoning'):
+                # Wait for an explicit operator decision to interpose a pinned urgent job.
+                continue
+            start = cut['target'] if cut else head['goals'][-1]
             u = self.units[name]
             try:
                 p = u.observe()
@@ -150,13 +200,8 @@ class Continuations:
                 combined = CellMask.combine((areas[name], claim))
                 require(not self.blocking(name, combined, areas), '续排道路或停靠位未获准')
                 proposal = self.bid(planned, name, meters, metrics, p['battery_level'], False)
-                eta = self.estimated_seconds(planned, legs, metrics) + remaining
-                proposal.update(
-                    remaining_s=round(remaining, 4),
-                    finish_s=round(eta, 4),
-                    score=round(eta + proposal.get('penalty_s', 0), 5),
-                    after=head['id'],
-                )
+                self.price_quote(planned, legs, metrics, proposal, remaining=remaining)
+                proposal['after'] = head['id']
                 bids.append(proposal)
                 offers.append((proposal['score'], name, start, legs, combined, plan, head, p))
             except (ValueError, KeyError) as e:
@@ -192,6 +237,9 @@ class Continuations:
             position=1,
             parent_revision=head['revision'],
         )
+        if head.get('cut'):
+            job['dependency']['cut'] = dict(head['cut'])
+            job['dependency']['withdrawn'] = head['progress'][live_prefix(job['dependency']) :]
         job['_link'] = head
         areas[name] = cells
         del self.busy_heads[name]
@@ -204,7 +252,9 @@ class Continuations:
             require(
                 dep['map_id'] == job['map_id']
                 and dep['vehicle'] == job['vehicle']
-                and dep['end'] == job['segments'][0]['source_id'] == dep['segments'][-1]['id'],
+                and dep['end']
+                == job['segments'][0]['source_id']
+                == dep['segments'][live_prefix(dep) - 1]['id'],
                 '前后单绑定与移动路径不符',
             )
             area = CellMask.combine(
@@ -241,7 +291,7 @@ class Continuations:
             u.owned(fresh['current_lock'])
             and load_matches(fresh['fork'])
             and 2 in states
-            and sequence_ok(states)
+            and sequence_ok(after_cut(dep, states))
             and all(check_route(sample, dep['segments'], states) for sample in (p, fresh, report))
             and (round(fresh['x'] * 2), round(fresh['y'] * 2)) in area
             and not self.stop.is_set()
@@ -261,7 +311,9 @@ class Continuations:
             and dep['grant'] == head['grant']
             and dep['leg'] == head['leg']
             and dep['segments'] == head['segments']
-            and dep['end'] == head['goals'][-1]
+            and dep.get('cut') == head.get('cut')
+            and (not dep.get('cut') or head['interruption']['ticket'] == child['id'])
+            and dep['end'] == (head['cut']['target'] if head.get('cut') else head['goals'][-1])
             and child['vehicle'] == head['vehicle']
             and child['map_id'] == head['map_id'] == self.mid
             and child['leg'] == 0
@@ -279,7 +331,7 @@ class Continuations:
         raw = statuses(u.wire.call(1110, {'task_ids': ids}))
         require(len(set(ids)) == len(ids) and set(raw) == set(ids), '续单回读 ID 不完整或重复')
         values = [raw[k] for k in ids]
-        valid = sequence_ok(values)
+        valid = sequence_ok(after_cut(child['dependency'], values))
         if head.get('linked_cut'):
             stop = ids.index(head['linked_cut']['task_id']) + 1
             valid = sequence_ok(values[:stop]) and all(c == 6 for c in values[stop:])
@@ -342,6 +394,7 @@ class Continuations:
         # intermediate point, never a dock, a junction, or an action segment.
         require(
             head['kind'] in ('move', 'return')
+            and not head.get('cut')
             and 'routes' in u.caps.interfaces
             and head['state'] == 'executing',
             '请在空载前序执行中选择安全截停点',
@@ -403,6 +456,30 @@ class Continuations:
             return
         self.verify_active(u)
         require(load_matches(p['fork']) and load_matches(u.wire.call(1028)), '接续点必须为空载')
+        if head.get('cut') and all(s == 4 for s in after_cut(dep, states)):
+            require(
+                not head.get('cancel')
+                and not head.get('linked_cut')
+                and all(s in (1, 2, 3, 4) for s in after),
+                '急单接续回读异常，保留原授权',
+            )
+            dep.update(released_ns=stamp, head_states=states)
+            # No stop is inferred from a queue query. Retain the *whole* old
+            # grant in the new task until it reaches a verified safe stop.
+            meta = head['interruption']
+            meta.update(
+                prefix_verified_ns=stamp,
+                old_grant=head['grant'],
+                segments=head['segments'],
+                states=states,
+                map_id=self.mid,
+                continuation=child['grant'],
+            )
+            head.pop('next_job')
+            with self.dispatch.lock, self.db:
+                self.suspend_interrupted(head, u, meta)
+                self.write_job(child, 'checking', '断点及撤销后缀已核实，保持联合路权至停稳', progress=after)
+            return
         if all(s == 4 for s in states):
             require(not head.get('cancel') and not head.get('linked_cut'), '截停结果与队列矛盾，待复核')
             if head['kind'] == 'transport':

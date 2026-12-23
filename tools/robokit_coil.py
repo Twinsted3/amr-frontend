@@ -101,25 +101,27 @@ class Workshop(Plan):
         return p['x'], p['y']
 
     def dock(self, name, entry, tip, index):
-        # Preserve CAD transfer position. On a short spur place the alignment
-        # stop further out into the aisle, never push a pallet into machinery.
+        # CAD stubs can be shorter than the fork-inclusive footprint. They
+        # determine the station, side and bearing, not a surveyed pallet pose.
+        # Keep the exact tip in evidence. Extend only the simulation bay,
+        # leaving its alignment point on the surveyed aisle by default.
         x, y = self.pos(entry)
         tx, ty = tip
         sign = math.copysign(1, ty - y)
         gap = abs(ty - y)
-        d = float(self.edits.pop(name, max(3.8, gap)))
+        depth = max(3.8, gap)
+        d = float(self.edits.pop(name, depth))
         if not math.isfinite(d) or not 3.6 <= d <= 6:
             raise ValueError(f'{name} 的动作点距离须在 3.6 至 6 米内')
         turn = name[0] + 'T' + name[2:]
-        desc = f'原图 #{index}，入口外移 {d - gap:.3f} m'
-        if abs(d - gap) > 0.001:
-            self.node(turn, tx, ty - sign * d, 'turn', desc)
+        assert turn == entry or abs(d - depth) > 0.001
+        if entry != turn:
+            self.node(turn, tx, y + sign * (depth - d), 'turn', f'修正 #{index}，人工调姿距离 {d:.3f} m')
             self.link(entry, turn)
-        else:
-            turn = entry
-            self.points[turn]['role'] = 'turn'
         yaw = -sign * math.pi / 2
-        self.node(name, tx, ty, 'work', f'原图 #{index}', 'ActionPoint', turn)
+        desc = f'仿真假设，原图 #{index} 端点 ({tx:.4f}, {ty:.4f})，沿支线外延 {depth-gap:.3f} m'
+        self.node(name, tx, y + sign * depth, 'work', desc, 'ActionPoint', turn)
+        self.points[name]['cad_tip'] = [tx, ty]
         for p in (turn, name):
             self.points[p].update(dir=yaw, ignoreDir=False)
         self.points[name]['workcell'] = dict(
@@ -184,10 +186,12 @@ class Workshop(Plan):
             for i, index in enumerate(indices, base):
                 stub = xy[index]
                 tx, ty = max(stub, key=lambda p: abs(p[1] - road_y))
-                entry = f'{start[0]}J{i:02}'
-                self.node(entry, tx, road_y, 'junction', f'修正 #{index}，投影到主路')
-                self.link(prev, entry)
                 name = f'{start[0]}P{i:02}'
+                offset = float(self.edits.get(name, 3.8))
+                manual = abs(offset - max(3.8, abs(ty - road_y))) > 0.001
+                entry = f"{start[0]}{'J' if manual else 'T'}{i:02}"
+                self.node(entry, tx, road_y, 'junction' if manual else 'turn', f'原图 #{index}，主路交点')
+                self.link(prev, entry)
                 self.dock(name, entry, (tx, ty), index)
                 if i % 2:
                     self.inventory[name] = 1000 + len(self.inventory) + 1
@@ -195,20 +199,27 @@ class Workshop(Plan):
         # Blue approaches the red branch only by this cut edge. No waiting
         # station, charger, garage, or connector exists anywhere past BRED.
         self.node('BEND', xy[13][0][0], low, source='原图 #13，蓝绿分界')
-        self.link('BJ05', 'BEND')
+        self.link('BJ05' if 'BJ05' in self.points else 'BT05', 'BEND')
         self.node('BENDT', xy[24][1][0], top, source='原图 #24，蓝绿分界')
-        self.link('BJ08', 'BENDT')
+        self.link('BJ08' if 'BJ08' in self.points else 'BT08', 'BENDT')
 
     def garages(self):
         vehicle = 0
         for color, count in COLORS.items():
             x0, y0 = self.pos(color + '0')
             direction = -1 if color == 'B' else 1
-            xx = x0 if color == 'B' else x0 + 10
+            xx = x0 + {'B': 0, 'Y': 10, 'G': 18}[color]
             prev = color + '0'
-            if xx != x0:
-                prev = self.node(color + 'OUT', xx, y0) if color != 'G' else self.node('GEXT', xx, y0)
-                self.link(color + '0', prev)
+            if color == 'Y':
+                # Set the six front bays back from the lower production entrances.
+                # Keep the original supply line and its blue crossing unchanged.
+                self.node('YTURN', xx, y0)
+                y0 -= 8
+                prev = self.node('YOUT', xx, y0)
+                self.chain('Y0', 'YTURN', prev)
+            elif color == 'G':
+                prev = self.node('GEXT', xx, y0)
+                self.link('G0', prev)
             far = None
             for row in range(count // 10):
                 y = y0 - 7 - row * 14
@@ -236,11 +247,11 @@ class Workshop(Plan):
                     self.link(far, end)
                 far = end
             # A second set on the outer edge near the production approaches.
-            front = prev = color + '0'
+            prev = color + '0'
             if color == 'Y':
-                front = prev = 'YOUT'
+                prev = 'YOUT'
             elif color == 'G':
-                front = prev = 'GEXT'
+                prev = 'GEXT'
             for i in range(count // 5):
                 x = xx + direction * (i + 1) * 6.6
                 point = self.node(f'{color}F{i}', x, y0, 'stop')
@@ -270,12 +281,50 @@ class Workshop(Plan):
     def policy(self):
         return dict(
             homes=self.homes,
+            kinematics=dict(
+                empty=1.8,
+                loaded=1.5,
+                reverse=0.4,
+                dock=0.28,
+                acceleration=0.55,
+                braking=0.75,
+                pivot=0.55,
+                bend=0.68,
+                radius=1.30,
+                empty_soc_per_m=0.0004,
+                loaded_soc_per_m=0.00055,
+            ),
+            headings={k: [p['dir'], p['ignoreDir']] for k, p in self.points.items()},
+            cells={
+                k: {x: y for x, y in p['workcell'].items() if x != 'map_version'}
+                for k, p in self.points.items()
+                if 'workcell' in p
+            },
+            basis=self.document()['coil'],
             initial_stock=self.inventory,
             coordinates={k: list(self.pos(k)) for k in self.points},
             stations={k: [p['zone'], p['role']] for k, p in self.points.items()},
             directions={e['instanceName']: int(e['drive_reverse']) for e in self.edges},
             red=['BP09', 'BP10'],
         )
+
+    def parking_clearance(self):
+        def distance(p, a, b):
+            u, v = b[0] - a[0], b[1] - a[1]
+            t = min(1, max(0, ((p[0] - a[0]) * u + (p[1] - a[1]) * v) / (u * u + v * v)))
+            return math.dist(p, (a[0] + t * u, a[1] + t * v))
+
+        pairs = [(e['startPos']['instanceName'], e['endPos']['instanceName']) for e in self.edges]
+        clearance = {}
+        for n, p in self.points.items():
+            if p['role'] in ('home', 'plug', 'wait'):
+                gap, a, b = min(
+                    (distance(self.pos(n), self.pos(a), self.pos(b)), a, b)
+                    for a, b in pairs
+                    if n not in (a, b)
+                )
+                clearance[n] = dict(nearest=[a, b], metres=round(gap, 4))
+        return clearance
 
     def audit(self):
         from collections import defaultdict
@@ -319,10 +368,14 @@ class Workshop(Plan):
         }
         assert all('B0' in visit(k) for k in ('BP09', 'BP10'))
         assert len(graph.workcells) == 24 and len(rows) == 100
+        gaps = self.parking_clearance()
+        if min(row['metres'] for row in gaps.values()) < 6.1:
+            raise ValueError('外围停车、暂停或充电位影响其他通道')
         return dict(
             points=len(self.points),
             edges=len(self.edges),
             vehicles=rows,
+            parking_clearance=gaps,
             roles=Counter(p['role'] for p in self.points.values()),
             red_length=math.dist(self.pos('BRED'), self.pos('BBR')),
             excluded=[7, 8],
@@ -354,7 +407,7 @@ class Workshop(Plan):
                         p['origin'],
                     ]
                 )
-        print({k: v for k, v in report.items() if k != 'vehicles'})
+        print({k: v for k, v in report.items() if k not in ('vehicles', 'parking_clearance')})
 
 
 def pair_map():

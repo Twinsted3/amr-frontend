@@ -1,0 +1,163 @@
+"""Workshop approach permits: a stopped, verified handoff before a contested production aisle."""
+import math
+import time
+
+from field.robokit_evidence import require, stationary, matching_position, load_matches, statuses
+from field.robokit_roads import CellMask
+from field.robokit_site import idle_queue
+from field.robokit_policy import business_rank
+
+
+class ApproachGrants:
+    def work_prefix(self, job, legs, plan, name, areas):
+        """Keep the next exit available. A later section has no authority to move."""
+        if (
+            not self.cfg.get('zoning')
+            or job['kind'] != 'transport'
+            or not plan.get('dock_steps')
+            or job.get('exchange')
+            or job.get('yield_order')
+            or plan['dock_steps'][0].get('motion') != 'approach'
+        ):
+            return None
+        # Both sides of the common throat have their own setback lines.
+        # BL0 and BF0 are outside the crossing of the blue and yellow approaches.
+        safe = {'YOUT', 'GEXT', 'BL0', 'BF0'}
+        parking = plan['goals'][-1]
+        roads = self.roads()
+        for i in reversed(range(1, len(legs[0]))):
+            gate = legs[0][i - 1][1]
+            if gate not in safe:
+                continue
+            early, rest = legs[0][:i], legs[0][i:]
+            claim = roads.window_cells(early, parking)
+            if self.blocking(name, claim, areas):
+                continue
+            # Never approach a waiting line that would obstruct another
+            # vehicle's committed return from a workcell.
+            if any(
+                n != name and not self.park_area(gate).isdisjoint(risk) for n, risk in self.work_exits.items()
+            ):
+                continue
+            approach = dict(
+                stage='approach',
+                goal=gate,
+                expected=None,
+                motion='staging',
+                travel=0.22,
+                payload=plan['dock_steps'][0]['payload'],
+            )
+            section = dict(
+                plan,
+                goals=[gate, *plan['goals']],
+                phases=['approach', *plan['phases']],
+                dock_steps=[approach, *plan['dock_steps']],
+                approach_stop=gate,
+            )
+            return [early, rest, *legs[1:]], claim, section
+        return None
+
+    def prepare_sections(self, jobs):
+        self.work_exits = {}
+        for j in jobs:
+            if j.get('vehicle') and j.get('approach_stop') and not j['leg']:
+                self.work_exits[j['vehicle']] = self.route_area(j['legs'][1:])
+
+    def route_area(self, legs):
+        roads = self.roads()
+        return CellMask.combine(roads.cells(a, b) for leg in legs for a, b in leg)
+
+    def stop_approach(self, j, u, p, states):
+        node = j['approach_stop']
+        require(
+            self.cfg.get('zoning')
+            and j['goals'][0] == node == j['legs'][0][-1][1]
+            and j['dock_steps'][0].get('motion') == 'staging'
+            and idle_queue(p)
+            and load_matches(p['fork'])
+            and load_matches(u.wire.call(1028))
+            and all(v == 4 for v in states),
+            '入口停车、回读或货物状态不符',
+        )
+        self.check_intent(j, 0, j['segments'])
+        stamp = time.perf_counter_ns()
+        if 'approach_receipt' in j:
+            self.recheck_approach(j, u, p)
+        self.save(
+            j,
+            'awaiting_road',
+            '已在入口外停稳，未授予下一段',
+            progress=states,
+            approach_receipt=dict(
+                station=node,
+                vehicle=u.name,
+                grant=j['grant'],
+                map_id=self.mid,
+                ids=[s['task_id'] for s in j['segments']],
+                stopped_ns=stamp,
+                push=p['create_on'],
+            ),
+        )
+
+    def recheck_approach(self, j, u, p, *, active=False):
+        node = j['approach_stop']
+        receipt = j['approach_receipt']
+        require(
+            j['kind'] == 'transport'
+            and j['leg'] == 0
+            and node == receipt['station'] == j['goals'][0]
+            and receipt['vehicle'] == u.name == j['vehicle']
+            and receipt['grant'] == j['grant']
+            and receipt['map_id'] == self.mid
+            and receipt['ids'] == [s['task_id'] for s in j['segments']]
+            and self.at(p, node)
+            and stationary(p)
+            and idle_queue(p)
+            and load_matches(p['fork'])
+            and statuses(p).get(receipt['ids'][-1]) == 4
+            and j['progress'] == [4] * len(j['segments']),
+            '入口等待期间车、货、位置或队列发生变化',
+        )
+        if active:
+            u.guard(loaded=False, reserve_soc=j['reserve_soc'])
+            self.verify_map(u, p)
+            self.check_intent(j, 0, j['segments'])
+            self.verify_active(u)
+            self.verify_roads(u)
+            self.verify_obstacles(j, u)
+            current = u.wire.call(1004)
+            require(
+                self.at(current, node)
+                and matching_position(p, current)
+                and all(v == 4 for v in self.read_segments(u, j, p)),
+                '入口停点或原段终态未确认',
+            )
+
+    def admit_sections(self, jobs, areas, waits):
+        if not self.cfg.get('zoning'):
+            return
+        clock = time.time()
+        waiting = [j for j in jobs if j['state'] == 'awaiting_road']
+        waiting.sort(
+            key=lambda j: (
+                business_rank(j, clock, self.policy)[0][0],
+                j['approach_receipt']['stopped_ns'],
+                j['received_ns'],
+            )
+        )
+        for j in waiting:
+            name = j['vehicle']
+            u = self.units[name]
+            claim = self.work_exits[name]
+            blockers = self.blocking(name, claim, areas)
+            if blockers:
+                waits[name] = dict(blockers=blockers, job=j['id'])
+                self.waiting[j['id']] = '入口 ' + j['approach_stop'] + '，等候 ' + ','.join(blockers) + ' 清场'
+                continue
+            self.recheck_approach(j, u, u.observe(), active=True)
+            self.verify_fleet_control(name, claim)
+            j['approach_receipt']['released_ns'] = time.perf_counter_ns()
+            j.setdefault('completed_legs', []).append(j['segments'])
+            j['leg'] = 1
+            areas[name] = claim
+            self.dispatch_leg(j, u)

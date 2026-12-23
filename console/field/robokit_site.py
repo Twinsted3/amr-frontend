@@ -57,6 +57,7 @@ def configuration(path):
             'idle_forecast',
             'zoning',
             'append_routes',
+            'charging_strategy',
             'yield_stations',
             'holding_stations',
             'clearance_stations',
@@ -147,10 +148,12 @@ def configuration(path):
         ids.add(r['id'])
         devices.add(r['device'])
         addresses.update(ports)
+    require('charging_strategy' not in cfg or cfg['mode']=='loopback' and cfg.get('zoning')
+            and cfg['charging_strategy'] in ('fixed','adaptive'),'桩位对照策略仅限隔离车间')
     policy = cfg.get('zoning')
     if 'zoning' in cfg:
         require(cfg['mode'] == 'loopback' and isinstance(policy, dict)
-                and set(policy) - {'initial_stock','coordinates'} == {'homes', 'stations', 'directions', 'red'}
+                and set(policy) - {'initial_stock','coordinates','kinematics','cells','headings','basis'} == {'homes', 'stations', 'directions', 'red'}
                 and set(policy['homes']) == ids and len(set(policy['homes'].values())) == len(ids)
                 and all(policy['stations'][h][1] == 'home' for h in policy['homes'].values()),
                 '车间分色须使用已登记的隔离车队及独立车位')
@@ -1181,6 +1184,21 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 angle = body.get('angle', next((v['dir'] for v in self.doc['advancedPointList']
                                                   if v['instanceName'] == station), 0) if self.cfg.get('zoning') else 0)
                 require(finite(angle) and abs(angle) <= math.pi, '朝向必须为弧度')
+                if self.cfg.get('zoning'):
+                    point = next(p for p in self.doc['advancedPointList'] if p['instanceName']==station)
+                    require(point.get('ignoreDir') or abs(math.remainder(angle-point['dir'],math.tau))<.0001,
+                            '车位方向必须符合当前标定')
+                    # Only dedicated homes are pairwise clear by construction at first commissioning.
+                    if self.workshop_role(station)!='home':
+                        target=self.roads().stop_cells(station)
+                        for n,peer in self.units.items():
+                            if n==name:
+                                continue
+                            live=peer.observe()
+                            self.verify_map(peer,live)
+                            require(stationary(live) and idle_queue(live),'其他车未停稳，不能重定位')
+                            other=self.roads().raster([dict(points=[(live['x'],live['y'])])])
+                            require(target.isdisjoint(other),'目标待停位或邻近通道已有车辆')
                 args = dict(x=x, y=y, angle=angle)
             if self.controls['zones']:
                 require(not args.get('isAuto'), '限流区生效时请指定定位站或坐标')

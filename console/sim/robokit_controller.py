@@ -226,7 +226,8 @@ class Controller(Motion, Vehicle):
             s[1012] = dict(s[1012], electric=int(value) if self.relay_feedback == 'number' else value)
         if self.queue:
             velocity = self.linear_speed if self.moving() else 0.0
-            s[1005].update(vx=velocity, is_stop=abs(velocity) < 1e-6)
+            omega = self.yaw_speed if self.moving() else 0.
+            s[1005].update(vx=velocity, w=omega, is_stop=abs(velocity) < 1e-6 and abs(omega)<1e-6)
         s[1300]['maps'] = list(self.maps)
         s[1007].update(
             battery_level=self.soc,
@@ -478,6 +479,10 @@ class Controller(Motion, Vehicle):
         if not depth:
             self.track.clear()
             self.phase = None
+        if self.zone and self.kinematic:
+            if not depth:
+                self.through.clear()
+            self.through.update(m['task_id'] for m in moves[:-1])
         for m in moves:
             self.commands[m['task_id']] = m.copy()
             self.history[m['task_id']] = 1 if self.queue else 2

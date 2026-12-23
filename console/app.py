@@ -85,6 +85,9 @@ def open_replay(path):
 
 
 class ConsoleServer(ThreadingHTTPServer):
+    # Browsers request multiple scripts and styles in parallel with live
+    # status queries. Keep the loopback listen queue above the default five.
+    request_queue_size = 64
     # Windows can otherwise allow multiple Python processes on the same address.
     allow_reuse_address = os.name != 'nt'
 
@@ -456,6 +459,9 @@ class Handler(BaseHTTPRequestHandler):
                     if path == '/api/field/map-application':
                         self.reply(rk.apply(body.get('id'),reference=body.get('reference',False)))
                         return
+                    if rk.cfg.get('zoning') and (path == '/api/maps' or re.fullmatch(r'/api/maps/[0-9]+/edit',path)):
+                        from field.robokit_workshop import validate_workshop
+                        validate_workshop(body.get('document' if path=='/api/maps' else 'map'),rk.cfg['zoning'])
                     rename = re.fullmatch(r'/api/maps/([1-9][0-9]{0,17})/rename', path)
                     if rename:
                         if set(body) != {'name'}:

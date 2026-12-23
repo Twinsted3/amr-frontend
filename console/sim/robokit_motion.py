@@ -8,6 +8,11 @@ from pathlib import Path
 import threading
 import time
 
+if __package__:
+    from .robokit_steering import route
+else:
+    from robokit_steering import route
+
 WRITE_LOCK = threading.Lock()
 
 
@@ -25,6 +30,8 @@ class Motion:
         self.linear_speed = 0.0
         self.last_saved = 0.0
         self.map_snapshot = None
+        self.through = set()
+        self.yaw_speed=0.
         self.fork.update(forward_val=0.0, forward_in_place=True)
         self.deleted_history = False
 
@@ -85,6 +92,7 @@ class Motion:
             maps=maps,
             stock=sorted(self.stock),
             track=list(self.track),
+            through=sorted(self.through),
             state=data,
             disabled=sorted(self.equipment.disabled),
             obstacles=self.equipment.obstacles,
@@ -136,6 +144,7 @@ class Motion:
                 raise ValueError('控制器保存的地图与版本不一致')
         self.stock = set(state['stock'])
         self.track = deque(state['track'])
+        self.through = set(state.get('through', []))
         self.equipment.disabled = set(state['disabled'])
         self.equipment.obstacles = state.get('obstacles', {})
         self.push_options = self.equipment.persistent_push = state['push']
@@ -226,6 +235,7 @@ class Motion:
             position=[round(self.x, 5), round(self.y, 5), round(self.angle, 6)],
             station=self.station,
             vx=round(self.linear_speed, 5),
+            omega=round(self.yaw_speed, 6),
             height=round(self.fork['fork_height'], 5),
             reach=self.fork.get('forward_val'),
             reach_done=self.fork.get('forward_in_place'),
@@ -270,10 +280,19 @@ class Motion:
         segment = self.queue.pop(0)
         self.finished = segment['task_id']
         self.history[self.finished] = 4
-        self.soc = max(0.0, self.soc - self.drain)
-        self.attached = self.types[self.station] == 'ChargePoint'
+        if not (self.kinematic and self.zone):
+            self.soc = max(0.0, self.soc - self.drain)
+        self.through.discard(self.finished)
+        self.attached = self.types.get(self.station) == 'ChargePoint'
         self.trace_motion('completed', segment)
         self.phase = None
+        if (self.queue and self.incident and not self.incident.fired
+                and self.incident.kind==('loaded-failure' if self.load else 'empty-failure')):
+            self.incident.fired=True
+            self.linear_speed=0.0
+            self.trace_motion('fault-at-stop',self.queue[0])
+            self.fail_segment('injected-failure')
+            return
         if self.queue and getattr(self, 'fail_after_stop', None) == self.finished:
             self.fail_after_stop = None
             self.fail_segment('injected-failure')
@@ -291,12 +310,80 @@ class Motion:
             self.linear_speed = 0.0
         self.checkpoint(True)
 
+    def workshop_drive(self, segment, dt, reverse, vmax):
+        phase = self.phase
+        if not self.track:
+            path, exit_speed = route(self,segment,vmax)
+            self.track.extend(path)
+            phase.update(rolling=len(path)>1,full_size=len(path),exit_speed=exit_speed, pivot=False)
+            self.trace_motion('reverse' if reverse else 'forward')
+        while self.track and dt > 1e-9:
+            x, y = self.track[0]
+            dx, dy = x - self.x, y - self.y
+            length = math.hypot(dx, dy)
+            if length < 1e-8:
+                self.x, self.y = self.track.popleft()
+                continue
+            bearing = math.remainder(math.atan2(dy, dx) + (math.pi if reverse else 0),math.tau)
+            delta = math.remainder(bearing-self.angle,math.tau)
+            if abs(delta)>.041:
+                # Only at a verified station, never roll sideways at a discontinuity.
+                self.linear_speed=0.
+                if not phase.get('pivot'):
+                    phase['pivot']=True
+                    self.trace_motion('pivot')
+                self.yaw_speed=math.copysign(.55,delta)
+                step=min(dt,abs(delta)/.55)
+                self.angle=math.remainder(self.angle+math.copysign(.55*step,delta),math.tau)
+                dt-=step
+                continue
+            self.yaw_speed=0.
+            self.angle=bearing
+            step=min(.025,dt)
+            arc=phase.get('rolling') and len(self.track) < phase['full_size']
+            if arc and not phase.get('arc_started'):
+                phase['arc_started']=True
+                self.trace_motion('bend')
+            exit_speed=phase.get('exit_speed',0.)
+            if len(self.queue)==1 and not arc:
+                exit_speed=0.
+            # Stop at any new cut target. A curved interior was reserved before departure.
+            limit=.68 if arc else vmax
+            velocity=min(vmax,limit,abs(self.linear_speed)+.55*step,math.sqrt(exit_speed**2+1.5*length))
+            self.linear_speed=-velocity if reverse else velocity
+            if arc and self.track:
+                self.yaw_speed=math.copysign(velocity/1.30,phase.setdefault("turn_sign",delta))
+            travel=min(length,velocity*step)
+            self.equipment.distance+=travel
+            self.soc=max(0.,self.soc-travel*(.00055 if self.load else .0004))
+            dt=max(0.,dt-travel/velocity)
+            self.station=''
+            if self.attached:
+                self.attached=False
+                self.trace_motion('undocked')
+            if travel<length:
+                self.x+=travel*dx/length
+                self.y+=travel*dy/length
+            else:
+                self.x,self.y=self.track.popleft()
+        if self.track:
+            return None
+        if phase.get('rolling'):
+            self.trace_motion('bend-exit')
+        else:
+            self.station=segment['id']
+        if not phase.get('exit_speed') or len(self.queue)==1:
+            self.linear_speed=0.
+        return dt
+
     def drive(self, segment, dt):
         key = segment['source_id'], segment['id']
         reverse = key in self.reverse
         vmax = min(self.speed, segment.get('max_speed', self.speed))
         if self.kinematic:
             vmax = min(vmax, .4 if reverse else 1.5 if self.load else 1.8)
+            if self.zone:
+                return self.workshop_drive(segment,dt,reverse,vmax)
         if not self.track:
             self.track.extend(self.tracks[key])
             self.trace_motion('reverse' if reverse else 'forward')
@@ -336,6 +423,7 @@ class Motion:
         return dt
 
     def advance(self, dt):
+        self.yaw_speed=0.
         if not self.queue:
             self.phase = None
             self.linear_speed = 0.0
@@ -387,13 +475,14 @@ class Motion:
                     self.lift_step(segment['fork_mid_height'], available - (dt or 0.0), False)
                 if dt is None:
                     break
-                if len(self.queue) == 1 and self.station in self.align_points and not op:
+                boundary = self.zone and self.kinematic and segment['task_id'] not in self.through
+                if (len(self.queue) == 1 or boundary) and self.station in self.align_points and not op:
                     delta = math.remainder(self.angles[self.station] - self.angle, math.tau)
                     if abs(delta) > .00001:
                         self.linear_speed = 0.0
                         self.stage('aligning', abs(delta) / .55)
                         continue
-                if len(self.queue) > 1 and not op:
+                if len(self.queue) > 1 and not op and not boundary:
                     self.complete_segment()
                     continue
                 self.linear_speed = 0.0
@@ -408,11 +497,13 @@ class Motion:
             if self.phase['name'] == 'aligning':
                 delta = math.remainder(self.angles[self.station] - self.angle, math.tau)
                 step = min(dt, self.phase['remaining'])
+                self.yaw_speed=math.copysign(.55,delta)
                 self.angle = math.remainder(self.angle + math.copysign(.55 * step, delta), math.tau)
                 self.phase['remaining'] -= step
                 dt -= step
                 if self.phase['remaining'] > 1e-8:
                     break
+                self.yaw_speed=0.
                 self.angle = self.angles[self.station]
                 self.trace_motion('aligned', segment)
                 self.stage('settling', .15)

@@ -863,7 +863,11 @@ class Equipment:
             for i, m in enumerate(p.queue):
                 if m['task_id'] != d['task_id']:
                     continue
-                # In the supported fixture all cut points are stoppable. No point action at the cut.
+                if not i and (p.phase or {}).get('rolling'):
+                    return dict(ret_code=40202)
+                # Withdraw through permission for a future cut. Never cut inside a committed bend.
+                if getattr(p, 'through', None):
+                    p.through.difference_update(s['task_id'] for s in p.queue[i:])
                 for row in p.queue[i + 1 :]:
                     p.history[row['task_id']] = 6
                 p.queue = p.queue[: i + 1]

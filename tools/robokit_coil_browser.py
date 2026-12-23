@@ -71,6 +71,13 @@ class Session:
         self.page = page
         self.clocks = []
         self.samples = []
+        self.network_errors = []
+        page.on(
+            'requestfailed',
+            lambda r: self.network_errors.append(
+                dict(ns=time.perf_counter_ns(), method=r.method, url=r.url, reason=r.failure)
+            ),
+        )
         self.db = sqlite3.connect(t.db.resolve().as_uri() + '?mode=ro', uri=True)
 
     def begin(self, cas=False):
@@ -86,6 +93,7 @@ class Session:
     def dump(self):
         data = dict(
             events=self.page.evaluate('window.amrTiming'),
+            network_errors=self.network_errors,
             calibrations=self.clocks,
             requests=self.ui.evidence,
             errors=self.ui.errors,
@@ -226,6 +234,117 @@ class Session:
         page.screenshot(path=self.t.folder / 'finished.png')
         assert not self.ui.errors, self.ui.errors
 
+    def import_orders(self, name, rows):
+        page = self.page
+
+        def ctl(key):
+            return page.locator('#cas-task-' + key)
+
+        csv = self.t.folder / (name + '.csv')
+        csv.write_text('单号,任务类型,车辆,取货点,目标点,停靠点,优先级,待命秒数\n' + '\n'.join(rows) + '\n', encoding='utf-8-sig')
+        ctl('import').click()
+        with page.expect_response(lambda r: r.url.endswith('/api/field/preview-csv')) as response:
+            ctl('file').set_input_files(csv)
+        assert response.value.ok, response.value.text()
+        preview = response.value.json()['rows']
+        assert len(preview) == len(rows) and all(x['status'] == 'ready' for x in preview), preview
+        self.clocks.append(calibrate(page))
+        with page.expect_response(lambda r: r.url.endswith('/api/field/fleet/tasks')) as response:
+            ctl('submit-batch').click()
+        assert response.value.ok, response.value.text()
+        page.locator('#cas-task-preview [data-status=submitted]').first.wait_for()
+        ctl('batch-dialog').locator('button[data-cas-close]').last.click()
+        print(name, '已提交', len(rows), flush=True)
+        self.dump()
+        return [r['order']['id'] for r in preview]
+
+    def drain(self, ids, seconds=240):
+        deadline = time.monotonic() + seconds
+        prev = None
+        while time.monotonic() < deadline:
+            states = [self.job(k).get('state') for k in ids]
+            finished = states.count('succeeded')
+            if prev != finished:
+                self.samples.append(dict(ns=time.perf_counter_ns(), ids=ids, states=states))
+                prev = finished
+            if finished == len(ids):
+                self.dump()
+                return
+            if set(states) & {'cancelled', 'failed', 'rejected'}:
+                break
+            self.page.wait_for_timeout(300)
+        raise TimeoutError([(k, self.job(k).get('state'), self.job(k).get('detail')) for k in ids])
+
+    def waves(self):
+        # Coverage trial. Bind each vehicle twice so a silent or stuck car cannot be hidden by load balancing.
+        for col in range(10, 0, -1):
+            for returning in (False, True):
+                rows = []
+                name = f'group-{col:02}-{int(returning)}'
+                for row in range(10):
+                    color = 'BBBBYYYGGG'[row]
+                    slot = row - {'B': 0, 'Y': 4, 'G': 7}[color] + 1
+                    n = 10 * row + col
+                    kind = '返程' if returning else '到站'
+                    target = f'A{n}' if returning else f'{color}W{slot:02}'
+                    rows.append(f'{name}-{n},{kind},V{n},,{target},,中,')
+                ids = self.import_orders(name, rows)
+                self.page.wait_for_timeout(1600)
+                self.dump()
+                if col in (10, 5, 1) and not returning:
+                    self.page.screenshot(path=self.t.folder / (name + '.png'))
+                self.drain(ids)
+        assert not self.ui.errors, self.ui.errors
+        self.page.wait_for_timeout(1500)
+        self.page.screenshot(path=self.t.folder / 'finished.png')
+
+    def energy(self):
+        for i in range(3):
+            for returning in (False, True):
+                orders = []
+                for color, n, slot in [('B', 1, 5), ('Y', 41, 4), ('G', 71, 4)]:
+                    orders.append(
+                        dict(
+                            id=f'service-{color}-{i}-{int(returning)}',
+                            robot=f'V{n}',
+                            type='return' if returning else 'move',
+                            target=f'A{n}' if returning else f'{color}W{slot:02}',
+                        )
+                    )
+                self.send(*orders)
+                for order in orders:
+                    self.wait(order['id'], lambda j: j.get('state') == 'succeeded', 160)
+        self.page.wait_for_timeout(1200)
+        self.page.screenshot(path=self.t.folder / 'energy.png')
+        assert not self.ui.errors, self.ui.errors
+
+    def operations(self):
+        self.send(
+            dict(id='failover', target='BW01'),
+            dict(id='opportunity', robot='V49', target='YW04'),
+            dict(id='interrupted', robot='V80', target='GW04'),
+        )
+        self.wait('opportunity', lambda j: j.get('state') == 'executing', 15)
+        with self.page.expect_response(lambda r: r.url.endswith('/api/field/fleet/tasks')) as res:
+            self.ui.action('opportunity', 'insert_charge')
+        assert res.value.ok, res.value.text()
+        self.send(dict(id='urgent', robot='V80', target='GW01', priority=100))
+        with self.page.expect_response(lambda r: r.url.endswith('/api/field/fleet/tasks')) as res:
+            self.ui.action('interrupted', 'interpose')
+        assert res.value.ok, res.value.text()
+        self.page.wait_for_timeout(1200)
+        self.page.screenshot(path=self.t.folder / 'operations.png')
+        for key in ['failover', 'urgent', 'interrupted', 'opportunity']:
+            self.wait(key, lambda j: j.get('state') == 'succeeded', 240)
+        assert len(self.job('failover').get('retired', [])) == 1
+        for k in ['opportunity', 'interrupted']:
+            proof = self.job(k)['interruptions'][0]
+            assert (proof.get('parked_ns') or proof['prefix_verified_ns']) < proof['release_ns']
+            assert self.job(proof['ticket'])['state'] == 'succeeded'
+        self.page.wait_for_timeout(780)
+        self.page.screenshot(path=self.t.folder / 'resumed.png')
+        assert not self.ui.errors, self.ui.errors
+
     def pair(self, case):
         key = case + '-first'
         follow = case + '-second'
@@ -273,9 +392,15 @@ def run(root, case, name):
         page = browser.new_page(viewport={'width': 1600, 'height': 1000})
         session = Session(t, page)
         try:
-            session.begin(case == 'cas')
+            session.begin(case in ('cas', 'waves'))
             if case == 'cas':
                 session.cas(case)
+            elif case == 'waves':
+                session.waves()
+            elif case == 'energy':
+                session.energy()
+            elif case == 'ops':
+                session.operations()
             else:
                 session.pair(case)
         except Exception:
@@ -289,7 +414,22 @@ def run(root, case, name):
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('root', type=Path)
-    p.add_argument('case', choices=['busy', 'cargo', 'both', 'pause', 'cancel', 'restart', 'idle', 'cas'])
+    p.add_argument(
+        'case',
+        choices=[
+            'busy',
+            'cargo',
+            'both',
+            'pause',
+            'cancel',
+            'restart',
+            'idle',
+            'cas',
+            'ops',
+            'energy',
+            'waves',
+        ],
+    )
     p.add_argument('--name', default='edge')
     args = p.parse_args()
     run(args.root.resolve(), args.case, args.name)

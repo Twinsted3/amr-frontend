@@ -85,7 +85,11 @@ def parse_map(document, *, allow_empty=False):
             RouteGraph(document=document, clearance=lambda x, y: True)
         except (KeyError, TypeError, ValueError, ArithmeticError) as error:
             raise ValueError(f'工位或有向轨迹校验失败 {error}') from error
-    return {'name': name.strip(), 'stations': stations, 'background': background, 'edges': edges}
+    result = {'name': name.strip(), 'stations': stations, 'background': background, 'edges': edges}
+    if document.get('coil'):
+        result['workshop'] = {p['instanceName']:[p.get('zone'),p.get('role')]
+                              for p in document.get('advancedPointList', [])}
+    return result
 
 
 def shortest_edges(geometry, start, end, *, outgoing=None, transit=None):

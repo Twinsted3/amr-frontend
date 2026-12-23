@@ -71,5 +71,17 @@ def commission(t, doc, positions=None):
         key = f'V{i}'
         station = positions[key] if positions else f'A{i}'
         t.command('locate', key, map_id=t.mid, station=station)
-    wait(lambda: t.api('health')['eligible'] == t.n)
+    if getattr(t,'scenario',None) == 'coil':
+        # Low-SOC vehicles can already be on their way to a charger when
+        # the last location is confirmed. Verify identity, not idleness.
+        def initialized():
+            health=t.api('health')
+            view=t.state()
+            return (health['online']==t.n and health['ready'] and not health['error']
+                    and view['active_map_id']==t.mid and len(view['vehicles'])==t.n
+                    and all(v.get('owned') and v.get('map_verified') and v.get('localization_valid')
+                            for v in view['vehicles'].values()))
+        wait(initialized)
+    else:
+        wait(lambda: t.api('health')['eligible'] == t.n)
     return t.mid

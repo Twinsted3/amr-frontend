@@ -60,7 +60,11 @@ def browser_times(root, errors):
                 samples=len(clocks),
             )
         )
-        for event in data['events']:
+        if data.get('events') is None:
+            sources[-1]['skipped'] = '页面未完成初始化，无提交事件'
+            if data.get('requests'):
+                errors.append([str(path), '页面未计时但已有写请求'])
+        for event in data.get('events') or []:
             stamp = round(event['ms'] * 1e6) + offset
             if event['event'] in ('form', 'submitted', 'execute'):
                 for key in event['ids']:
@@ -183,6 +187,7 @@ def audit(root):
                 ids=ids,
                 sequence=send.get('sequence'),
                 issued=send.get('output_ns'),
+                before_send=send.get('begin_send_ns'),
                 enter=admission['accepted_ns'],
                 reply_ns=send.get('reply_ns'),
                 feedback_ns=send.get('feedback_ns'),
@@ -252,8 +257,11 @@ def audit(root):
                     errors.append([k, '前序未完成即开始后段'])
             if batch['before'] and batch['states'] != [1] * len(ids):
                 errors.append([k, '后单未按顺序入队'])
-            if batch['enter'] and batch['issued'] and batch['enter'] < batch['issued']:
-                errors.append([k, '接收早于发送'])
+            if batch['before_send'] and batch['enter'] < batch['before_send']:
+                errors.append([k, '接收早于开始发送'])
+            if batch['issued'] and batch['enter'] < batch['issued']:
+                batch['controller_before_sendall_return_ms'] = duration(batch['issued'], batch['enter'])
+                batch['missing_send_start'] = not batch['before_send']
         if j['state'] == 'succeeded' and not j.get('local_standby'):
             if (
                 not completions

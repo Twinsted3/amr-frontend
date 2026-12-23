@@ -1,0 +1,91 @@
+"""Regression tests for workshop assignment, trajectory and truncated queue safety."""
+import itertools
+from pathlib import Path
+import math
+import random
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from dispatch_core.finish_time import assign_finish
+from dispatch_core.travel_time import duration, straight
+from field.robokit_continuation import after_cut, sequence_ok
+from sim.robokit_steering import bend
+from robokit_coil_safety import spacing, separation
+
+
+class WorkshopStrategy(unittest.TestCase):
+    def test_minimax_then_sum(self):
+        # Greedy would pick A for order 1 and delay order 2 by 40 seconds.
+        rows = {1: {'A': 6.67, 'B': 20}, 2: {'A': 8, 'B': 60}}
+        self.assertEqual(assign_finish(rows)[0], {1: 'B', 2: 'A'})
+        self.assertEqual(assign_finish({1: rows[1]})[0], {1: 'A'})
+        self.assertEqual(assign_finish({1: {'A': 41.67, 'B': 20}})[0], {1: 'B'})
+        self.assertEqual(assign_finish({1: {'A': 34}, 2: {'A': 1}, 3: {'B': 1}})[0], {1: 'A', 3: 'B'})
+        for bad in ({1: {'A': math.inf}}, {1: {'A': -1}}, {n: {} for n in range(33)}):
+            with self.assertRaises(ValueError):
+                assign_finish(bad)
+
+    def test_independent_exhaustive_search(self):
+        rng = random.Random(106)
+        for _ in range(500):
+            bids = {j: {n: rng.randint(1, 60) for n in range(1, 5) if rng.random() < 0.65} for j in range(4)}
+            result, _ = assign_finish(bids)
+
+            def rank(orders):
+                times = [bids[j][v] for j, v in orders.items()]
+                return -len(orders), tuple(sorted(orders)), max(times, default=0), sum(times)
+
+            alternatives = []
+            for choices in itertools.product(*[(0, *row) for row in bids.values()]):
+                if len(set(choices) - {0}) != sum(bool(v) for v in choices):
+                    continue
+                alternatives.append(rank({j: v for j, v in enumerate(choices) if v}))
+            self.assertEqual(rank(result), min(alternatives))
+
+    def test_cleared_suffix_before_urgent(self):
+        dep = dict(
+            segments=[dict(id='B', task_id='aa'), dict(id='C', task_id='ab'), dict(id='D', task_id='ac')],
+            end='C',
+            cut=dict(index=1, target='C', task_id='ab'),
+        )
+        self.assertTrue(sequence_ok(after_cut(dep, [2, 1, 6, 1, 1])))
+        self.assertTrue(sequence_ok(after_cut(dep, [4, 4, 6, 2, 1])))
+        self.assertFalse(sequence_ok(after_cut(dep, [2, 1, 6, 2, 1])))
+        for states in ([4, 2], [4, 2, 1], [4, 4, 4, 2], [4, 2, 5, 1]):
+            with self.assertRaises(ValueError):
+                after_cut(dep, states)
+        with self.assertRaises(ValueError):
+            after_cut(dict(dep, end='D'), [4, 2, 6])
+
+    def test_time_quote(self):
+        self.assertGreater(straight(36, 1.8), 20)
+        profile = dict(acceleration=0.55, braking=0.75, bend=0.68, radius=1.3, pivot=0.55)
+        smooth = [(0.0, 6.0, 1.8, False, True), (math.pi / 2, 6.0, 1.8, False, False)]
+        first, yaw = duration(smooth, 0.0, profile)
+        self.assertEqual(yaw, math.pi / 2)
+        self.assertEqual(first['rotation'], 0.0)
+        self.assertAlmostEqual(first['rolling'], 1.3 * math.pi / (2 * 0.68))
+        second, _ = duration([(0.0, 1.0, 1.8, False, True), smooth[1]], 0.0, profile)
+        self.assertEqual(second['rolling'], 0.0)
+        self.assertGreater(second['rotation'], 2.8)
+
+    def test_turn(self):
+        p = bend((0, 0), (6, 0), (6, 6))
+        self.assertAlmostEqual(p[0][0], 4.7)
+        self.assertAlmostEqual(p[-1][1], 1.3)
+        self.assertTrue(all(abs(math.dist(x, (4.7, 1.3)) - 1.30) < 1e-8 for x in p))
+        self.assertIsNone(bend((0, 0), (1, 0), (1, 6)))
+        self.assertIsNone(bend((0, 0), (4, 0), (0, 0)))
+
+    def test_body_spacing(self):
+        a = (0, 0, 0.0, 1.8, 1.62)
+        self.assertLess(separation(a, (1.5, 0, 0.0, 0.0, 1.75)), 0)
+        self.assertGreater(separation(a, (0, 2.4, math.pi, 1.0, 1.62)), 0)
+        self.assertLess(spacing(a, (5, 0, 0.0, 1.5, 1.75))[1], 3)
+        self.assertGreater(spacing(a, (5.1, 0, 0.0, 1.5, 1.75))[1], 3)
+        self.assertEqual(spacing(a, (0, 2.4, math.pi, 1.0, 1.62))[0], 'pass')
+
+
+if __name__ == '__main__':
+    unittest.main()

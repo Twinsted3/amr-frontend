@@ -26,6 +26,18 @@ def create(path, record):
         json.dump(record, output, ensure_ascii=False, indent=2)
 
 
+def revision():
+    """Record the local candidate without needing Git in a standalone installation."""
+    def git(*args):
+        return subprocess.check_output(['git','-c','core.quotepath=false',*args],cwd=ROOT,
+            encoding='utf8',stderr=subprocess.DEVNULL,timeout=5).strip()
+    try:
+        return dict(head=git('rev-parse','HEAD'),branch=git('branch','--show-current'),
+                    changes=git('status','--short','--untracked-files=all').splitlines())
+    except (OSError,subprocess.SubprocessError,UnicodeError):
+        return None
+
+
 def read(path):
     return json.loads(path.read_text(encoding='utf8'))
 
@@ -65,6 +77,9 @@ def configuration(scenario, base, root=None):
             row['performance'] = dict(empty_speed_mps=1.8, loaded_speed_mps=1.5, handling_s=2.)
     if scenario == 'coil':
         policy = read(root / 'zoning.json')
+        if policy.get('kinematics'):
+            for row in cfg['vehicles']:
+                row['performance'].update(loaded_soc_per_m=.0006,empty_soc_per_m=.0005)
         cfg.update(zoning=policy, warehouse='COIL', idle_forecast=True,
                    yield_stations=[k for k, (_, r) in policy['stations'].items() if r == 'wait'],
                    holding_stations=[k for k, (_, r) in policy['stations'].items() if r == 'stop'])
@@ -80,9 +95,14 @@ def configuration(scenario, base, root=None):
 def check_settings(s):
     if (
         not isinstance(s, dict)
-        or set(s) - {'equipment', 'source', 'pair_fault', 'corrections'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
+        or set(s) - {'equipment', 'source', 'pair_fault', 'corrections', 'disturb', 'soc', 'charging_strategy', 'charge_rate'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
         or ('equipment' in s and s['equipment'] not in ('goods', 'shelf'))
         or ('pair_fault' in s and (s['scenario'] != 'pair' or s['pair_fault'] not in ('drop-append', 'fail-parent')))
+        or any(k in s and (s['scenario'] not in ('pair','coil') or not isinstance(s[k],list)
+                or any(not isinstance(x,str) or not x.startswith('V') or len(x)>40 or '=' not in x for x in s[k]))
+               for k in ('disturb','soc'))
+        or ('charging_strategy' in s and (s['scenario']!='coil' or s['charging_strategy'] not in ('fixed','adaptive')))
+        or ('charge_rate' in s and (type(s['charge_rate']) not in (int,float) or not 0<s['charge_rate']<=1))
         or type(s['version']) is not int
         or s['version'] != 1
         or s['scenario'] not in SCENARIOS
@@ -135,6 +155,8 @@ class Deployment(Trial):
         self.initial_count = {'coil': 100, 'fleet': 4, 'pair': 2}.get(self.scenario, 1)
         self.expected_online = self.initial_count
         cfg = configuration(self.scenario, settings['base'], root)
+        if settings.get('charging_strategy'):
+            cfg['charging_strategy']=settings['charging_strategy']
         if settings.get('equipment'):
             for row in cfg['vehicles'] + cfg.get('reserve', []):
                 row.update(equipment_feedback=True, shape_target=settings['equipment'])
@@ -156,6 +178,7 @@ class Deployment(Trial):
             settings['exercise_faults'] and not resume,
             settings['speed'],
         )
+        self.charge_rate=settings.get('charge_rate',self.charge_rate)
         self.db = root / 'runtime.db'
         self.config.write_text(json.dumps(cfg, indent=2), encoding='utf8')
         if self.scenario == 'coil':
@@ -169,7 +192,13 @@ class Deployment(Trial):
         else:
             self.with_witness()
             self.controller_args += ['--reply-log', self.folder / 'replies-0.jsonl']
-        if settings.get('pair_fault'):
+        if not resume:
+            for option,value in [('--disturb','disturb'),('--initial-soc','soc')]:
+                for entry in settings.get(value, []):
+                    if entry.split('=',1)[0] not in {r['id'] for r in cfg['vehicles']}:
+                        raise ValueError('未登记的模拟设备')
+                    self.controller_args += [option,entry]
+        if settings.get('pair_fault') and not resume:
             self.controller_args += ['--fault', settings['pair_fault']]
         if cfg.get('append_routes'):
             self.controller_args += ['--append-routes']
@@ -189,10 +218,21 @@ class Deployment(Trial):
     def spawn(self, *args):
         return super().spawn(*args, '--exit-on-stdin-close')
 
-    def start(self):
+    def start(self, *, reacquire=False):
         state = self.state()
         if state.get('profile') != 'rk' or not state.get('simulated') or not state.get('writable'):
             raise RuntimeError('只可用于本机回环控制器')
+        if reacquire:
+            if not self.resume or self.scenario not in ('coil','pair'):
+                raise ValueError('仅允许对原车间或双车隔离实例重新申请控制权')
+            create(self.folder/'before-reacquire.json',state)
+            for key,vehicle in state['vehicles'].items():
+                if vehicle.get('online') and not vehicle.get('owned'):
+                    self.command('acquire',key)
+            from robokit_trial import wait
+
+            wait(lambda: all(not v['online'] or v['owned'] for v in self.state()['vehicles'].values()))
+            create(self.folder/'reacquired.json',self.state())
         if self.manual_setup:
             create(self.folder / 'empty.json', state)
         if self.prepared and not self.resume:
@@ -204,6 +244,7 @@ class Deployment(Trial):
             finally:
                 self.n = count
         info = dict(
+            source=revision(),
             pid=os.getpid(),
             server=self.child.pid,
             controllers=[p.pid for p in self.peers],
@@ -220,7 +261,7 @@ class Deployment(Trial):
         print(
             '本机隔离场景',
             self.scenario,
-            '已保留原库，须重新核实控制权' if self.resume else '已完成载图和定位' if self.prepared else '从申请控制权和扫描新地图开始',
+            '已按原库逐车核权，暂停单仍须核实后继续' if reacquire else '已保留原库，须重新核实控制权' if self.resume else '已完成载图和定位' if self.prepared else '从申请控制权和扫描新地图开始',
         )
         print('仅操作独立回环控制器。结束时按 Ctrl+C，或在原目录执行 --stop。', flush=True)
 
@@ -236,16 +277,16 @@ class Deployment(Trial):
         super().__exit__(*args)
 
 
-def run(root, settings, resume, *, manual_setup=False):
+def run(root, settings, resume, *, manual_setup=False, reacquire=False):
     check_settings(settings)
     if not resume:
         root.mkdir(parents=True, exist_ok=False)
     # Lock before creating a session or letting a second fixture restore over active state files.
     with lock_site_database(root / 'demo'):
-        serve(root, settings, resume, manual_setup=manual_setup)
+        serve(root, settings, resume, manual_setup=manual_setup, reacquire=reacquire)
 
 
-def serve(root, settings, resume, *, manual_setup=False):
+def serve(root, settings, resume, *, manual_setup=False, reacquire=False):
     if resume:
         if not (root / 'runtime.db').is_file():
             raise ValueError('原库缺失，拒绝使用空库接管旧任务')
@@ -283,7 +324,7 @@ def serve(root, settings, resume, *, manual_setup=False):
     demo = Deployment(root, settings, resume, manual_setup=manual_setup)
     try:
         with demo:
-            demo.start()
+            demo.start(reacquire=reacquire)
             while not done.wait(0.25) and not (demo.folder / 'stop').exists():
                 if any(p.poll() is not None for p in demo.children):
                     raise RuntimeError('子进程提前退出，见本次 process.log')
@@ -305,6 +346,11 @@ def main():
     mode.add_argument('--resume', action='store_true', help='沿用本次运行库及虚拟控制器状态，重新核实控制权')
     mode.add_argument('--stop', action='store_true', help='仅通知此目录的本机联验进程退出')
     mode.add_argument('--manual-setup', action='store_true', help='首次启动不自动取权、建图、下图或定位')
+    parser.add_argument('--charging-strategy',choices=('fixed','adaptive'),help='仅供同图固定最近桩与动态选桩对照')
+    parser.add_argument('--charge-rate',type=float,help='每秒模拟电量增量，0 到 1 之间')
+    parser.add_argument('--disturb',action='append',help='首次启动注入单次仿真扰动，例如 V10=empty-failure')
+    parser.add_argument('--soc',action='append',help='隔离控制器初始电量，例如 V41=0.19')
+    parser.add_argument('--reacquire',action='store_true',help='配合 --resume，原回环百车或两车重启后逐一申请控制权')
     parser.add_argument('--scenario', choices=SCENARIOS)
     parser.add_argument('--source', type=Path, help='首次建立车间图时使用本地 CAD 提取文件')
     parser.add_argument('--corrections', type=Path, help='工作站编号到入口距离（米）的 JSON 校正表')
@@ -316,9 +362,11 @@ def main():
     parser.add_argument('--exercise-faults', action='store_true', help='首次启动时每车丢一次 3066 应答，fleet 另含 V3 途中失权')
     args = parser.parse_args()
     root = args.directory.resolve()
+    if args.reacquire and not args.resume:
+        parser.error('--reacquire 仅与 --resume 同时使用')
     if args.resume or args.stop:
         if (
-            any(v is not None for v in (args.http, args.scenario, args.base, args.speed, args.equipment, args.source, args.pair_fault, args.corrections))
+            any(v is not None for v in (args.http, args.scenario, args.base, args.speed, args.equipment, args.source, args.pair_fault, args.corrections, args.disturb, args.soc, args.charging_strategy, args.charge_rate))
             or args.exercise_faults
         ):
             parser.error('重启和停止只接受原目录')
@@ -335,6 +383,14 @@ def main():
             http=args.http if args.http is not None else 18461,
             speed=args.speed if args.speed is not None else (1.8 if args.scenario in ('coil', 'pair') else 1.5),
         )
+        if args.charging_strategy:
+            settings['charging_strategy']=args.charging_strategy
+        if args.charge_rate is not None:
+            settings['charge_rate']=args.charge_rate
+        if args.disturb:
+            settings['disturb']=args.disturb
+        if args.soc:
+            settings['soc']=args.soc
         if args.corrections:
             if args.scenario != 'coil':
                 parser.error('仅车间场景可校正转向点')
@@ -347,7 +403,7 @@ def main():
             settings['source'] = str(args.source.resolve())
         if args.equipment:
             settings['equipment'] = args.equipment
-    run(root, settings, args.resume, manual_setup=args.manual_setup)
+    run(root, settings, args.resume, manual_setup=args.manual_setup, reacquire=args.reacquire)
 
 
 if __name__ == '__main__':

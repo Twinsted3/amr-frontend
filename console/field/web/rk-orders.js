@@ -2,7 +2,7 @@
 function createOrderPanel(getState,send,options,labels,result,newId) {
   const names={move:'空载到站',return:'返程',standby:'待命',charge:'充电并驶离',transport:'物料搬运',
     inspection:'安全检查',maintenance:'维护保养',chain:'自定义任务'};
-  const titles={finish_cycle:'本轮后结束',normal:'普通',urgent:'加急',expedite:'插队',cancel:'取消',
+  const titles={insert_charge:'途中插充',interpose:'先办急单',cancel_at_stop:'停稳撤销',finish_cycle:'本轮后结束',normal:'普通',urgent:'加急',expedite:'插队',cancel:'取消',
     pause:'暂停',resume:'继续',replace:'替换目标',reassign:'转派',finish_standby:'结束待命',stop_after:'按段截停',
     receipt:'人工确认',resend:'同号重发',retry_leg:'核实未发段',redo:'新单重做',stop_charge:'中止补能',
     reset_paused:'暂停中复位',confirm_clear:'复核道路清场',review_dock:'复核工位超时',review_legacy_load:'复核旧单货物',
@@ -17,6 +17,13 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     const allows=f=>cars.some(c=>c.features?.includes(f));
     const canChange=!j.cut&&!j.gate&&!j.clearance&&!j.energy&&!j.exchange&&!j.yield_order;
     if(j.state==='holding')op.push('cancel');
+    if(getState().workshop && ['executing','awaiting_road'].includes(j.state) && j.leg===0 &&
+        canChange && !j.next_job && !j.dependency && (['move','return'].includes(j.kind) ||
+        j.kind==='transport'&&j.phases?.[0]==='approach')){
+      op.push('insert_charge','cancel_at_stop');
+      if(getState().tasks.some(t=>t.state==='queued'&&t.spec.robot===j.vehicle&&t.priority===100&&
+          t.received_ns>j.received_ns))op.push('interpose');
+    }
     if(j.state==='queued'){
       if(!j.energy&&!j.yield_order&&allows('priority_change')){
         op.push(j.priority===100?'normal':'urgent');
@@ -285,6 +292,17 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     const {job:id,act:op}=button.dataset;
     const j=getState()?.tasks.find(j=>j.id===id);
     if(!j||!acts(j).includes(op))return result('单据已变化，请刷新状态');
+    if(['insert_charge','interpose','cancel_at_stop'].includes(op)){
+      const data=context(j,op);
+      if(op==='interpose'){
+        const next=getState().tasks.filter(t=>t.state==='queued'&&t.spec.robot===j.vehicle&&
+          t.priority===100&&t.received_ns>j.received_ns);
+        data.urgent_id=next.length===1?next[0].id:prompt('请输入待插入急单的单号',next[0]?.id||'');
+        if(!data.urgent_id)return;
+      }
+      if(!confirm('确认在核准空载停点'+titles[op]+(data.urgent_id?' '+data.urgent_id:'')+'？车辆将核实已发路段及停车状态。'))return;
+      return send('fleet/tasks',data);
+    }
     if(['normal','urgent'].includes(op))return send('fleet/tasks',{...context(j,'priority'),priority:op==='urgent'?100:0});
     if(['cancel','pause','resume','expedite','finish_cycle'].includes(op)){
       if(op==='cancel'&&!confirm('确认撤销 '+id+'？'))return;

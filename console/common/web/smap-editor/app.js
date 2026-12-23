@@ -216,9 +216,11 @@ function draw() {
     const c = group.curve;
     const active = selection?.type === "path" && (selection.key === curveKey(c) || (group.reverse && selection.key === curveKey(group.reverse)));
     ctx.lineWidth = active ? 5 : 3;
-    ctx.strokeStyle = active ? "#fbbf24" : "#f97360";
+    const zone = map.coil && station(c.startPos.instanceName)?.zone;
+    ctx.strokeStyle = active ? "#fff" : ({B:"#40a6ff",Y:"#ffd049",G:"#39d99b"})[zone] || "#f97360";
     ctx.shadowColor = active ? "rgba(251,191,36,.35)" : "transparent"; ctx.shadowBlur = active ? 8 : 0;
     canvasBezier(c); ctx.stroke(); ctx.shadowBlur = 0;
+    if(map.coil&&!active&&view.scale<10)continue;
     if (group.reverse) {
       arrow(c, .42, active ? "#fff3b0" : "#ffd0c7", 4);
       arrow(group.reverse, .42, active ? "#fff3b0" : "#ffd0c7", 4);
@@ -228,7 +230,13 @@ function draw() {
   const gateways=gatewayNames();
   for (const p of points()) {
     const q = screen(p.pos), selected = selection?.type === "station" && selection.name === p.instanceName;
-    const color = p.className === "ChargePoint" ? "#fb923c" : p.className === "ActionPoint" ? "#4ade80" : "#38bdf8";
+    const color = (map.coil&&({B:'#40a6ff',Y:'#ffd049',G:'#39d99b'})[p.zone])||
+      (p.className === "ChargePoint" ? "#fb923c" : p.className === "ActionPoint" ? "#4ade80" : "#38bdf8");
+    if(map.coil && !selected && (view.scale<9 || view.scale<14&&!['work','wait','plug','store'].includes(p.role))){
+      const radius=p.role==='work'?4:2;
+      ctx.fillStyle=color;ctx.fillRect(q.x-radius,q.y-radius,2*radius,2*radius);
+      continue;
+    }
     ctx.beginPath(); ctx.arc(q.x, q.y, selected ? 8 : 6, 0, Math.PI * 2);
     ctx.fillStyle = color; ctx.fill(); ctx.lineWidth = selected ? 3 : 1.5; ctx.strokeStyle = selected ? "#fff" : "#0b1119"; ctx.stroke();
     if(gateways.has(p.instanceName)){ctx.beginPath();ctx.arc(q.x,q.y,11,0,Math.PI*2);ctx.strokeStyle="#fbbf24";ctx.lineWidth=2;ctx.stroke();}

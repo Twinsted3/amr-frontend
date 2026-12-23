@@ -273,9 +273,10 @@ class Traffic:
                         issue = '有任务被取消或未成功，结束旧计划并重新审核其余授权'
                         break
             if issue:
-                extra = open_by_id.get(item.get('yield_job'))
-                if extra and extra['state'] == 'queued':
-                    self.save(extra, 'cancelled', '等待环发生变化，撤销未下发的让行单', end=timestamp())
+                for identity in item.get('yield_jobs',[item.get('yield_job')]):
+                    extra = open_by_id.get(identity)
+                    if extra and extra['state'] == 'queued':
+                        self.save(extra, 'cancelled', '等待环发生变化，撤销未下发的让行单', end=timestamp())
                 self.save_case(item, 'interrupted', issue)
                 continue
             if not active:
@@ -295,6 +296,9 @@ class Traffic:
 
     def rotation(self, item, by_id, idle, areas, waits):
         members = item['members']
+        if self.cfg.get('zoning'):
+            from field.robokit_rotation import vacancy_search
+            return vacancy_search(self,item,by_id,idle,areas)
         if any(n not in idle or not self.supports('yield', n) or n in self.cycle_next for n in members):
             return None, '车辆未停稳、无让行权限或已有活动让行'
         bays = [node for node in self.cfg.get('yield_stations', []) if node in self.roads().transit]
@@ -395,22 +399,24 @@ class Traffic:
                 for identity in mapping.values():
                     self.waiting[identity] = '互等保护 · ' + reason
                 continue
-            # The complete candidate has been checked. Only the first parking
-            # move is created. Every next original job needs a new admission.
-            head = plan[0]
-            target = key()
-            job_id = 'yield-' + target
-            request = dict(id=job_id, robot=head['vehicle'], target=head['target'], priority=100)
-            found['specs'][job_id] = request
-            found.update(
-                phase='rotating',
-                plan=plan,
-                reason=reason,
-                yield_job=job_id,
-                sequence=[job_id] + [mapping[s['vehicle']] for s in plan[1:]],
-                last_ns=time.perf_counter_ns(),
-            )
-            self.submit([request], self.mid, found['detected_ns'], yield_plan=found)
+            # Only the head may be granted. Materialize the full sequence
+            # atomically so that a restart cannot lose the second vacancy.
+            sequence, requests = [], []
+            for index, step in enumerate(plan):
+                if step.get('temporary',index==0):
+                    request = dict(id='yield-'+key(), robot=step['vehicle'], target=step['target'], priority=100)
+                    requests.append(request)
+                    found['specs'][request['id']] = request
+                    sequence.append(request['id'])
+                else:
+                    sequence.append(mapping[step['vehicle']])
+            if not requests or sequence[0]!=requests[0]['id']:
+                self.save_case(found,'protected','尚未确认首次腾位，禁止进入')
+                continue
+            job_id=sequence[0]
+            found.update(phase='rotating',plan=plan,reason=reason,yield_job=job_id,
+                         yield_jobs=[r['id'] for r in requests],sequence=sequence,last_ns=time.perf_counter_ns())
+            self.submit(requests, self.mid, found['detected_ns'], yield_plan=found)
             self.cases[found['id']] = found
             self.reservations[found['id']] = set().union(
                 *(self.roads().cells(a, b) for step in plan for a, b in step['edges'])

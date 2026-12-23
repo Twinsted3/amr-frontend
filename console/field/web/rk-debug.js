@@ -190,9 +190,22 @@
       (v.fork.forward_in_place===true&&v.fork.forward_val===0));
     const map=data.active_map_id;
     if(mapId!==map){mapId=map;x.value=y.value='';}
-    choices(station,data.stations,'自动定位');
-    choices(cp,data.stations.filter(k=>data.point_types[k]==='ChargePoint'));
-    choices(leave,data.stations.filter(k=>data.point_types[k]==='LocationMark'));
+    const shop=data.workshop;
+    if(shop){
+      const allowed=(k,roles)=>shop.stations[k]?.[0]===shop.cars[name]&&
+        (roles.includes(shop.stations[k][1])||k===shop.homes[name]);
+      const parking=data.stations.filter(k=>allowed(k,['wait','store']));
+      choices(station,[shop.homes[name],...parking.filter(k=>k!==shop.homes[name])]);
+      choices(cp,data.stations.filter(k=>shop.stations[k]?.[0]===shop.cars[name]&&data.point_types[k]==='ChargePoint'));
+      choices(leave,parking);
+      angle.value=String(shop.headings?.[station.value]?.[0]??0);
+      pose.nextElementSibling.textContent='车间图按已标定朝向定位，仅可选择本车初始位或同色空闲待停点。';
+    }else{
+      choices(station,data.stations,'自动定位');
+      choices(cp,data.stations.filter(k=>data.point_types[k]==='ChargePoint'));
+      choices(leave,data.stations.filter(k=>data.point_types[k]==='LocationMark'));
+    }
+    x.disabled=y.disabled=angle.disabled=Boolean(shop);
     bind(connect,connected?'disconnect':'connect');
     connect.textContent=connected?'断开':'连接';
     bind(include,r.enabled?'exclude':'include');
@@ -260,7 +273,7 @@
       else if(op==='finish')ok=ok&&ownScan&&scan.state!=='building';
       else if(op==='result')ok=ok&&ownScan&&scan.state==='building';
       else if(op==='jog')ok=debugEmpty&&(!scan.vehicle||active&&!scan.mode)&&Object.keys(data.vehicles).length===1;
-      else if(['locate','locate_xy','cancel_loc'].includes(op))ok=ok&&map&&!scan.vehicle;
+      else if(['locate','locate_xy','cancel_loc'].includes(op))ok=ok&&map&&!scan.vehicle&&!(shop&&op==='locate_xy');
       else if(op==='charge')ok=motionAllowed&&has('charge')&&map&&r.enabled&&cp.value&&leave.value&&!task;
       else if(op==='stop_charge')ok=motionAllowed&&has('charge')&&task?.power==='starting'&&v.charging;
       else if(['raise','lower','fork'].includes(op))ok=debugEmpty&&has('height')&&!scan.vehicle;
@@ -303,7 +316,7 @@
       if(op==='rotate')[args.amount,args.speed]=values;
       if(op==='arc')[args.radius,args.amount,args.speed]=values;
     }
-    if(op==='locate'){args.station=station.value;args.angle=number(angle);}
+    if(op==='locate'){args.station=station.value;if(!data.workshop)args.angle=number(angle);}
     if(op==='locate_xy'){args.op='locate';args.pose=[number(x),number(y),number(angle)];}
     if(op==='fork')args.height=number(height);
     if(op==='soft_reset')args.confirm=true;

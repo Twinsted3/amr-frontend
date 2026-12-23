@@ -276,6 +276,11 @@
         '已定位 '+fleet.length+' 台';
       else if(state.map_status?.state==='uncertain')detail='车队图版尚未全部核实，暂不显示车辆位置';
       detail=[detail,state.error||state.hold].filter(Boolean).join(' · ');
+      if(state.workshop&&activeOverviewMap()){
+        const rows=Object.entries(state.workshop.cars);
+        detail+=' · '+Object.entries({B:'蓝',Y:'黄',G:'绿'}).map(([z,label])=>
+          label+' '+rows.filter(([n,c])=>c===z&&state.vehicles[n]?.online).length).join(' / ');
+      }
       const legend=document.querySelector('.field-map-symbol.ros')?.parentNode;
       if(legend) legend.lastChild.textContent='RoboKit 车辆及朝向';
       const tcp=document.querySelector('.field-map-symbol.tcp')?.parentNode;
@@ -295,7 +300,12 @@
       Object.values(state.vehicles).forEach((car, i) => {
         if(state.profile==='rk' && (!car.map_verified || car.map!==state.active_map_name))return;
         const pose = reportedPose(car);
-        if (pose) drawMapVehicle(event.detail, pose, car.id, i ? '#e6a847' : '#43ebd9');
+        if(pose&&state.workshop){
+          const z=state.workshop.cars[car.id],color={B:'#40a6ff',Y:'#ffd049',G:'#39d99b'}[z];
+          const moving=state.tasks.some(j=>j.vehicle===car.id&&
+            ['executing','paused','charging','awaiting_road','holding','standby'].includes(j.state));
+          drawMapVehicle(event.detail,pose,moving||event.detail.zoom>=2?car.id:'',color,'#eff7ff',true);
+        }else if (pose) drawMapVehicle(event.detail, pose, car.id, i ? '#e6a847' : '#43ebd9');
       });
       return;
     }

@@ -169,6 +169,24 @@ class Roads:
         )
         if 'windows' in job:
             return self.window_hold(job)
+        if job.get('approach_stop'):
+            node = job['approach_stop']
+            require(job['kind']=='transport' and legs[0][-1][1]==node==job['goals'][0]
+                    and job['dock_steps'][0].get('motion')=='staging'
+                    and node in ('YOUT','GEXT','BL0','BF0') and legs[1][0][0]==node,
+                    '取货入口授权不连续')
+            receipt = job.get('approach_receipt')
+            if job['leg']==0:
+                require(legs[0][0][0]==job['start']
+                        and all(x[1]==y[0] for x,y in zip(legs[0],legs[0][1:])), '等位段不连续')
+                if job['state']=='awaiting_road':
+                    return CellMask.combine([self.stop_cells(node), self.stop_cells(job['goals'][-1])])
+                return self.window_cells(legs[0],job['goals'][-1])
+            require(receipt and receipt['grant']==job['grant'] and receipt['vehicle']==job['vehicle']
+                    and receipt['map_id']==job['map_id'] and receipt['station']==node
+                    and receipt['ids']==[s['task_id'] for s in job['completed_legs'][0]]
+                    and receipt['released_ns']>=receipt['stopped_ns']>0,
+                    '未核实取货入口停稳或再次放行')
         path = []
         # A previous leg is retired only after stop, terminal and action checks.
         previous = job['start'] if job['leg'] == 0 else job['goals'][job['leg'] - 1]
@@ -260,6 +278,9 @@ class Roads:
 
     def alternative(self, start, end, areas, vehicle):
         """Search only free directed edges. Never truncate or replace an in-flight list."""
+        # Avoid an O(edges * fleet) loop. Union exactly the same foreign
+        # claims, including virtual zone/case/obstacle entries, once per search.
+        foreign=frozenset().union(*(v for n,v in areas.items() if n!=vehicle))
         distances = {start: 0.0}
         prev = {}
         todo = [(0.0, start)]
@@ -285,7 +306,7 @@ class Roads:
                 if alt >= distances.get(b, math.inf):
                     continue
                 claim = self.cells(a, b)
-                if any(n != vehicle and not claim.isdisjoint(zone) for n, zone in areas.items()):
+                if not claim.isdisjoint(foreign):
                     continue
                 distances[b] = alt
                 prev[b] = a

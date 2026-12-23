@@ -15,7 +15,7 @@
     $('rk-link').href = '/vehicles';
     $('rk-link').textContent = '车辆管理';
   }
-  const labels = {accepted:'已在车排队',standby:'待命中',holding:'等待通行',awaiting_receipt:'待人工确认',queued:'排队中',sending:'发送中',checking:'核对中',executing:'执行中',charging:'补能中',
+  const labels = {awaiting_road:'入口等候',accepted:'已在车排队',standby:'待命中',holding:'等待通行',awaiting_receipt:'待人工确认',queued:'排队中',sending:'发送中',checking:'核对中',executing:'执行中',charging:'补能中',
     unknown:'待核对',paused:'已暂停',cancelling:'取消中',cancelled:'已取消',failed:'失败',succeeded:'已完成',rejected:'拒绝'};
   const newId = () => 'RK-' + crypto.randomUUID().slice(0,12);
   $('rk-id').value = newId();
@@ -140,11 +140,16 @@
     for(const pos of geometry.background)ctx.fillRect(...project(pos),1.5,1.5);
     ctx.strokeStyle='#6ba2c8';ctx.lineWidth=2;
     for(const edge of geometry.edges){
+      ctx.strokeStyle=({B:'#40a6ff',Y:'#ffd049',G:'#39d99b'})[geometry.workshop?.[edge.from]?.[0]]||'#6ba2c8';
       ctx.beginPath();edge.points.forEach((p,i)=>i?ctx.lineTo(...project(p)):ctx.moveTo(...project(p)));ctx.stroke();
     }
     ctx.font='14px sans-serif';
     for(const [n,p] of Object.entries(geometry.stations)){
-      const [x,y]=project(p);ctx.fillStyle='#9bd4ff';ctx.fillRect(x-3,y-3,6,6);ctx.fillText(n,x+6,y-7);
+      const [x,y]=project(p),z=geometry.workshop?.[n];
+      ctx.fillStyle=({B:'#40a6ff',Y:'#ffd049',G:'#39d99b'})[z?.[0]]||'#9bd4ff';
+      const radius=!z||['work','wait','plug'].includes(z[1])?3:1;
+      ctx.fillRect(x-radius,y-radius,radius*2,radius*2);
+      if(!z||zoom>=4||zoom>=2&&radius===3)ctx.fillText(n,x+6,y-7);
     }
     const car=state.vehicles[selected()];
     if(car?.localization_valid){
@@ -289,7 +294,7 @@
     if(['soft_reset','release','locate','locate_xy','scan','fork','raise','lower'].includes(op)&&!confirm('确认对 '+vehicle+' 执行「'+b.textContent+'」？'))return;
     send('controller',{op:xy?'locate':op,vehicle,pose:xy?[Number($('rk-x').value),Number($('rk-y').value),Number($('rk-angle').value)]:undefined,direction:b.dataset.dir,name:$('rk-source').value,
       amount:Number($(op==='translate'?'rk-distance':'rk-degrees').value),radius:Number($('rk-radius').value),
-      station:xy?'':$('rk-location').value,angle:Number($('rk-angle').value),height:Number($('rk-height').value),
+      station:xy?'':$('rk-location').value,angle:state.workshop?undefined:Number($('rk-angle').value),height:Number($('rk-height').value),
       confirm:op==='soft_reset',map_id:state.active_map_id});
   };
   $('rk-audit').ontoggle=async()=>{

@@ -291,7 +291,7 @@ class Connection:
         self.sockets = {}
         self.control_endpoint = None
         self.sequence = 0
-        self.last_motion_ns = None
+        self.last_motion_ns = self.motion_begin_ns = None
         self.motion_sequence = None
         self.scan_reader = None
         self.scan_active = False
@@ -378,6 +378,8 @@ class Connection:
             try:
                 large = kind in LARGE
                 sock.settimeout(8 if large else 0.65)
+                if kind == 3066:
+                    self.motion_begin_ns = time.perf_counter_ns()
                 sock.sendall(packet)
                 self.exchange = (kind, self.sequence, time.perf_counter_ns())
                 if kind == 3066:

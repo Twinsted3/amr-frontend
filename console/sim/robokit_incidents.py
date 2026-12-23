@@ -9,6 +9,8 @@ import re
 class Incident:
     KINDS = {
         'empty-lock',
+        'empty-failure',
+        'loaded-failure',
         'loaded-lock',
         'loaded-pressure',
         'location',
@@ -41,6 +43,8 @@ class Incident:
                 self.restore = None
                 peer.trace_motion('sensor-restored')
             return
+        if self.kind.endswith('-failure'):
+            return  # The controller stops on its next physical waypoint.
         if not peer.moving() or peer.station or not peer.linear_speed:
             return
         if peer.load != (self.kind.startswith('loaded-') or self.kind == 'combined'):
