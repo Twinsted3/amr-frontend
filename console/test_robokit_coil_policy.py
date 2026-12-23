@@ -58,6 +58,27 @@ class WorkshopStrategy(unittest.TestCase):
         with self.assertRaises(ValueError):
             after_cut(dict(dep, end='D'), [4, 2, 6])
 
+    def test_confirmed_approach_and_wait_do_not_cost_the_same_time_twice(self):
+        from unittest.mock import patch
+        from field.robokit_quotes import FinishQuotes
+
+        q = FinishQuotes()
+        q.weights = dict(travel=1.0, congestion=1.0, energy=1.0)
+        q.detailed_duration = lambda *args: 90.0
+        bid = dict(cost_s=dict(energy=0.0, congestion=2.0), approach_s=30.0)
+        q.price_quote({}, [], None, bid, delay=45.0)
+        self.assertEqual((bid['finish_s'], bid['overlap_s']), (105.0, 30.0))
+        active = dict(
+            commit_ns=10**9, selection=dict(chosen=bid), approach_receipt=dict(stopped_ns=31 * 10**9)
+        )
+        q.pending_release = {'B': active}
+        with patch('field.robokit_quotes.time.perf_counter_ns', return_value=81 * 10**9):
+            self.assertEqual(q.conflict_delay(['B']), 60.0)
+            active['approach_receipt']['released_ns'] = 65 * 10**9
+            self.assertEqual(q.conflict_delay(['B']), 44.0)
+        with patch('field.robokit_quotes.time.perf_counter_ns', return_value=200 * 10**9):
+            self.assertEqual(q.conflict_delay(['B']), 0.0)
+
     def test_time_quote(self):
         self.assertGreater(straight(36, 1.8), 20)
         profile = dict(acceleration=0.55, braking=0.75, bend=0.68, radius=1.3, pivot=0.55)

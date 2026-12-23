@@ -97,6 +97,123 @@ class WorkshopAccess:
                         inventory[item['station']] = item.get('tag')
         return inventory
 
+    def released_pallet(self, job):
+        """An empty trip to parking may outlive the actual release of an AP.
+
+        Require both persisted records under the same grant. This only removes
+        an inventory dependency. The truck's route remains in occupancy, even
+        when the next order can already reach a separate stop line.
+        """
+        moves = job.get('stock_moves', ())
+        steps = job.get('dock_steps', ())
+        held = job.get('custody', {})
+        completed = job.get('completed_legs', ())
+        if (
+            job.get('kind') != 'transport'
+            or len(moves) != 1
+            or len(steps) < 4
+            or not job.get('grant')
+            or job.get('exchange')
+            or job.get('cycle_pallet')
+            or job.get('retired')
+            or job.get('interruption')
+            or job.get('cancel')
+            or job.get('change')
+            or job.get('leg') != len(steps) - 1
+            or len(completed) != len(steps) - 1
+            or not completed[-1]
+            or not completed[-2]
+            or not job.get('segments')
+            or any(m.get('operation') for m in job['segments'])
+            or steps[-1]['stage'] != 'exit'
+            or steps[-2].get('motion') != 'egress'
+            or steps[-2]['stage'] != 'exit'
+            or steps[-3]['stage'] != 'dropoff'
+            or not held.get('cleared_ns')
+        ):
+            return
+        src, dst, tag = moves[0]
+        turn = steps[-2]['goal']
+        if not (
+            self.lab
+            and self.mid == job['map_id'] == held.get('map_id')
+            and held.get('state') == 'at_station'
+            and held.get('holder') == dst == steps[-3]['goal'] == steps[-2]['dock']
+            and held.get('cleared') == turn == job['segments'][0]['source_id']
+            and held.get('tag') == job.get('cargo_tag') == tag
+            and tag
+            and held.get('grant') == job['grant']
+            and held.get('vehicle') == job.get('vehicle')
+            and held.get('observed') == []
+            and held.get('detection') is not None
+        ):
+            return
+        with self.dispatch.lock:
+            rows = self.db.execute(
+                'SELECT evidence FROM rk_cargo WHERE grant_id=? AND job=? AND vehicle=? '
+                'AND leg IN (?,?) ORDER BY leg',
+                (job['grant'], job['id'], job['vehicle'], job['leg'] - 2, job['leg'] - 1),
+            ).fetchall()
+        if len(rows) != 2:
+            return
+        drop, exit = [json.loads(row[0]) for row in rows]
+        if not (
+            drop.get('stage') == 'dropoff'
+            and drop.get('station') == dst
+            and drop.get('segment') == held.get('segment') == completed[-2][-1]['task_id']
+            and drop.get('verified_ns') == held.get('verified_ns')
+            and drop.get('detection') == held.get('detection')
+            and exit.get('stage') == 'exit'
+            and exit.get('motion') == 'egress'
+            and exit.get('clearance_checked') is True
+            and exit.get('station') == turn
+            and exit.get('dock') == dst
+            and exit.get('segment') == completed[-1][-1]['task_id']
+            and exit.get('verified_ns') == held['cleared_ns']
+            and all(
+                r.get('tag') == tag
+                and r.get('grant') == job['grant']
+                and r.get('observed') == []
+                and r.get('job') == job['id']
+                and r.get('vehicle') == job['vehicle']
+                and r.get('map_id') == self.mid
+                for r in (drop, exit)
+            )
+        ):
+            return
+        return dict(
+            job=job['id'],
+            grant=job['grant'],
+            vehicle=job['vehicle'],
+            map_id=self.mid,
+            source=src,
+            station=dst,
+            tag=tag,
+            turn=turn,
+            segment=exit['segment'],
+            verified_ns=held['cleared_ns'],
+        )
+
+    def available_orders(self, pending, jobs):
+        waiting = [j for j in pending if not j.get('waiting_for')]
+        active = {j['id'] for j in jobs}
+        needed = {k for j in waiting for k in j.get('stock_after', ())}
+        released = {}
+        if needed and self.cfg.get('zoning') and self.lab:
+            for prior in jobs:
+                if prior['id'] in needed and prior['state'] == 'executing':
+                    proof = self.released_pallet(prior)
+                    if proof:
+                        released[prior['id']] = proof
+        ready = []
+        for j in waiting:
+            parents = [released[k] for k in j.get('stock_after', ()) if k in released]
+            if self.stock_available(j, active - released.keys() if parents else active):
+                if parents:
+                    j['cleared_before_park'] = parents
+                ready.append(j)
+        return ready
+
     def bind_stock(self, job, open_transports):
         """Reserve a sequence of real pallet moves without counting them as receipts."""
         if not self.cfg.get('zoning', {}).get('initial_stock'):
@@ -136,9 +253,11 @@ class WorkshopAccess:
             if 'stock_moves' not in previous:
                 unbound.update(previous['goals'])
                 continue
+            released = self.released_pallet(previous)
             for src, dst, tag in previous['stock_moves']:
-                stock.pop(src, None)
-                stock[dst] = tag
+                if not released:
+                    stock.pop(src, None)
+                    stock[dst] = tag
                 used[src] = used[dst] = previous['id']
         changes = []
         parents = set()

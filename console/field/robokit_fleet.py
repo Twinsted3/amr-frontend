@@ -2066,8 +2066,7 @@ class RoboKitFleet(
             and self.plan_energy(idle, areas, pending)
         ):
             pending = [j for j in self.open_jobs() if j['state'] == 'queued']
-        active_ids={j['id'] for j in jobs}
-        pending=[j for j in pending if not j.get('waiting_for') and self.stock_available(j,active_ids)]
+        pending = self.available_orders(pending, jobs)
         self.busy_heads = {j['vehicle']: j for j in jobs if self.appendable(j)}
         self.pending_release = {j['vehicle']:j for j in jobs if j.get('vehicle')}
         self.prepare_selection(pending, jobs, idle)
@@ -2227,7 +2226,8 @@ class RoboKitFleet(
                         continue
                     legs, cells, distance = replacement
                 proposal = self.bid(
-                    planned, name, distance, metrics, p['battery_level'], legs[-1][-1][1] != j['goals'][-1]
+                    planned, name, distance, metrics, p['battery_level'],
+                    bool(planned.get('approach_stop')) or legs[-1][-1][1] != planned['goals'][-1]
                 )
                 bids.append(proposal)
                 if self.cfg.get('append_routes') and self.policy['mode'] not in ('classic', 'distance'):

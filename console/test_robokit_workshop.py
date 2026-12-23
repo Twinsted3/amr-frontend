@@ -317,6 +317,95 @@ class WorkshopTests(unittest.TestCase):
             idle[rows[0][0]]['battery_level'] = 0.201
             self.assertIsNone(vacancy_search(s, case, jobs, idle, areas, budget=0.25)[0])
 
+    def test_stock_dependency_needs_verified_exit_but_not_final_empty_parking(self):
+        from types import SimpleNamespace
+        import sqlite3
+        import threading
+
+        w = WorkshopAccess()
+        w.cfg = dict(zoning=self.plan)
+        w.mid = 2
+        w.lab = True
+        w.waiting = {}
+        w.dispatch = SimpleNamespace(lock=threading.RLock())
+        w.db = sqlite3.connect(':memory:')
+        self.addCleanup(w.db.close)
+        w.db.execute('CREATE TABLE rk_cargo(grant_id,job,vehicle,leg,evidence)')
+        base = dict(grant='allow', job='first', vehicle='V1', map_id=2, tag=1001, observed=[])
+        drop = dict(base, stage='dropoff', station='BP02', segment='unload', verified_ns=200, detection=19)
+        exit = dict(
+            base,
+            stage='exit',
+            motion='egress',
+            dock='BP02',
+            station='BT02',
+            segment='egress',
+            verified_ns=300,
+            clearance_checked=True,
+        )
+        parent = dict(
+            id='first',
+            grant='allow',
+            vehicle='V1',
+            map_id=2,
+            leg=3,
+            kind='transport',
+            state='executing',
+            spec=dict(pickup='BP01', target='BP02', exit='BW05'),
+            stock_moves=[['BP01', 'BP02', 1001]],
+            completed_legs=[[{'task_id': k}] for k in ('pickup', 'unload', 'egress')],
+            segments=[dict(id='B0', source_id='BT02')],
+            cargo_tag=1001,
+            dock_steps=[
+                {},
+                dict(stage='dropoff', goal='BP02'),
+                dict(stage='exit', goal='BT02', motion='egress', dock='BP02'),
+                dict(stage='exit', goal='BW05'),
+            ],
+            custody=dict(drop, state='at_station', holder='BP02', cleared_ns=300, cleared='BT02'),
+        )
+        stock = {'BP02': 1001}
+        w.workshop_stock = lambda: dict(stock)
+        nxt = dict(
+            id='back',
+            spec=dict(target='BP01', pickup='BP02'),
+            kind='transport',
+            stock_after=['first'],
+            stock_moves=[['BP02', 'BP01', 1001]],
+        )
+        ready = lambda j: w.available_orders([nxt], [j, nxt])
+        for index, rec in enumerate((drop, exit), 1):
+            self.assertEqual(ready(parent), [])
+            w.db.execute("INSERT INTO rk_cargo VALUES('allow','first','V1',?,?)", (index, json.dumps(rec)))
+        self.assertEqual(ready(parent), [nxt])
+        self.assertEqual(nxt['cleared_before_park'][0]['segment'], 'egress')
+        for change in (
+            dict(state='paused'),
+            dict(state='unknown'),
+            dict(grant='other'),
+            dict(cargo_tag=1004),
+            dict(map_id=1),
+            dict(leg=2),
+            dict(custody=dict(parent['custody'], cleared_ns=0)),
+            dict(segments=[dict(source_id='BT02', operation='ForkLoad')]),
+        ):
+            self.assertEqual(ready(dict(parent, **change)), [])
+        stock['BP02'] = 2000
+        self.assertEqual(ready(parent), [])
+        # Do not re-invent a pallet by projecting an already cleared transfer again.
+        stock.clear()
+        with self.assertRaises(ValueError):
+            w.bind_stock(dict(id='after', spec=nxt['spec']), [parent])
+        stock['BP02'] = 1001
+        for change in (
+            dict(clearance_checked=False),
+            dict(tag=999),
+            dict(grant='other'),
+            dict(observed=[1001]),
+        ):
+            w.db.execute('UPDATE rk_cargo SET evidence=? WHERE leg=2', (json.dumps(dict(exit, **change)),))
+            self.assertEqual(ready(parent), [])
+
     def test_projection_and_stock(self):
         w = WorkshopAccess()
         stock = dict(self.plan['initial_stock'])

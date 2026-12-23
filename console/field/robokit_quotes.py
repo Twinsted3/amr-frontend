@@ -267,6 +267,8 @@ class FinishQuotes:
                 result['rotation'] += abs(math.remainder(pose[0] - yaw, math.tau)) / profile['pivot']
                 yaw = pose[0]
             result['settle'] += 0.22
+            if i == 0 and j.get('approach_stop') == goal and step.get('motion') == 'staging':
+                proposal['approach_s'] = round(sum(result.values()), 4)
             if step.get('stage') in ('pickup', 'dropoff'):
                 # Separate the physical service time from final vehicle feedback.
                 result['handling'] += (step.get('service_s') or 0) + 2.0
@@ -283,7 +285,12 @@ class FinishQuotes:
             eta = self.estimated_seconds(j, legs, metrics)
         detail = proposal['cost_s']
         # A scheduled wait for the same time interval is not additive.
-        wait = max(detail['congestion'], delay, remaining)
+        # A trip to the stop line runs concurrently with the incumbent's work.
+        # Count only its residual delay. Neither value authorizes that next leg.
+        overlap = min(delay, proposal.get('approach_s', 0.0))
+        if overlap:
+            proposal['overlap_s'] = round(overlap, 4)
+        wait = max(detail['congestion'], delay - overlap, remaining)
         score = (
             eta * self.weights['travel']
             + wait * self.weights['congestion']
@@ -299,6 +306,18 @@ class FinishQuotes:
             if not active:
                 continue
             grant = active.get('selection', {}).get('chosen', {})
-            dt = time.perf_counter_ns() - active.get('commit_ns', 0)
-            estimates.append(max(0.0, grant.get('finish_s', 0) - max(dt, 0) / 1e9))
+            now = time.perf_counter_ns()
+            dt = max(0, now - active.get('commit_ns', 0)) / 1e9
+            eta = grant.get('finish_s', 0) - dt
+            receipt = active.get('approach_receipt')
+            if receipt and 'approach_s' in grant and 'travel' in grant.get('cost_s', {}):
+                moving = max(0, grant['cost_s']['travel'] - grant['approach_s'])
+                release = receipt.get('released_ns')
+                # Measured release supersedes all earlier queue predictions.
+                # A truck still at a stop line has not driven the remaining route.
+                if release:
+                    eta = moving - max(0, now - release) / 1e9
+                else:
+                    eta = max(moving, eta)
+            estimates.append(max(0.0, eta))
         return max(estimates, default=0.0)
