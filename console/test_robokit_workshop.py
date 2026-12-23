@@ -2290,6 +2290,56 @@ class WorkshopTests(unittest.TestCase):
         old['state'] = 'executing'
         self.assertIsNone(w.earlier_at_gate(job, {'red'}, clock=22))
 
+    def test_pallet_return_predicts_only_a_confirmed_pair_of_crossing_exits(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures, s.busy = {}, [], set()
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan)
+        s.controls, s.barrier_cells, s.reservations, s.deferred_path = dict(zones={}), set(), {}, None
+
+        def request(car, src, dst, tag, park, gate=None):
+            spec = dict(pickup=src, target=dst, exit=park)
+            grant = 'g-' + car
+            row = dict(
+                id='order-' + car, kind='transport', vehicle=car, grant=grant, map_id=2,
+                spec=spec, stock_moves=[[src, dst, tag]], dock_heights=[0.1, 0.3], goals=[src, dst, park],
+                phases=['pickup', 'dropoff', 'exit'], auto_park=True, state='executing', leg=0,
+                wire_sends=[dict(leg=0, vehicle=car, grant=grant, task_id='first-' + car, reply_ns=200)],
+            )
+            home = self.plan['homes'][car]
+            legs, _, _, plan = s.planned_route(gate or home, row)
+            row.update(plan, legs=legs)
+            if gate:
+                row['approach_stop'] = gate
+                row['legs'] = s.route(home, [gate])[0] + legs
+                row['goals'].insert(0, gate)
+                row['dock_steps'].insert(0, dict(motion='staging', stage='approach'))
+            return row
+
+        a = request('V1', 'BP09', 'BP10', 1005, 'BW05')
+        b = request('V41', 'YP01', 'YP02', 1006, 'YW04', 'YOUT')
+        s.prepare_sections([a, b])
+        areas = {'V1': s.route_area(a['legs']), 'V41': s.route_area(b['legs'][:1])}
+        initial = copy.deepcopy((a, b))
+        for first, other in ((a, b), (b, a)):
+            result = s.projected_bay_pair(first, {a['id']: a, b['id']: b}, areas)
+            self.assertEqual(result['waiting'], other['id'])
+            self.assertEqual((result['leading'], result['following']), (a['id'], b['id']))
+        self.assertEqual((a, b), initial)
+        for change in (
+            dict(state='paused'), dict(wire_sends=[]), dict(grant='replaced'), dict(map_id=8),
+            dict(leg=1), dict(cancel=True), dict(custody={'state': 'aboard'}), dict(stock_after=['x']),
+        ):
+            self.assertIsNone(s.projected_bay_pair(a, {'b': dict(b, **change)}, areas), change)
+        self.assertIsNone(s.projected_bay_pair(a, {'b': b}, dict(areas, V11=s.work_exits['V41'])))
+        s.controls['zones'] = {'new-limit': {}}
+        self.assertIsNone(s.projected_bay_pair(a, {'b': b}, areas))
+
     def test_disjoint_pallet_bays_can_overlap_but_neither_returns_on_the_others_permit(self):
         from common.maps import parse_map
         from field.robokit_fleet import RoboKitFleet

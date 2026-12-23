@@ -372,6 +372,59 @@ class WorkshopAccess:
                 order['shared_blockers'] = common[order['waiting']]
             return dict(order, ahead=ahead, wait_s=round(wait_s, 3), check_after_s=round(due_s, 3))
 
+    def projected_bay_pair(self, parent, by_id, areas):
+        """Predict a shared exit while both empty approaches are still in progress.
+
+        Only an independent garage approach can result. Pair admission and
+        material release still require their separate live checks.
+        """
+        from field.robokit_bays import pairable
+
+        if (
+            not areas or parent.get('leg') != 0 or parent.get('state') != 'executing'
+            or self.controls['zones'] or self.barrier_cells or self.reservations or self.deferred_path
+            or not pairable(parent)
+        ):
+            return
+        groups = self.cfg['zoning']['stations']
+        color = groups[parent['spec']['target']][0]
+        if color not in ('B', 'Y'):
+            return
+        matches = []
+        for other in by_id.values():
+            if (
+                other is parent or other.get('state') != 'executing' or other.get('leg') != 0
+                or bool(parent.get('approach_stop')) == bool(other.get('approach_stop'))
+                or not pairable(other) or {color, groups[other['spec']['target']][0]} != {'B', 'Y'}
+            ):
+                continue
+            a, b = (other, parent) if parent.get('approach_stop') else (parent, other)
+            if (
+                a['dock_steps'][1]['stage'] != 'pickup' or b['dock_steps'][2]['stage'] != 'pickup'
+                or b['dock_steps'][1].get('motion') != 'approach'
+                or b.get('vehicle') not in self.work_exits
+                or any(
+                    not row.get('vehicle') or row['vehicle'] not in areas or row['vehicle'] in self.busy
+                    or row.get('map_id') != self.mid or not row.get('grant') or row.get('stock_after')
+                    or row.get('custody') or row.get('rotation_id') or row.get('approach_receipt')
+                    or not any(
+                        tx.get('leg') == 0 and tx.get('vehicle') == row['vehicle']
+                        and tx.get('grant') == row['grant'] and (tx.get('reply_ns') or tx.get('feedback_ns'))
+                        for tx in row.get('wire_sends', ())
+                    )
+                    for row in (a, b)
+                )
+            ):
+                continue
+            claim = self.work_exits[b['vehicle']]
+            if self.blocking(b['vehicle'], claim, areas) != [a['vehicle']]:
+                continue
+            # Compare the first truck's remaining work AFTER its approach
+            # with the other's full route. The shared part must be the exit.
+            if self.compatible_exits(a, b, 1, claim, areas[a['vehicle']]):
+                matches.append(dict(waiting=other['id'], joint_exit=True, leading=a['id'], following=b['id']))
+        return matches[0] if len(matches) == 1 else None
+
     def pending_pallet(self, job, by_id, areas=None):
         """A real empty approach may overlap another truck's delivery.
 
@@ -465,6 +518,8 @@ class WorkshopAccess:
             ]
             if not competing:
                 forecast = self.projected_gate_order(parent, job, by_id, now, areas)
+                if not forecast:
+                    forecast = self.projected_bay_pair(parent, by_id, areas)
                 if not forecast:
                     return
                 competing = [forecast['waiting']]

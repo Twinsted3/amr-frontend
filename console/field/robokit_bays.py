@@ -166,27 +166,25 @@ class BayInterlock:
                 held = areas.get(peer.get('vehicle'))
                 if not held or not held.isdisjoint(claim) or not held.isdisjoint(areas[a['vehicle']]):
                     return
-        # The running car must already be off the entire second route.
-        # Its current pickup, loaded travel, dropoff, egress and parking
-        # remain exclusive. The second car's post-entry work must also
-        # clear the first car's later return without needing a third grant.
+        if self.compatible_exits(a, j, a['leg'], claim, areas[a['vehicle']], len(colors) == 1):
+            return a
+
+    def compatible_exits(self, a, j, first_leg, claim, held, same_color=False):
+        """Pure geometry check shared by forecasts and live interlock admission."""
         roads = self.roads()
         active = CellMask.combine(
-            (self.route_area(a['legs'][a['leg'] : -1]), roads.stop_cells(a['goals'][-1]))
+            (self.route_area(a['legs'][first_leg:-1]), roads.stop_cells(a['goals'][-1]))
         )
-        tail = self.route_area([a['legs'][-1]])
+        tail = self.route_area(a['legs'][-1:])
         next_area = CellMask.combine((self.route_area(j['legs'][2:-1]), roads.stop_cells(j['goals'][-1])))
-        if (
-            not active.isdisjoint(claim)
-            or not tail.isdisjoint(next_area)
-            or tail.isdisjoint(claim)
-            or len(colors) == 1
-            and tail.isdisjoint(self.route_area([j['legs'][-1]]))
-            or not active.issubset(areas[a['vehicle']])
-            or not tail.issubset(areas[a['vehicle']])
-        ):
-            return
-        return a
+        return (
+            active.isdisjoint(claim)
+            and tail.isdisjoint(next_area)
+            and not tail.isdisjoint(claim)
+            and (not same_color or not tail.isdisjoint(self.route_area(j['legs'][-1:])))
+            and active.issubset(held)
+            and tail.issubset(held)
+        )
 
     def bind_bays(self, a, b, areas, claim):
         stamp = time.perf_counter_ns()
