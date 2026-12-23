@@ -95,13 +95,13 @@ def configuration(scenario, base, root=None):
 def check_settings(s):
     if (
         not isinstance(s, dict)
-        or set(s) - {'equipment', 'source', 'pair_fault', 'pair_distance', 'corrections', 'disturb', 'soc', 'charging_strategy', 'charge_rate'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
+        or set(s) - {'equipment', 'source', 'pair_fault', 'pair_distance', 'corrections', 'disturb', 'soc', 'charging_strategy', 'charge_rate', 'navigation_error_mm', 'alignment_error_mm'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
         or ('equipment' in s and s['equipment'] not in ('goods', 'shelf'))
         or ('pair_distance' in s and (s['scenario']!='pair' or s['pair_distance'] not in (3.,6.6)))
         or ('pair_fault' in s and (s['scenario'] != 'pair' or s['pair_fault'] not in ('drop-append', 'fail-parent')))
         or any(k in s and (s['scenario'] not in ('pair','coil') or not isinstance(s[k],list)
                 or any(not isinstance(x,str) or not x.startswith('V') or len(x)>40 or '=' not in x for x in s[k]))
-               for k in ('disturb','soc'))
+               for k in ('disturb','soc','navigation_error_mm','alignment_error_mm'))
         or ('charging_strategy' in s and (s['scenario']!='coil' or s['charging_strategy'] not in ('fixed','adaptive')))
         or ('charge_rate' in s and (type(s['charge_rate']) not in (int,float) or not 0<s['charge_rate']<=1))
         or type(s['version']) is not int
@@ -116,6 +116,12 @@ def check_settings(s):
         or type(s['exercise_faults']) is not bool
     ):
         raise ValueError('本地场景参数无效。仅可使用已定义的回环拓扑')
+    for field in ('navigation_error_mm', 'alignment_error_mm'):
+        if field in s:
+            if s['scenario'] != 'coil' or s['speed'] > 1.8:
+                raise ValueError('工位偏差需要车间标速控制器')
+            from sim.robokit_alignment import deviations
+            deviations(s[field])
     return s
 
 
@@ -190,6 +196,9 @@ class Deployment(Trial):
             ]
             if settings['speed'] <= 1.8:
                 self.controller_args += ['--kinematic']
+                for key in ('navigation_error_mm', 'alignment_error_mm'):
+                    for value in settings.get(key, []):
+                        self.controller_args += ['--' + key.replace('_', '-'), value]
         else:
             self.with_witness()
             self.controller_args += ['--reply-log', self.folder / 'replies-0.jsonl']
@@ -309,6 +318,7 @@ def serve(root, settings, resume, *, manual_setup=False, reacquire=False):
             create(root / 'inventory.json', shop.inventory)
             create(root / 'zoning.json', shop.policy())
             create(root / 'topology.json', shop.audit())
+            shop.references(root)
         elif settings['scenario'] == 'pair':
             from robokit_coil import pair_map
             create(root / 'demo.smap', pair_map(settings.get('pair_distance')))
@@ -350,6 +360,8 @@ def main():
     parser.add_argument('--charging-strategy',choices=('fixed','adaptive'),help='仅供同图固定最近桩与动态选桩对照')
     parser.add_argument('--charge-rate',type=float,help='每秒模拟电量增量，0 到 1 之间')
     parser.add_argument('--disturb',action='append',help='首次启动注入单次仿真扰动，例如 V10=empty-failure')
+    parser.add_argument('--navigation-error-mm',action='append',help='车间标速工位纵向到位偏差，例如 V1=24（毫米）')
+    parser.add_argument('--alignment-error-mm',action='append',help='车间标速托盘微调后纵向残差，例如 V1=-4（毫米）')
     parser.add_argument('--soc',action='append',help='隔离控制器初始电量，例如 V41=0.19')
     parser.add_argument('--reacquire',action='store_true',help='配合 --resume，原回环百车或两车重启后逐一申请控制权')
     parser.add_argument('--scenario', choices=SCENARIOS)
@@ -368,7 +380,7 @@ def main():
         parser.error('--reacquire 仅与 --resume 同时使用')
     if args.resume or args.stop:
         if (
-            any(v is not None for v in (args.http, args.scenario, args.base, args.speed, args.equipment, args.source, args.pair_fault, args.pair_distance,args.corrections, args.disturb, args.soc, args.charging_strategy, args.charge_rate))
+            any(v is not None for v in (args.http, args.scenario, args.base, args.speed, args.equipment, args.source, args.pair_fault, args.pair_distance,args.corrections, args.disturb, args.soc, args.charging_strategy, args.charge_rate, args.navigation_error_mm, args.alignment_error_mm))
             or args.exercise_faults
         ):
             parser.error('重启和停止只接受原目录')
@@ -393,6 +405,9 @@ def main():
             settings['disturb']=args.disturb
         if args.soc:
             settings['soc']=args.soc
+        for key in ('navigation_error_mm', 'alignment_error_mm'):
+            if getattr(args, key):
+                settings[key] = getattr(args, key)
         if args.corrections:
             if args.scenario != 'coil':
                 parser.error('仅车间场景可校正转向点')

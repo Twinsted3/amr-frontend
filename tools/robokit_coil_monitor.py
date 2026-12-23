@@ -158,6 +158,21 @@ def summarize(samples, info, misses=0):
     t = [x for x in samples if x['online'] == x['total'] == 100]
     return dict(
         samples=len(samples),
+        whole_cpu=stats(x['host_cpu'] for x in samples),
+        whole_ram=stats(x['ram'] for x in samples),
+        observed_s=round((samples[-1]['ns'] - samples[0]['ns']) / 1e9, 4) if samples else 0.0,
+        max_gap_s=max(
+            (round((b['ns'] - a['ns']) / 1e9, 4) for a, b in zip(samples, samples[1:])), default=None
+        ),
+        incomplete=[
+            dict(ns=x['ns'], online=x['online'], total=x['total'], error=x['health_error'])
+            for x in samples
+            if not x['online'] == x['total'] == 100
+        ],
+        queue_peak=max((x['queued'] for x in samples), default=None),
+        peak_service={k: max((x['executing'][k] for x in samples), default=0) for k in ('B', 'Y', 'G')},
+        first_ns=samples[0]['ns'] if samples else None,
+        last_ns=samples[-1]['ns'] if samples else None,
         late_or_missing=misses,
         full=len(t),
         all_work=sum(min(x['executing'].values()) > 0 for x in t),

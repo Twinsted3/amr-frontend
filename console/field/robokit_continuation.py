@@ -3,6 +3,7 @@ import json
 import math
 import time
 
+from dispatch_core.travel_time import duration
 from field.robokit_cargo import require_dropoff, selected_vehicle
 from field.robokit_evidence import (
     check_permits,
@@ -123,6 +124,38 @@ class Continuations:
         seg = segs[cursor]
         endpoint = self.geometry['stations'][seg['id']]
         meters = math.dist((p['x'], p['y']), endpoint)
+        # Only empty, operation-free suffixes are eligible for this estimate.
+        # The route and velocity are feedback, not virtual-controller memory.
+        zone = self.cfg.get('zoning', {})
+        profile = zone.get('kinematics')
+        if profile:
+            parts = []
+            for index, part in enumerate(segs[cursor:]):
+                a, b = part['source_id'], part['id']
+                x, y = self.geometry['stations'][a]
+                xx, yy = self.geometry['stations'][b]
+                backwards = bool(zone['directions'][a + '-' + b])
+                yaw = math.atan2(yy - y, xx - x) + (math.pi if backwards else 0)
+                length = self.roads().edges[a, b]['length'] if index else meters
+                limit = profile['reverse' if backwards else 'empty']
+                speed = min(limit, part.get('max_speed', limit))
+                parts.append(
+                    (
+                        yaw,
+                        length,
+                        speed,
+                        backwards,
+                        zone['stations'][b][1] in ('road', 'turn', 'gate', 'stop', 'junction'),
+                    )
+                )
+            costs, yaw = duration(parts, p.get('angle'), profile, entry=math.hypot(p['vx'], p['vy']))
+            heading = zone.get('headings', {}).get(segs[-1]['id'])
+            alignment = (
+                0
+                if not heading or heading[1]
+                else abs(math.remainder(heading[0] - yaw, math.tau)) / profile['pivot']
+            )
+            return sum(costs.values()) + alignment + 0.15
         meters += sum(self.roads().edges[s['source_id'], s['id']]['length'] for s in segs[cursor + 1 :])
         return meters / 1.8
 
@@ -202,6 +235,11 @@ class Continuations:
                 origin = self.route_area([head['legs'][head['leg']]]) if head.get('rearmost') else areas[name]
                 combined = CellMask.combine((areas[name], origin, claim))
                 require(not self.blocking(name, combined, areas), '续排道路或停靠位未获准')
+                if self.cfg.get('zoning'):
+                    earlier = self.earlier_at_gate(job, claim)
+                    if earlier:
+                        refusals['入口已停稳的同级或更早任务优先'] += 1
+                        continue
                 proposal = self.bid(planned, name, meters, metrics, p['battery_level'], False)
                 self.price_quote(planned, legs, metrics, proposal, remaining=remaining)
                 proposal['after'] = head['id']

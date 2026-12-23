@@ -202,6 +202,109 @@ class WorkshopTests(unittest.TestCase):
         stock['BP02'] += 1
         self.assertFalse(w.stock_available(second, set()))
 
+    def test_cycle_requires_actual_return_and_clearance(self):
+        w = WorkshopAccess()
+        stock = dict(self.plan['initial_stock'])
+        w.cfg = dict(zoning=self.plan)
+        w.workshop_stock = lambda: dict(stock)
+        w.waiting = {}
+        cycle = dict(id='loop', state='queued', spec=dict(pickup='BP01', target='BP02', work=dict(repeats=3)))
+        back = dict(id='return', state='queued', spec=dict(pickup='BP02', target='BP01'))
+        w.open_jobs = lambda: [cycle, back]
+        w.bind_stock(cycle, [])
+        self.assertTrue(w.stock_available(cycle, set()))
+        with self.assertRaises(ValueError):
+            w.bind_stock(back, [cycle])
+        for n in (1, 2):
+            cycle.update(rounds_done=n, state='executing')
+            stock['BP02'] = stock.pop('BP01')
+            self.assertFalse(w.stock_available(cycle, set()))
+            with self.assertRaises(ValueError):
+                w.bind_stock(back, [cycle])
+            cycle.update(state='queued')
+            with self.assertRaises(ValueError):
+                w.bind_stock(dict(id='other', spec=dict(pickup='BP02', target='BP04')), [cycle])
+            w.bind_stock(back, [cycle])
+            self.assertEqual((back['refill_for'], back['refill_round']), ('loop', n))
+            with self.assertRaises(ValueError):
+                w.bind_stock(dict(back, id='duplicate'), [cycle, back])
+            self.assertTrue(w.stock_available(back, {'loop'}))
+            stock['BP01'] = stock.pop('BP02')
+            self.assertFalse(w.stock_available(cycle, {'return'}))
+            self.assertTrue(w.stock_available(cycle, set()))
+            stock['BP01'] += 1
+            self.assertFalse(w.stock_available(cycle, set()))
+            stock['BP01'] -= 1
+
+    def test_dock_bias_extremes_are_independent(self):
+        import io
+        import math
+        from sim.robokit_alignment import deviations
+
+        self.assertEqual(deviations(['V1=-2.5', 'V100=50']), {'V1': -0.0025, 'V100': 0.05})
+        for bad in [['V1=1', 'V1=2'], ['V0=3'], ['V101=20'], ['V16=nan'], ['V2=150.01']]:
+            with self.assertRaises(ValueError):
+                deviations(bad)
+        for nav, aligned, result in (
+            (0.0, 0.0, 'loaded'),
+            (0.040, -0.01, 'loaded'),
+            (-0.041, 0.0, 'navigation-out-of-range'),
+            (-0.016, 0.011, 'alignment-out-of-range'),
+        ):
+            with self.subTest(nav=nav, aligned=aligned):
+                u = Controller(1, 2, 1.8)
+                u.zone = 'B'
+                u.kinematic = True
+                u.maps['demo'] = self.shop.document()
+                u.load_map('demo')
+                u.navigation_error = nav
+                u.alignment_error = aligned
+                u.station = 'BT01'
+                u.reloc_status = 1
+                u.angle = u.angles[u.station]
+                u.x, u.y = u.points[u.station]
+                u.stock.add('BP01')
+                u.motion_log = io.StringIO()
+                move = dict(
+                    id='BP01',
+                    source_id='BT01',
+                    task_id='step1',
+                    operation='ForkLoad',
+                    start_height=0.1,
+                    end_height=0.3,
+                    method='backward',
+                    max_speed=0.28,
+                    recognize=True,
+                )
+                self.assertEqual(u.enqueue([move]), {'ret_code': 0})
+                for _ in range(1000):
+                    u.advance(0.05)
+                    if not u.queue:
+                        break
+                events = {x['event']: x for x in map(json.loads, u.motion_log.getvalue().splitlines())}
+                self.assertIn(result, events)
+                self.assertAlmostEqual(
+                    math.dist(events['navigation-measured']['position'][:2], u.points['BP01']),
+                    abs(nav),
+                    places=4,
+                )
+                if result != 'navigation-out-of-range':
+                    self.assertAlmostEqual(
+                        math.dist(events['alignment-measured']['position'][:2], u.points['BP01']),
+                        abs(aligned),
+                        places=4,
+                    )
+                else:
+                    self.assertNotIn('alignment-measured', events)
+                success = result == 'loaded'
+                self.assertEqual(len(u.operations), int(success))
+                self.assertEqual(u.history, {'step1': 4 if success else 5})
+                self.assertEqual(u.load, success)
+                self.assertEqual('BP01' in u.stock, not success)
+                if not success:
+                    self.assertNotIn('lifting', events)
+                    self.assertEqual(u.fork['fork_pressure_actual'], 0)
+
     def test_position_release_is_bound_to_one_report(self):
         from common.maps import parse_map
         from field.robokit_roads import Roads
@@ -244,6 +347,116 @@ class WorkshopTests(unittest.TestCase):
                 roads.held(dict(j, rearmost=dict(j['rearmost'], **change)))
         with self.assertRaises(ValueError):
             roads.held(dict(j, progress=[4, 4, 2, 1]))
+
+    def test_earlier_stopped_order_precedes_direct_and_queued_continuation(self):
+        from field.robokit_sections import ApproachGrants
+        from field.robokit_policy import checked_policy
+
+        w = ApproachGrants()
+        w.cfg = {'zoning': self.plan}
+        w.policy = checked_policy(dict(normal_wait_s=30))
+        w.route_area = lambda legs: {e for leg in legs for e in leg}
+        job = dict(id='new', kind='transport', created=19, priority=0)
+        old = dict(
+            job,
+            id='other',
+            created=20,
+            state='awaiting_road',
+            legs=[['stage'], ['red']],
+            approach_receipt=dict(stopped_ns=123),
+        )
+        w.gate_contenders = [old]
+        for kwargs in ({'jobs': [old]}, {}):
+            self.assertEqual(w.earlier_at_gate(job, {'red'}, clock=21, **kwargs)['waiting'], 'other')
+            self.assertIsNone(w.earlier_at_gate(job, {'green'}, clock=21, **kwargs))
+            self.assertIsNone(w.earlier_at_gate(dict(job, priority=100), {'red'}, clock=21, **kwargs))
+            self.assertTrue(
+                w.earlier_at_gate(dict(job, created=49, priority=100), {'red'}, clock=52, **kwargs)
+            )
+        old['state'] = 'executing'
+        self.assertIsNone(w.earlier_at_gate(job, {'red'}, clock=22))
+
+    def test_candidate_areas_match_full_geometry(self):
+        from common.maps import parse_map
+        from field.robokit_roads import CellMask, Roads
+        from field.robokit_fleet import sweep
+        from field.robokit_sections import CandidateAreas
+        import random
+
+        doc = self.shop.document()
+        roads = Roads(parse_map(doc), doc, sweep)
+        rng = random.Random(20261223)
+        edges = sorted(roads.edges)
+        areas = {v: roads.stop_cells(h) for v, h in self.plan['homes'].items()}
+        for _ in range(8):
+            for n in ('V3', 'V23', 'V48', 'V50', 'V87', 'V93'):
+                areas[n] = CellMask.combine(roads.cells(*e) for e in rng.sample(edges, 6))
+            check = CandidateAreas(areas)
+            for i in range(80):
+                parts = [roads.cells(*e) for e in rng.sample(edges, rng.randrange(1, 13))]
+                parts.append(roads.stop_cells(rng.choice(sorted(roads.transit))))
+                name = rng.choice(list(areas))
+                full = CellMask.combine(parts)
+                expected = sorted(k for k, v in areas.items() if k != name and not full.isdisjoint(v))
+                self.assertEqual(check.blocked(name, parts), expected)
+
+    def test_no_shared_release_without_persisted_clearance(self):
+        from common.maps import parse_map
+        from field.robokit_roads import Roads, WORK_APPROACH
+        from field.robokit_fleet import sweep
+
+        doc = self.shop.document()
+        roads = Roads(parse_map(doc), doc, sweep)
+        self.assertTrue(
+            all(
+                s in roads.transit and roads.roles[s] not in ('turn', 'shared', 'work', 'home')
+                for s in WORK_APPROACH
+            )
+        )
+        path = ['BT10', 'BT09', 'BBR', 'BRED', 'BTOP', 'BLOW', 'B0', 'BF0', 'BW05']
+        edges = list(zip(path, path[1:]))
+        segs = [dict(source_id=a, id=b, task_id=str(i)) for i, (a, b) in enumerate(edges)]
+        j = dict(
+            kind='transport',
+            legs=[edges],
+            goals=['BW05'],
+            leg=0,
+            segments=segs,
+            vehicle='V1',
+            start=path[0],
+            map_id=2,
+            grant='g',
+            state='executing',
+            progress=[4] * 7 + [2],
+            dock_steps=[dict(stage='exit')],
+            custody=dict(state='at_station', grant='g', cleared=path[0], cleared_ns=5),
+        )
+        entire = roads.held(j)
+        proof = dict(
+            count=6,
+            last='5',
+            buffer='6',
+            active='7',
+            ns=7,
+            push='ok',
+            map_id=2,
+            grant='g',
+            vehicle='V1',
+            leg=0,
+            reserved_boundary=['BBR', 'BRED', 'BT09', 'BT10'],
+            position=list(roads.stations['BF0']),
+            pushed_pose=list(roads.stations['BF0']),
+        )
+        self.assertLess(len(roads.held(dict(j, rearmost=proof))), len(entire))
+        for change in (
+            dict(reserved_boundary=[]),
+            dict(pushed_pose=list(roads.stations['BRED'])),
+            dict(position=[]),
+        ):
+            with self.assertRaises(ValueError):
+                roads.held(dict(j, rearmost=dict(proof, **change)))
+        with self.assertRaises(ValueError):
+            roads.held(dict(j, rearmost=proof, custody={}))
 
     def test_compact_straight_and_persistence(self):
         from sim.robokit_controller import CompactMaps, trajectory

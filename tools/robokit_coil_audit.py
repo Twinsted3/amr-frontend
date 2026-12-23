@@ -162,7 +162,33 @@ def audit(root):
         admission = accepted[k]
         if admission['ids'] != ids or admission['vehicle'] != vehicle:
             errors.append([key, '实收顺序或车辆错误'])
+        if (
+            admission.get('moves', commands) != commands
+            or admission.get('source') != commands[0]['source_id']
+            or admission.get('target') != commands[-1]['id']
+        ):
+            errors.append([key, '实收动作或首末站偏离授权', k])
+        prior = admission.get('before', [])
+        if len(prior) != admission.get('depth', 0) or len(set(prior)) != len(prior):
+            errors.append([key, '入队前深度或序号重复', k])
+        expected = [1] * len(ids)
+        if not prior:
+            expected[0] = 2
+        if admission.get('positions') != expected:
+            errors.append([key, '首段与后缀未按序入队', k])
+        if prior:
+            previous = [by_task.get(t) for t in prior]
+            if (
+                any(not v or v[1] != vehicle for v in previous)
+                or any(a[2]['id'] != b[2]['source_id'] for a, b in zip(previous, previous[1:]))
+                or previous[-1][2]['id'] != commands[0]['source_id']
+                or admission.get('before_states', [2] + [1] * (len(prior) - 1))
+                != [2] + [1] * (len(prior) - 1)
+            ):
+                errors.append([key, '已受理前序不一致、不连续或已暂停', k])
         send = next((s for s in by_id[key].get('wire_sends', []) if s['task_id'] == k), {})
+        if send and (send.get('grant') != grant or send.get('vehicle') != vehicle or send.get('leg') != leg):
+            errors.append([key, '服务器发出记录与本次持久授权不符', k])
         response = ack.get(k)
         if response and (
             response['ids'] != ids
@@ -176,6 +202,11 @@ def audit(root):
         if response and request and (k not in transmitted or transmitted[k][0] != response['seq']):
             errors.append([key, '字节帧未核对到确认', k])
         confirm = response or other.get(k)
+        if confirm and not response:
+            confirmed = {t: v for t, v in zip(confirm['ids'], confirm['states'])}
+            if any(confirmed.get(q) not in (1, 2, 3, 4) for q in ids):
+                errors.append([key, '1110 未覆盖全部实收段', k])
+                confirm = None
         if confirm and (confirm['vehicle'] != vehicle or confirm['sent_ns'] < admission['accepted_ns']):
             errors.append([key, '反馈车辆或时间不符', k])
             confirm = None
@@ -186,6 +217,11 @@ def audit(root):
                 leg=leg,
                 ids=ids,
                 sequence=send.get('sequence'),
+                confirmed_seq=confirm and confirm['seq'],
+                accepted_map=admission.get('map'),
+                captured_moves='moves' in admission or k in request,
+                captured_predecessor_states=admission.get('before_states'),
+                commit_ns=send.get('commit_ns'),
                 issued=send.get('output_ns'),
                 before_send=send.get('begin_send_ns'),
                 enter=admission['accepted_ns'],
@@ -219,6 +255,10 @@ def audit(root):
             'unloaded',
             'recognized',
             'aligned',
+            'navigation-measured',
+            'alignment-measured',
+            'navigation-out-of-range',
+            'alignment-out-of-range',
             'charge-increase',
             'undocked',
             'rpc-6005',
@@ -251,8 +291,17 @@ def audit(root):
             if starts and first_move is None:
                 first_move = min(starts)
             completions.extend(motions[q]['completed'] for q in ids if 'completed' in motions[q])
-            if batch['before'] and starts:
+            if starts and min(starts) < batch['enter']:
+                errors.append([k, '未入队即运动', ids[0]])
+            if batch['commit_ns'] and batch['commit_ns'] > batch['enter']:
+                errors.append([k, '入队早于授权持久化', ids[0]])
+            if batch['before']:
                 prior = [motions[q].get('completed') for q in batch['before']]
+                batch['predecessor_done_ns'] = max(prior) if all(prior) else None
+                batch['first_motion_ns'] = min(starts, default=None)
+                if any(end and end < batch['enter'] for end in prior):
+                    errors.append([k, '入队前序存在已完成段', ids[0]])
+            if batch['before'] and starts:
                 if not all(prior) or min(starts) < max(prior):
                     errors.append([k, '前序未完成即开始后段'])
             if batch['before'] and batch['states'] != [1] * len(ids):
@@ -291,6 +340,8 @@ def audit(root):
                 uncertainty_ms=error / 1e6 if error else None,
                 received_ns=j['received_ns'],
                 server_ms=arrival,
+                confirmed_vehicle=a.get('vehicle'),
+                confirmed_segment=(a.get('ids') or [None])[0],
                 assigned_ms=duration(j.get('planned_ns'), start),
                 accepted_ms=duration(a.get('enter'), start),
                 confirmation=a.get('kind'),
@@ -299,10 +350,9 @@ def audit(root):
                 server_ack_ms=duration(a.get('reply_ns') or a.get('feedback_ns'), start),
                 displayed_ms=duration(shown.get(k), start),
                 first_movement_ms=duration(first_move, start),
-                complete_ns=j.get('complete_ns') or (max(completions) if completions else None),
-                complete_ms=duration(
-                    j.get('complete_ns') or (max(completions) if completions else None), start
-                ),
+                last_completed_segment_ns=max(completions, default=None),
+                complete_ns=j.get('complete_ns') if j['state'] == 'succeeded' else None,
+                complete_ms=duration(j.get('complete_ns'), start) if j['state'] == 'succeeded' else None,
                 queue_ms=duration(a.get('issued'), j['received_ns']),
                 attempts=len(records_for_job),
                 priority=j['priority'],
@@ -456,18 +506,24 @@ def audit(root):
     last_done = max(
         (r['complete_ns'] for r in timings if r['complete_ns'] and r['state'] == 'succeeded'), default=None
     )
-    active_duration = duration(last_done, first_input)
+    all_done = bool(timings) and all(r['state'] == 'succeeded' and r['complete_ns'] for r in timings)
+    active_duration = duration(last_done, first_input) if all_done else None
     service = dict(
         first_input_ns=first_input,
         last_input_ns=last_input,
-        final_ns=last_done,
+        final_ns=last_done if all_done else None,
+        last_success_ns=last_done,
+        completed_without_timestamp=sum(r['state'] == 'succeeded' and not r['complete_ns'] for r in timings),
+        unfinished=[
+            r['id'] for r in timings if r['state'] not in ('succeeded', 'cancelled', 'failed', 'rejected')
+        ],
         submitted=len(timings),
         completed_at_cut=sum(
             r['state'] == 'succeeded' and bool(r['complete_ns']) and r['complete_ns'] <= last_input
             for r in timings
         ),
         completed_after_drain=sum(r['state'] == 'succeeded' for r in timings),
-        drain_ms=duration(last_done, last_input),
+        drain_ms=duration(last_done, last_input) if all_done else None,
         elapsed_ms=active_duration,
         completed_per_hour=round(
             sum(r['state'] == 'succeeded' for r in timings) * 3600000 / active_duration, 3
@@ -529,6 +585,8 @@ def audit(root):
         original_control_ms=stats(c['original_ms'] for c in conflicts),
         missing_control=sum(c['ms'] is None for c in conflicts),
         intent_batches=len(intents),
+        accepted_payloads=sum(x['captured_moves'] for group in batches.values() for x in group),
+        appended_batches=sum(bool(x['before']) for group in batches.values() for x in group),
         unaccepted=len(outstanding),
         accepted_batches=len(accepted),
         confirmed_by_13066=len(ack),

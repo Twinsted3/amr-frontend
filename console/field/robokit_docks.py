@@ -112,7 +112,7 @@ class ProfiledDocks:
             and (not j.get('needs_recognition') or 'pallet_recognition' in self.profiles[name].enabled)
         )
 
-    def planned_route(self, start, j):
+    def planned_route(self, start, j, *, pieces=False):
         if j['kind'] == 'chain' and any(
             'fork_dist' in opt for opt in j['spec'].get('work', {}).get('options', [])
         ):
@@ -161,7 +161,8 @@ class ProfiledDocks:
                     method='backward' if detail['motion'] == 'ingress' else 'forward',
                 )
             else:
-                leg = [(e['from'], e['to']) for e in self.path(at, node)[0]]
+                selected = self.route_edges(at,node) if pieces else self.path(at,node)[0]
+                leg = [(e['from'], e['to']) for e in selected]
             for a, b in leg:
                 require((a, b) in self.roads().edges, '工位线路封闭或不存在')
                 area.append(self.roads().cells(a, b))
@@ -220,7 +221,7 @@ class ProfiledDocks:
             dock_order=dict(goals=j['goals'], phases=j['phases']),
         )
         self.workcell_entry(dict(j, **plan), legs)
-        return legs, CellMask.combine(area), meters, plan
+        return legs, (tuple(area) if pieces else CellMask.combine(area)), meters, plan
 
     def check_dock_pose(self, j, p, position, *, before=False):
         step = dock_step(j)

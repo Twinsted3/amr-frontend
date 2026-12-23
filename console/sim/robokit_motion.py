@@ -10,8 +10,10 @@ import time
 
 if __package__:
     from .robokit_steering import route
+    from .robokit_alignment import fine_position, misaligned, offset
 else:
     from robokit_steering import route
+    from robokit_alignment import fine_position, misaligned, offset
 
 WRITE_LOCK = threading.Lock()
 
@@ -27,6 +29,7 @@ class Motion:
         self.state_file = None
         self.last_trace = 0.0
         self.kinematic = False
+        self.navigation_error = self.alignment_error = 0.0
         self.linear_speed = 0.0
         self.last_saved = 0.0
         self.map_snapshot = None
@@ -322,6 +325,8 @@ class Motion:
         phase = self.phase
         if not self.track:
             path, exit_speed = route(self,segment,vmax)
+            if segment["id"] in self.docks and segment.get("operation") in ("ForkLoad", "ForkUnload"):
+                path[-1] = offset(self, segment["id"], self.navigation_error)
             self.track.extend(path)
             phase.update(rolling=len(path)>1,full_size=len(path),exit_speed=exit_speed, pivot=False)
             self.trace_motion('reverse' if reverse else 'forward')
@@ -497,11 +502,22 @@ class Motion:
                 # A successful RPC/arrival cannot skip settling or a workcell operation.
                 dwell = 0.15 if op or self.types[segment['id']] == 'ChargePoint' else 0.025
                 if segment['id'] in self.docks and op in ('ForkLoad', 'ForkUnload'):
+                    if self.zone and self.kinematic:
+                        self.trace_motion('navigation-measured', segment)
+                        if misaligned(self, segment, math.inf):
+                            self.fail_segment('navigation-out-of-range')
+                            break
+                        self.stage('fine-position')
+                        continue
                     dwell = max(dwell, self.docks[segment['id']].get('service_s', 8.0))
                 if op == 'ForkHeight' and 'fork_mid_height' in segment:
                     self.stage('finish-mid-height', dwell)
                 else:
                     self.stage('settling', dwell)
+            if self.phase['name'] == 'fine-position':
+                dt = fine_position(self, segment, dt)
+                if dt is None:
+                    break
             if self.phase['name'] == 'aligning':
                 delta = math.remainder(self.angles[self.station] - self.angle, math.tau)
                 step = min(dt, self.phase['remaining'])

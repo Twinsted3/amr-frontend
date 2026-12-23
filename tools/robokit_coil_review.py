@@ -1,0 +1,414 @@
+"""Offline, read-only review of a stopped 100-car workshop run. Keep the original dispatch denominator."""
+import argparse
+import csv
+import json
+import math
+import sqlite3
+from collections import Counter, defaultdict
+from contextlib import closing
+from pathlib import Path
+from robokit_coil_audit import audit, read, records, stats, duration
+from robokit_coil_safety import audit as geometry
+
+
+def save(name, value):
+    with name.open('x', encoding='utf8') as out:
+        json.dump(value, out, indent=2, ensure_ascii=False, allow_nan=False)
+
+
+def table(name, fields, rows):
+    def excel(value):
+        # Never turn an order identifier into a spreadsheet formula.
+        if isinstance(value, str) and value.lstrip().startswith(('=', '+', '-', '@')):
+            return "'" + value
+        return value
+
+    with name.open('x', encoding='utf-8-sig', newline='') as out:
+        w = csv.writer(out)
+        w.writerow(list(fields.values()))
+        for r in rows:
+            w.writerow([excel(r.get(k)) for k in fields])
+
+
+def components(conflicts, cases, tasks):
+    """Group the same physical contention once, with natural and forced groups reported separately.
+
+    Use the common map, an overlapping time interval and a shared party
+    (applicant / blocker) or a common approach edge. Explicit case identity
+    takes precedence. Preserve the input membership so this is reproducible.
+    """
+    members = {}
+    groups = {}
+    for c in cases:
+        ids = set(c['jobs'].values())
+        if c.get('demand'):
+            ids.add(c['demand'])
+        for k in ids:
+            members[k] = c['id']
+        groups[c['id']] = dict(
+            case=c['id'],
+            kind=c.get('kind', 'rotation'),
+            phase=c['phase'],
+            jobs=sorted(ids),
+            raw=[],
+            start=c['first_ns'],
+            end=c.get('last_ns'),
+        )
+    natural = []
+    for c in sorted(conflicts, key=lambda x: x['detected_ns']):
+        key = c['job']
+        cid = c.get('case_id') or members.get(key)
+        if cid in groups:
+            groups[cid]['raw'].append(c['id'])
+            if key not in groups[cid]['jobs']:
+                groups[cid]['jobs'].append(key)
+            continue
+        start = c['detected_ns']
+        item = dict(
+            map_id=c['map_id'],
+            start=start,
+            end=tasks[key]['complete_ns'],
+            parties=set(c['blockers']) | {c['candidate']},
+            edges={tuple(sorted(e)) for e in c.get('via', [])},
+            jobs={key},
+            raw=[c['id']],
+        )
+        keep = []
+        for prev in natural:
+            if (
+                prev['map_id'] != item['map_id']
+                or (prev['end'] and prev['end'] < start)
+                or (prev['parties'].isdisjoint(item['parties']) and prev['edges'].isdisjoint(item['edges']))
+            ):
+                keep.append(prev)
+                continue
+            item['start'] = min(item['start'], prev['start'])
+            item['end'] = max(item['end'], prev['end']) if item['end'] and prev['end'] else None
+            for k in ('parties', 'edges', 'jobs'):
+                item[k].update(prev[k])
+            item['raw'].extend(prev['raw'])
+        natural = keep + [item]
+    return dict(
+        recorded=list(groups.values()),
+        natural=[
+            dict(x, parties=sorted(x['parties']), edges=sorted(x['edges']), jobs=sorted(x['jobs']))
+            for x in natural
+        ],
+    )
+
+
+def runs(root):
+    return sorted(root.glob('run-[0-9][0-9][0-9][0-9]'))
+
+
+def motion_evidence(root, names, by_task):
+    last = {}
+    travel = defaultdict(Counter)
+    terminal = {}
+    begin = {}
+    motion_at = defaultdict(list)
+    for item in records(root.glob('run-*/motion-*.jsonl')):
+        n = item['vehicle']
+        p = item['position']
+        prior = last.get(n)
+        last[n] = p
+        step = by_task.get(item.get('task_id'))
+        if not step:
+            continue
+        if item['event'] == 'completed':
+            terminal[item['task_id']] = item['ns']
+        if item['event'] in ('forward', 'reverse'):
+            begin[item['task_id']] = item['ns']
+        if prior and item['event'] not in ('boot-restored', 'rpc-2002'):
+            dist = math.dist(prior[:2], p[:2])
+            travel[step]['loaded_m' if item['cargo'] is not None else 'empty_m'] += dist
+            if dist > 1e-5:
+                motion_at[n].append(item['ns'])
+    return travel, terminal, begin, motion_at
+
+
+def window_info(root, names, group, events):
+    health = [r for r in records(root.glob('run-*/measure/host.jsonl'))]
+    complete = [x for x in health if x.get('online') == x.get('total') == len(names)]
+    spans = defaultdict(set)
+    for n, occ in events.items():
+        for stamp in occ:
+            spans[stamp // 1_000_000_000].add(group[n])
+    overlap = sorted(k for k, v in spans.items() if v == {'B', 'Y', 'G'})
+    host = [r for r in health if 'host_cpu' in r]
+    return dict(
+        total_samples=len(health),
+        online=len(complete),
+        incomplete=[r['ns'] for r in health if r.get("online") != len(names) or r.get("total") != len(names)],
+        first_ns=health[0]['ns'] if health else None,
+        last_ns=health[-1]['ns'] if health else None,
+        longest_gap_s=max(
+            (round((b['ns'] - a['ns']) / 1e9, 4) for a, b in zip(health, health[1:])), default=None
+        ),
+        moving_all_colors_one_second=len(overlap),
+        first_overlap_second=overlap[0] if overlap else None,
+        overlap_samples=sum(all(x['executing'][k] for k in 'BYG') for x in complete),
+        queue_peak=max((x['queued'] for x in host), default=None),
+        whole_cpu=stats(x['host_cpu'] for x in host),
+        whole_ram=stats(x['ram'] for x in host),
+        service_cpu=stats(x['server']['cpu'] for x in host),
+        service_rss_mib=stats(round(x['server']['rss'] / 2**20, 3) for x in host),
+        controller_cpu=stats(sum(c['cpu'] for c in x['controllers']) for x in host),
+        controller_rss_mib=stats(round(sum(c['rss'] for c in x['controllers']) / 2**20, 3) for x in host),
+        threads=stats(x['server']['threads'] for x in host),
+        devices=stats(sum(c['threads'] for c in x['controllers']) for x in host),
+        tcp=stats(x['connections']['established'] for x in host),
+        db_kib=[host[0]['db_kib'], host[-1]['db_kib']] if host else [],
+        event_log_kib=[host[0]['logs_kib'], host[-1]['logs_kib']] if host else [],
+        missing_or_late=sum(read(f)['late_or_missing'] for f in root.glob('run-*/measure/summary.json')),
+    )
+
+
+def review(root, folder):
+    root = root.resolve()
+    sessions = runs(root)
+    if not sessions or not all((r / 'stopped.json').is_file() for r in sessions):
+        raise ValueError('先停止该目录的完整场景并保存车端末态')
+    settings = read(root / 'demo.json')
+    if settings['scenario'] != 'coil':
+        raise ValueError('只复核同图百车')
+    roster = read(root / 'zoning.json')
+    names = roster['homes']
+    color = {n: roster['stations'][home][0] for n, home in names.items()}
+    folder.mkdir(parents=True, exist_ok=False)
+    raw = audit(root)
+    save(folder / 'ledger.json', raw)
+    with closing(sqlite3.connect((root / 'runtime.db').as_uri() + '?mode=ro', uri=True)) as db:
+        jobs = {
+            j['id']: j for j in (json.loads(x) for x, in db.execute('select body from rk_jobs order by seq'))
+        }
+    by_task = {uid: j['id'] for j in raw['jobs'] for b in j['batches'] for uid in b['ids']}
+    travel, terminal, begin, events = motion_evidence(root, names, by_task)
+    original = [r for r in raw['jobs'] if not r['internal']]
+    tasks = {r['id']: r for r in raw['jobs']}
+    owners = Counter()
+    dones = Counter()
+    counts = Counter()
+    checks = []
+    for row in raw['jobs']:
+        k = row['id']
+        j = jobs[k]
+        first = next((b for b in row['batches'] if b.get('ack')), {})
+        n = row['vehicle']
+        zone = color.get(n or row['confirmed_vehicle']) or roster['stations'][row['spec']['target']][0]
+        row.update(
+            color=zone,
+            origin=row['spec'].get('pickup'),
+            destination=row['spec']['target'],
+            dependencies=','.join(j.get('stock_after', [])),
+            retired=','.join(o['vehicle'] for o in j.get('retired', [])),
+            permit=first.get('grant'),
+            first_output_ns=first.get('issued'),
+            enter_ns=first.get('enter'),
+            acknowledgement_ns=first.get('ack'),
+            predicted_s=(row['chosen'] or {}).get('finish_s'),
+            detail=j.get('detail', ''),
+            class_name='补能或主动让行' if row['internal'] else '原业务单',
+            empty_m=round(travel[k]['empty_m'], 3),
+            loaded_m=round(travel[k]['loaded_m'], 3),
+        )
+        row['execution_s'] = (
+            round((row['complete_ns'] - first['issued']) / 1e9, 3)
+            if first.get('issued') and row['complete_ns']
+            else None
+        )
+        row['error_s'] = (
+            round(row['execution_s'] - row['predicted_s'], 3)
+            if (
+                row['execution_s'] is not None
+                and row['predicted_s'] is not None
+                and not j.get('retired')
+                and not j.get('interruptions')
+                and not j.get('changes')
+            )
+            else None
+        )
+        if not row['internal']:
+            counts[zone] += 1
+            if n:
+                owners[n] += 1
+                if row['state'] == 'succeeded':
+                    dones[n] += 1
+        gate = j.get('approach_receipt')
+        if gate and row['batches']:
+            done = terminal.get(gate['ids'][-1])
+            second = next((b for b in row['batches'] if b['grant'] == gate['grant'] and b['leg'] == 1), None)
+            if not done or gate['stopped_ns'] < done:
+                checks.append([k, '入口停稳回证早于实物到位或到位缺证'])
+            if second:
+                release = gate.get('released_ns')
+                move = begin.get(second['ids'][0])
+                if (
+                    not release
+                    or not gate['stopped_ns'] <= release <= second['enter']
+                    or (move and move < release)
+                ):
+                    checks.append([k, '二次放行次序不符'])
+                row['at_gate_s'] = round((release - gate['stopped_ns']) / 1e9, 4) if release else None
+        for link in j.get('stock_after', []):
+            head = jobs.get(link, {})
+            if first and head.get('state') == 'succeeded' and head.get('complete_ns', 0) > first['enter']:
+                checks.append([k, link, '实物未释放就受理后单'])
+        if j.get('stock_moves') and j['state'] == 'succeeded':
+            expected = [(a, b, tag) for a, b, tag in j['stock_moves']]
+            transfers = [
+                (e['station'], e['cargo']) for e in raw['effects'] if e['job'] == k and e['event'] == 'loaded'
+            ]
+            dropoffs = [e['station'] for e in raw['effects'] if e['job'] == k and e['event'] == 'unloaded']
+            if j.get('finish_cycle'):
+                expected = expected[: j['rounds_done']]
+            if transfers != [(a, tag) for a, b, tag in expected] or dropoffs != [b for a, b, tag in expected]:
+                checks.append([k, '控制器实际搬运与预约标签不一致'])
+    table(
+        folder / '订单.csv',
+        dict(
+            id='原单号',
+            class_name='类别',
+            color='色区',
+            origin='取货',
+            destination='目标',
+            priority='优先级',
+            state='终态',
+            confirmed_vehicle='首次应答车',
+            vehicle='最终车辆',
+            retired='已退役车',
+            dependencies='实物前单',
+            permit='首批授权',
+            confirmed_segment='首个应答段号',
+            submitted_ns='提交单调时钟 ns',
+            received_ns='收单 ns',
+            first_output_ns='首发写完 ns',
+            enter_ns='入队 ns',
+            acknowledgement_ns='车端确认发出 ns',
+            confirmation='依据',
+            uncertainty_ms='误差界 ms',
+            queue_ms='收单至写完 ms',
+            ms='提交至车端发确认 ms',
+            within='含误差是否在 1 秒内',
+            server_ack_ms='服务器收到 ms',
+            displayed_ms='页面显示 ms',
+            first_movement_ms='首次行动 ms',
+            at_gate_s='等待线停留 s',
+            complete_ms='整单含等待 ms',
+            empty_m='估计空驶 m',
+            loaded_m='估计带载 m',
+            predicted_s='末次报价 s',
+            execution_s='首次发令至完成 s',
+            error_s='实耗减报价 s',
+            detail='说明',
+        ),
+        raw['jobs'],
+    )
+    table(
+        folder / '车辆.csv',
+        dict(
+            name='车辆',
+            home='车位',
+            color='色区',
+            commands='独立受理批次',
+            orig='原单最终分配',
+            done='成功原单',
+            moved='有位移',
+            first='首位移 ns',
+            last='末位移 ns',
+        ),
+        [
+            dict(
+                name=n,
+                home=home,
+                color=color[n],
+                commands=sum(b['vehicle'] == n for r in raw['jobs'] for b in r['batches']),
+                orig=owners[n],
+                done=dones[n],
+                moved=bool(events[n]),
+                first=min(events[n], default=None),
+                last=max(events[n], default=None),
+            )
+            for n, home in names.items()
+        ],
+    )
+    table(
+        folder / '冲突.csv',
+        dict(
+            id='冲突号',
+            job='原单号',
+            candidate='原候选',
+            detected_ns='检测 ns',
+            decided_ns='决策 ns',
+            effective_action='实际动作',
+            effective_job='对应指令原单',
+            effective_segment='回证段号',
+            output_ns='输出 ns',
+            confirmed_ns_tcp='车端回证 ns',
+            ms='输出耗时 ms',
+            original_ms='本单真实输出 ms',
+            vehicle_feedback_ms='回证耗时 ms',
+            control_end_ns='控制单完成 ns',
+        ),
+        raw['conflicts'],
+    )
+    episodes = components(raw['conflicts'], raw['cases'], tasks)
+    save(folder / 'episodes.json', episodes)
+    spatial = geometry(root)
+    save(folder / 'replay.json', spatial)
+    window = window_info(root, names, color, events)
+    concluded = [r for r in original if r['state'] == 'succeeded']
+    complete = lambda z: sum(r['color'] == z for r in concluded)
+    relevant = [r for r in original if r.get('ms') is not None and r['ms'] > 1000]
+    summary = dict(
+        source=[read(run / 'ready.json').get('source') for run in sessions if (run / 'ready.json').is_file()],
+        settings=settings,
+        summary=raw['summary'],
+        service=raw['service'],
+        window=window,
+        by_color={
+            z: dict(
+                vehicles=sum(v == z for v in color.values()),
+                assigned=counts[z],
+                succeeded=complete(z),
+                moved=sum(bool(events[n]) for n in names if color[n] == z),
+            )
+            for z in 'BYG'
+        },
+        original_completed_pct=round(100 * len(concluded) / len(original), 5) if original else None,
+        estimate_error_s=stats(r.get('error_s') for r in original),
+        observed_empty_m=round(sum(r['empty_m'] for r in original), 3),
+        observed_laden_m=round(sum(r['loaded_m'] for r in original), 3),
+        empty_including_support_m=round(sum(r['empty_m'] for r in raw['jobs']), 3),
+        waiting_line_s=stats(r.get('at_gate_s') for r in original),
+        late=[r['id'] for r in relevant],
+        late_with_dependency=[r['id'] for r in relevant if r['dependencies']],
+        natural_episodes=len(episodes['natural']),
+        recorded=Counter(c['kind'] for c in episodes['recorded']),
+        issues=raw['errors'] + spatial['issues'] + checks,
+        limits='同一图版的时间重叠且共享车辆或入口边合并为一个竞争场景，已登记环和腾位按编号独列。区分人为注入需核对脚本。距离按独立位姿采样折线近似。',
+    )
+    save(folder / 'review.json', summary)
+    print(
+        dict(
+            original=len(original),
+            completed=len(concluded),
+            timely=raw['summary']['timely'],
+            peak_queue=window['queue_peak'],
+            online=window['online'],
+            samples=window['total_samples'],
+            issues=len(summary['issues']),
+        )
+    )
+    return summary
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('root', type=Path)
+    p.add_argument('output', type=Path)
+    args = p.parse_args()
+    report = review(args.root, args.output)
+    if report['issues']:
+        print(report['issues'][:3])
+        raise SystemExit(1)

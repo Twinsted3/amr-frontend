@@ -3,13 +3,47 @@ import math
 import time
 
 from field.robokit_evidence import require, stationary, matching_position, load_matches, statuses
-from field.robokit_roads import CellMask
+from field.robokit_roads import CellMask, WORK_APPROACH
 from field.robokit_site import idle_queue
 from field.robokit_policy import business_rank
 
 
+class CandidateAreas:
+    """Exact intersections within one order's immutable candidate comparison.
+
+    One road sweep can occur in dozens of overlapping offers. Compute each
+    intersection once. Never cache release state, a winning offer or a grant.
+    """
+
+    def __init__(self, areas):
+        self.areas = tuple(areas.items())
+        self.hits = {}
+
+    def blocked(self, name, parts):
+        owners = set()
+        for part in parts:
+            if part not in self.hits:
+                self.hits[part] = tuple(n for n, b in self.areas if not part.isdisjoint(b))
+            owners.update(self.hits[part])
+        owners.discard(name)
+        return sorted(owners)
+
+
 class ApproachGrants:
-    def work_prefix(self, job, legs, plan, name, areas):
+    def candidate_areas(self, j, areas):
+        if (
+            self.cfg.get('zoning')
+            and self.lab
+            and j.get('dock_heights')
+            and j['kind'] == 'transport'
+            and not self.controls['zones']
+            and not self.barrier_cells
+            and not self.reservations
+        ):
+            return CandidateAreas(areas)
+        return None
+
+    def work_prefix(self, job, legs, plan, name, areas, checks=None):
         """Keep the next exit available. A later section has no authority to move."""
         if (
             not self.cfg.get('zoning')
@@ -20,9 +54,9 @@ class ApproachGrants:
             or plan['dock_steps'][0].get('motion') != 'approach'
         ):
             return None
-        # Both sides of the common throat have their own setback lines.
-        # BL0 and BF0 are outside the crossing of the blue and yellow approaches.
-        safe = {'YOUT', 'GEXT', 'BL0', 'BF0'}
+        # Use the farthest accessible garage merge on the actual pickup route.
+        # Never include a main aisle or a turning point in this set.
+        safe = WORK_APPROACH
         parking = plan['goals'][-1]
         roads = self.roads()
         for i in reversed(range(1, len(legs[0]))):
@@ -30,13 +64,23 @@ class ApproachGrants:
             if gate not in safe:
                 continue
             early, rest = legs[0][:i], legs[0][i:]
-            claim = roads.window_cells(early, parking)
-            if self.blocking(name, claim, areas):
-                continue
+            if checks:
+                claim = tuple(roads.cells(a, b) for a, b in early) + (roads.stop_cells(parking),)
+                if checks.blocked(name, claim):
+                    continue
+            else:
+                claim = roads.window_cells(early, parking)
+                if self.blocking(name, claim, areas):
+                    continue
             # Never approach a waiting line that would obstruct another
             # vehicle's committed return from a workcell.
             if any(
-                n != name and not self.park_area(gate).isdisjoint(risk) for n, risk in self.work_exits.items()
+                n != name
+                and (
+                    not roads.stop_cells(gate).isdisjoint(risk)
+                    or not roads.stop_cells(parking).isdisjoint(risk)
+                )
+                for n, risk in self.work_exits.items()
             ):
                 continue
             approach = dict(
@@ -57,7 +101,32 @@ class ApproachGrants:
             return [early, rest, *legs[1:]], claim, section
         return None
 
+    def earlier_at_gate(self, job, mask, jobs=None, clock=None):
+        """A departure must not acquire a new extension ahead of a stopped peer."""
+        if not self.cfg.get('zoning'):
+            return None
+        clock = time.time() if clock is None else clock
+        peers = getattr(self, 'gate_contenders', ()) if jobs is None else jobs
+        rank = business_rank(job, clock, self.policy)[0]
+        for other in peers:
+            if other['state'] != 'awaiting_road' or other['id'] == job['id']:
+                continue
+            prior = business_rank(other, clock, self.policy)[0]
+            if rank[:2] < prior[:2]:
+                continue
+            if not mask.isdisjoint(self.route_area(other['legs'][1:])):
+                return dict(
+                    candidate=job['id'],
+                    waiting=other['id'],
+                    ns=time.perf_counter_ns(),
+                    own=rank,
+                    earlier=prior,
+                    stop_ns=other['approach_receipt']['stopped_ns'],
+                )
+        return None
+
     def prepare_sections(self, jobs):
+        self.gate_contenders = [j for j in jobs if j['state'] == 'awaiting_road']
         self.work_exits = {}
         for j in jobs:
             if j.get('vehicle') and j.get('approach_stop') and not j['leg']:
@@ -140,7 +209,7 @@ class ApproachGrants:
         waiting = [j for j in jobs if j['state'] == 'awaiting_road']
         waiting.sort(
             key=lambda j: (
-                business_rank(j, clock, self.policy)[0][0],
+                business_rank(j, clock, self.policy)[0][:2],
                 j['approach_receipt']['stopped_ns'],
                 j['received_ns'],
             )

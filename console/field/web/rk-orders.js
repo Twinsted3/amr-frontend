@@ -118,7 +118,10 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     const transfer=$('rk-transfer').value, more=cargo&&transfer==='more', handover=cargo&&transfer==='handover';
     const zone=s.workshop, color=zone?.cars[$('rk-robot').value];
     const same=k=>!zone||!color||zone.stations[k]?.[0]===color;
-    const lm=byType(s,'LocationMark').filter(k=>same(k)&&(!zone||['wait','home','store'].includes(zone.stations[k][1]))),
+    const first=$('rk-robot').value;
+    const lm=byType(s,'LocationMark').filter(k=>same(k)&&(!zone||
+           ['wait','store'].includes(zone.stations[k][1])||
+           zone.stations[k][1]==='home'&&!handover&&(!first||zone.homes[first]===k))),
           ap=byType(s,'ActionPoint').filter(same),cp=byType(s,'ChargePoint').filter(same);
     const targetKind=cargo?ap:mode==='charge'?cp:lm;
     options('rk-target',targetKind);
@@ -126,7 +129,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     options('rk-exit',lm,zone?'自动停靠':undefined);
     options('rk-first-exit',lm);
     options('rk-handover',ap);
-    options('rk-second',Object.keys(s.vehicles).filter(n=>n!==$('rk-robot').value),'请选择');
+    options('rk-second',Object.keys(s.vehicles).filter(n=>n!==first&&(!color||zone.cars[n]===color)),'请选择');
     options('rk-model',[...new Set(s.roster.catalog.map(r=>r.model))],'不限车型');
     $('rk-wait-label').hidden=!wait;
     $('rk-wait').disabled=!wait;
@@ -255,8 +258,12 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     }
     if(op==='confirm_clear')$('rk-cut').replaceChildren(...j.road_hold.anchors
       .filter(n=>state.point_types[n]==='LocationMark').map(n=>new Option(n,n)));
-    options('rk-new-target',byType(state,'LocationMark').filter(n=>n!==j.spec.target));
-    options('rk-new-robot',Object.keys(state.vehicles).filter(n=>state.roster.entries[n].enabled&&n!==(j.vehicle||j.spec.robot)));
+    const zone=state.workshop, actor=j.vehicle||j.spec.robot, group=zone?.stations[j.spec.target]?.[0];
+    options('rk-new-target',byType(state,'LocationMark').filter(n=>n!==j.spec.target&&(!group||
+        zone.stations[n]?.[0]===group&&(['wait','store'].includes(zone.stations[n]?.[1])||
+        zone.stations[n]?.[1]==='home'&&(!actor||zone.homes[actor]===n)))));
+    options('rk-new-robot',Object.keys(state.vehicles).filter(n=>state.roster.entries[n].enabled&&n!==actor&&
+        (!group||zone.cars[n]===group&&[j.spec.target,j.spec.exit].every(k=>zone.stations[k]?.[1]!=='home'||zone.homes[n]===k))));
     $('rk-new-id').value=newId();
     $('rk-note').value='';
     $('rk-action').showModal();

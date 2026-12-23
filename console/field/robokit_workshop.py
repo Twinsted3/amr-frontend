@@ -105,7 +105,34 @@ class WorkshopAccess:
         spec = job['spec']
         used = {}
         unbound = set()
+        repeats = spec.get('work', {}).get('repeats', 1)
+        involved = {spec['pickup'], spec['target']}
+        for row in spec.get('additional', []):
+            involved.update((row['pickup'], row['target']))
+        if spec.get('handover'):
+            involved.add(spec['handover']['station'])
         for previous in open_transports:
+            if previous.get('cycle_pallet'):
+                source, target, tag = previous['stock_moves'][0]
+                if involved.isdisjoint((source, target)):
+                    continue
+                round_no = previous.get('rounds_done', 0)
+                require(
+                    previous['state'] == 'queued' and round_no and not previous.get('finish_cycle'),
+                    '循环工位须在当前轮退出后才能回补',
+                )
+                require(
+                    repeats == 1
+                    and not spec.get('handover')
+                    and not spec.get('additional')
+                    and (spec['pickup'], spec['target']) == (target, source)
+                    and stock.get(target) == tag
+                    and source not in stock
+                    and not any(x.get('refill_for') == previous['id'] for x in open_transports),
+                    f'循环作业 {previous["id"]} 等待原托盘 {target}→{source} 单独回补',
+                )
+                job.update(refill_for=previous['id'], refill_round=round_no)
+                continue
             if 'stock_moves' not in previous:
                 unbound.update(previous['goals'])
                 continue
@@ -121,19 +148,21 @@ class WorkshopAccess:
             moves = [(spec['pickup'], exchange['station']), (exchange['station'], spec['target'])]
         for extra in spec.get('additional', []):
             moves.append((extra['pickup'], extra['target']))
-        repeats = spec.get('work', {}).get('repeats', 1)
-        # No pallet is spontaneously re-created for the next cycle.
-        for _ in range(repeats):
-            for src, dst in moves:
-                require(src not in unbound and dst not in unbound, '旧单尚未核清工位，不可提前占用')
-                require(stock.get(src), f'{src} 没有可用货物，可能已被前单预定')
-                require(dst not in stock, f'{dst} 现有货物或已被前单预定')
-                if exchange:
-                    require(stock[src] == exchange['rfid'], '交接标签与可用托盘不符')
-                parents.update(used[n] for n in (src, dst) if n in used)
-                tag = stock.pop(src)
-                stock[dst] = tag
-                changes.append([src, dst, tag])
+        if repeats > 1:
+            require(len(moves) == 1 and not exchange, '车间循环只接受单对工位，轮间必须实际回补')
+        for src, dst in moves:
+            require(src not in unbound and dst not in unbound, '旧单尚未核清工位，不可提前占用')
+            require(stock.get(src), f'{src} 没有可用货物，可能已被前单预定')
+            require(dst not in stock, f'{dst} 现有货物或已被前单预定')
+            if exchange:
+                require(stock[src] == exchange['rfid'], '交接标签与可用托盘不符')
+            parents.update(used[n] for n in (src, dst) if n in used)
+            tag = stock.pop(src)
+            stock[dst] = tag
+            changes.append([src, dst, tag])
+        if repeats > 1:
+            job['cycle_pallet'] = changes[0][2]
+            changes = [list(changes[0]) for _ in range(repeats)]
         job.update(stock_moves=changes, stock_after=sorted(parents))
 
     def stock_available(self, j, active):
@@ -147,7 +176,19 @@ class WorkshopAccess:
         index = j.get('rounds_done', 0) * (1 + len(j['spec'].get('additional', [])))
         if j.get('exchange', {}).get('released_ns'):
             index = 1
-        for src, dst, tag in j['stock_moves'][index:]:
+        if j.get('cycle_pallet') and index:
+            src, dst, tag = j['stock_moves'][index]
+            if (
+                inventory.get(src) != tag
+                or dst in inventory
+                or any(
+                    other.get('refill_for') == j['id'] and other['id'] in active for other in self.open_jobs()
+                )
+            ):
+                self.waiting[j['id']] = f'第 {index+1} 轮等待托盘 {tag} 从 {dst} 回补 {src} 并驶离'
+                return False
+        moves = j['stock_moves'][index : index + 1] if j.get('cycle_pallet') else j['stock_moves'][index:]
+        for src, dst, tag in moves:
             if inventory.get(src) != tag or dst in inventory:
                 self.waiting[j['id']] = f'核实 {src}→{dst} 的实物和前单结果，不改配托盘'
                 return False

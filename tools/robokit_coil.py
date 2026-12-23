@@ -386,7 +386,7 @@ class Workshop(Plan):
             reached = visit(home)
             assert reached == {k for k, p in self.points.items() if p['zone'] == group}
             assert all(home in visit(s) for s in [next(iter(links[home]))])
-            by_role = Counter(self.points[s]['role'] for s in reached)
+            by_role = Counter(self.points[s]['role'] for s in sorted(reached))
             assert by_role['work'] >= 2 and by_role['plug'] == by_role['wait'] == COLORS[group] // 5
             assert all((a, b) in graph.reverse_edges for a in links[home] for b in [home])
             rows.append(dict(vehicle=vehicle, color=group, home=home, reachable=len(reached), roles=by_role))
@@ -419,7 +419,12 @@ class Workshop(Plan):
             ('audit.json', report),
         ]:
             (root / k).write_text(json.dumps(v, ensure_ascii=False, indent=2), encoding='utf8')
-        with (root / 'stations.csv').open('w', encoding='utf-8-sig', newline='') as f:
+        self.references(root)
+        print({k: v for k, v in report.items() if k not in ('vehicles', 'parking_clearance')})
+
+    def references(self, root):
+        """Keep the operator's point list and first orders next to the local map."""
+        with (root / 'stations.csv').open('x', encoding='utf-8-sig', newline='') as f:
             out = csv.writer(f)
             out.writerow(['站点', '区域', '角色', 'X/m', 'Y/m', '角度/弧度', '入口调姿', '初始标签', '依据'])
             for key, p in self.points.items():
@@ -435,7 +440,15 @@ class Workshop(Plan):
                         p['origin'],
                     ]
                 )
-        print({k: v for k, v in report.items() if k not in ('vehicles', 'parking_clearance')})
+        with (root / 'demo-orders.csv').open('x', encoding='utf-8-sig', newline='') as f:
+            out = csv.writer(f)
+            out.writerow(['单号', '任务类型', '车辆', '取货点', '目标点', '停靠点', '优先级', '待命秒数'])
+            for code, start, end, rank in [
+                ('blue', 'BP09', 'BP10', '高'),
+                ('yellow', 'YP05', 'YP06', '中'),
+                ('green', 'GP01', 'GP02', '中'),
+            ]:
+                out.writerow(['first-' + code, '搬运', '', start, end, '', rank, ''])
 
 
 def pair_map(distance=None):

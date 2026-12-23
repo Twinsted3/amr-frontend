@@ -1,7 +1,7 @@
 """Release only certified traversed prefixes and advance ordinary waiting lines."""
 import math
 import time
-from field.robokit_evidence import measured_position, require
+from field.robokit_evidence import measured_position, require, load_matches
 from field.robokit_policy import business_rank
 from field.robokit_orders import EMPTY
 
@@ -34,10 +34,16 @@ class Following:
             return
         edges = j['legs'][j['leg']]
         critical = {'shared', 'work', 'turn', 'store', 'plug'}
+        cleared = self.exit_cleared(j, p, edges)
+        protected = set()
         for i, (a, b) in enumerate(edges[:count]):
-            if self.workshop_role(a) in critical or self.workshop_role(b) in critical:
+            marks = {q for q in (a, b) if self.workshop_role(q) in critical}
+            if not marks:
+                continue
+            if not cleared or any(self.workshop_role(q) not in ('turn', 'shared') for q in marks):
                 count = i
                 break
+            protected.update(marks)
         if count <= old:
             return
         ids = [s['task_id'] for s in j['segments']]
@@ -53,6 +59,16 @@ class Following:
             return
         if math.hypot(p['x'] - live['x'], p['y'] - live['y']) > 0.4:
             return
+        if protected:
+            # An independently cleared, empty final egress may retire a turn or
+            # shared throat only after both pose observations and the entire
+            # remaining sweep are outside it. Include both sides of a red link.
+            for mark in protected:
+                if not retained.isdisjoint(self.park_area(mark)):
+                    return
+                xy = self.geometry['stations'][mark]
+                if any(math.dist((r['x'], r['y']), xy) < 6.25 for r in (p, live)):
+                    return
         stamp = time.perf_counter_ns()
         j['rearmost'] = dict(
             grant=j['grant'],
@@ -64,10 +80,27 @@ class Following:
             buffer=ids[count],
             active=ids[states.index(2)],
             position=[live['x'], live['y']],
+            reserved_boundary=sorted(protected),
+            pushed_pose=[p['x'], p['y']],
             push=p['create_on'],
             ns=stamp,
         )
         j.setdefault('road_releases', []).append(dict(j['rearmost']))
+
+    @staticmethod
+    def exit_cleared(j, p, edges):
+        custody = j.get('custody', {})
+        return bool(
+            j['kind'] == 'transport'
+            and j.get('dock_steps')
+            and j['leg'] + 1 == len(j['legs'])
+            and j['dock_steps'][-1]['stage'] == 'exit'
+            and custody.get('state') == 'at_station'
+            and custody.get('grant') == j.get('grant')
+            and custody.get('cleared_ns')
+            and custody.get('cleared') == edges[0][0]
+            and load_matches(p.get('fork'))
+        )
 
     def gate_queue(self, jobs):
         queue = [j for j in jobs if j['state'] == 'holding']

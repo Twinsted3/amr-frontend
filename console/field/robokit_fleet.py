@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections import Counter, deque
+from concurrent.futures import wait as wait_for_workers
 
 from field.operations import TASK_ID
 from field.task_records import TABLES as CAS_TABLES, UUID as CAS_UUID
@@ -340,7 +341,13 @@ class RoboKitFleet(
             batch.submit(entries, stamp)
 
     def start_committed(self, job, unit, claim):
-        self.pool.submit(self.transmit, job, unit, claim)
+        worker=self.pool.submit(self.transmit, job, unit, claim)
+        if (job.get('conflict') and job.get('approach_stop') and job['leg']==0
+                and self.cfg.get('zoning') and self.lab):
+            # Give the sender time for its serial, independently verified TCP
+            # preflight before the next CPU-heavy offer comparison. A timeout
+            # releases only this scheduling turn, never a permit or the vehicle.
+            wait_for_workers((worker,), timeout=.015)
 
     def can_acquire(self, u, data):
         live = [j for j in self.open_jobs() if j.get('vehicle') == u.name]
@@ -975,14 +982,22 @@ class RoboKitFleet(
             self.sources[dest] = seen
         return self.sources[dest]
 
+    def route_edges(self,a,b):
+        roads=self.roads()
+        if (a,b) not in roads.routes:
+            edges = shortest_edges(self.routing_graph(), a, b, outgoing=roads.forward, transit=roads.transit)
+            require(edges and len(edges) <= 64, '空路径或超长路径')
+            require(all(e['to'] in roads.transit for e in edges[:-1]), '路径穿过其他作业点')
+            if len(roads.routes)>=2048:
+                roads.routes.clear()
+            roads.routes[a,b]=edges
+        return roads.routes[a,b]
+
     def path(self, a, b):
         key = (self.mid, a, b)
         if key not in self.cache:
             roads = self.roads()
-            edges = shortest_edges(self.routing_graph(), a, b, outgoing=roads.forward, transit=roads.transit)
-            require(edges and len(edges) <= 64, '空路径或超长路径')
-            # Do not run through an intervening workcell as though it were a road.
-            require(all(e['to'] in roads.transit for e in edges[:-1]), '路径穿过其他作业点')
+            edges = self.route_edges(a,b)
             if len(self.cache) >= 1024:
                 self.cache.clear()
             area = CellMask.combine(roads.cells(e['from'], e['to']) for e in edges)
@@ -2097,6 +2112,7 @@ class RoboKitFleet(
             best = None
             reason = '无空闲合格车辆'
             sources = self.reachable_sources(j['goals'][0])
+            checks = self.candidate_areas(j,areas)
             for name in self.candidate_order(j,idle,selected):
                 if self.quote_dominated(j, name, idle[name], best, len(offers)):
                     refusals['最快无阻行驶也不优于当前可行方案']+=1
@@ -2134,7 +2150,8 @@ class RoboKitFleet(
                     binding = self.workshop_job(j, name)
                     if self.cfg.get('zoning') and binding['spec'].get('exit') and not self.workshop_match(name, binding['spec']['exit']):
                         raise ValueError('退出车位不属于候选车')
-                    legs, cells, distance, plan = self.planned_route(start, binding)
+                    legs, cells, distance, plan = (self.planned_route(start,binding,pieces=True) if checks
+                                                   else self.planned_route(start,binding))
                     if binding is not j:
                         plan.setdefault('goals', binding['goals'])
                         plan['spec'] = binding['spec']
@@ -2152,7 +2169,7 @@ class RoboKitFleet(
                     reason = '电量不足或需补能'
                     refusals[reason] += 1
                     continue
-                blockers = self.blocking(name, cells, areas)
+                blockers = checks.blocked(name,cells) if checks else self.blocking(name, cells, areas)
                 if not blockers:
                     cooperation=self.preserve_departure(j,name,legs,cells,distance,areas,idle)
                     if cooperation:
@@ -2162,7 +2179,7 @@ class RoboKitFleet(
                     self.record_conflict(j, name, blockers, legs[0])
                     exclusions = self.routing_exclusions(name, areas)
                     replacement = None
-                    staged = self.work_prefix(j, legs, plan, name, areas)
+                    staged = self.work_prefix(j, legs, plan, name, areas, checks)
                     if staged:
                         early, permit, plan = staged
                         replacement = (early,permit,distance)
@@ -2179,7 +2196,7 @@ class RoboKitFleet(
                         prefix = self.roads().approach(legs[0], stops, exclusions, name)
                         if prefix:
                             replacement = (*prefix, distance)
-                    if replacement and self.blocking(name, replacement[1], areas):
+                    if replacement and not checks and self.blocking(name, replacement[1], areas):
                         replacement = None
                     if replacement:
                         metrics = self.projected(name, planned, replacement[0], replacement[2])
@@ -2229,6 +2246,13 @@ class RoboKitFleet(
                     j, best, offers, pending[index + 1 : index + 9], idle, areas
                 )
             _, name, start, legs, cells, detoured, plan = best
+            if checks:
+                # Independently reconstruct the chosen envelope before dispatch.
+                actual=(self.roads().window_cells(legs[0],plan['goals'][-1])
+                        if plan.get('approach_stop') else self.route_area(legs))
+                require(actual==CellMask.combine(cells) and not self.blocking(name,actual,areas),
+                        '候选占用与实际授权不符')
+                cells=actual
             j.update(plan)
             if j.get('approach_stop'):
                 self.work_exits[name]=self.route_area(legs[1:])

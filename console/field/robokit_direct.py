@@ -51,12 +51,13 @@ class DirectDispatch:
             return False
         clock = time.time()
         priority = lambda row: business_rank(row, clock, self.policy)[0]
-        job = min(queued, key=priority)
+        active = {r['id'] for r in jobs}
+        job = next((row for row in sorted(queued, key=priority) if self.stock_available(row, active)), None)
         if (
-            job['kind'] != 'transport'
+            job is None
+            or job['kind'] != 'transport'
             or job.get('exchange')
             or job.get('retired')
-            or not self.stock_available(job, {r['id'] for r in jobs})
             or job['map_id'] != self.mid
             or not self.roster[u.name]['enabled']
             or not self.dock_capable(u.name, job)
@@ -102,6 +103,13 @@ class DirectDispatch:
         if not winner or winner[0]['score'] > min(row['score'] for row in quotes):
             return False
         proposal, candidate, legs, mask = winner
+        # A car already at the stop line must participate in arbitration.
+        # Direct pickup is unavailable when it would leapfrog an older or
+        # higher-ranked contender for the same corridor.
+        earlier = self.earlier_at_gate(job, mask, jobs, clock)
+        if earlier:
+            head['direct_deferred'] = earlier
+            return False
         self.verify_fleet_control(u.name, mask)
         stamp = time.perf_counter_ns()
         candidate.update(

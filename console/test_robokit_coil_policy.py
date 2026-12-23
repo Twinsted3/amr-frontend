@@ -70,6 +70,34 @@ class WorkshopStrategy(unittest.TestCase):
         self.assertEqual(second['rolling'], 0.0)
         self.assertGreater(second['rotation'], 2.8)
 
+    def test_measured_remaining_time_charges_reverse_braking_and_heading(self):
+        from field.robokit_continuation import Continuations
+        from types import SimpleNamespace
+
+        obj = Continuations()
+        profile = dict(
+            acceleration=0.55, braking=0.75, bend=0.68, radius=1.3, pivot=0.55, empty=1.8, reverse=0.4
+        )
+        cfg = dict(
+            kinematics=profile,
+            stations={'M': ('B', 'gate'), 'A': ('B', 'home')},
+            headings={'A': (math.pi / 2, False)},
+            directions={'R-M': False, 'M-A': True},
+        )
+        obj.cfg = {'zoning': cfg}
+        obj.geometry = {'stations': {'R': (0, 0), 'M': (16, 0), 'A': (16, -6)}}
+        obj.roads = lambda: SimpleNamespace(edges={('M', 'A'): {'length': 6.0}})
+        parent = dict(progress=[2, 1], segments=[dict(source_id='R', id='M'), dict(source_id='M', id='A')])
+        live = dict(x=4.0, y=0.0, vx=1.8, vy=0.0, angle=0.0)
+        seconds = obj.time_left(parent, live)
+        self.assertGreater(seconds, 12.0 / 1.8 + 6.0 / 0.4 + math.pi / 2 / 0.55)
+        self.assertLess(seconds, obj.time_left(parent, dict(live, vx=0.0)))
+        self.assertGreater(seconds, obj.time_left(dict(parent, cut={'index': 0}), live) + 15.0)
+        cfg['headings']['A'] = (0.0, False)
+        self.assertAlmostEqual(obj.time_left(parent, live) - seconds, math.pi / 2 / 0.55)
+        obj.cfg = {}
+        self.assertAlmostEqual(obj.time_left(parent, live), 18.0 / 1.8)
+
     def test_turn(self):
         p = bend((0, 0), (6, 0), (6, 6))
         self.assertAlmostEqual(p[0][0], 4.7)

@@ -6,6 +6,12 @@ from field.robokit_lane import certified_lanes,corridor
 from field import robokit_forks as forks
 
 
+# Approved stop lines on the garage side of each merge. These are
+# handover points for approach permits, never final parking destinations.
+WORK_APPROACH = frozenset({'YOUT', 'GEXT', 'BL0', 'BF0', 'BL1', 'BL2', 'BL3',
+                          'YL0','YL1','YL2','GL0','GL1','GL2'})
+
+
 class CellMask(frozenset):
     """Immutable raster. Strict rectangle separation is sufficient, never necessary."""
 
@@ -50,6 +56,7 @@ class Roads:
         self.raster = raster
         self.lanes=certified_lanes(doc)
         self.stations = geo['stations']
+        self.roles = {p['instanceName']:p.get('role') for p in doc['advancedPointList']}
         self.edges = {(e['from'], e['to']): e for e in geo['edges']}
         require(len(self.edges) == len(geo['edges']), '路线重名')
         self.outgoing = {s: [] for s in geo['stations']}
@@ -63,6 +70,8 @@ class Roads:
         plugs = {p['instanceName'] for p in doc['advancedPointList'] if p['className'] == 'ChargePoint'}
         self.chargers = [(a, b) for a, b in self.edges if a in plugs and b in self.transit]
         self.zones = {}
+        self.station_masks = {}
+        self.routes = {}
         self.remaining = {}
         self.held_cells = 0
 
@@ -103,7 +112,11 @@ class Roads:
 
     def stop_cells(self, node):
         require(node in self.transit, '等位或目标点不是普通停车站')
-        return CellMask(self.raster([{'points': [self.stations[node]]}]))
+        if node not in self.station_masks:
+            if len(self.station_masks)>=512:
+                self.station_masks.clear()
+            self.station_masks[node]=CellMask(self.raster([{'points': [self.stations[node]]}]))
+        return self.station_masks[node]
 
     def window_cells(self, edges, destination):
         # Protect a parking place at the destination, not the roads leading to it.
@@ -188,7 +201,7 @@ class Roads:
             node = job['approach_stop']
             require(job['kind']=='transport' and legs[0][-1][1]==node==job['goals'][0]
                     and job['dock_steps'][0].get('motion')=='staging'
-                    and node in ('YOUT','GEXT','BL0','BF0') and legs[1][0][0]==node,
+                    and node in WORK_APPROACH and legs[1][0][0]==node,
                     '取货入口授权不连续')
             receipt = job.get('approach_receipt')
             if job['leg']==0:
@@ -234,6 +247,23 @@ class Roads:
                     and receipt['active'] in [s['task_id'] for s in segments[n+1:]]
                     and receipt['ns']>0 and receipt['push'],
                     '车后释放记录不属于当前车辆、本腿或原授权')
+            protected={s for edge in path[:n] for s in edge if self.roles.get(s) in ('shared','turn','work','store','plug')}
+            if protected:
+                custody=job.get('custody',{})
+                require(receipt.get('reserved_boundary')==sorted(protected)
+                        and all(self.roles[s] in ('shared','turn') for s in protected)
+                        and job['kind']=='transport' and job['leg']==len(legs)-1
+                        and job.get('dock_steps') and job['dock_steps'][-1]['stage']=='exit'
+                        and custody.get('state')=='at_station' and custody.get('grant')==job['grant']
+                        and custody.get('cleared')==current[0][0] and custody.get('cleared_ns',0)>0,
+                        '工位或借道尚无完整的清场凭证')
+                remaining=CellMask.combine(self.cells(a,b) for a,b in path[n:])
+                for point in ('position','pushed_pose'):
+                    xy=receipt.get(point)
+                    require(isinstance(xy,(tuple,list)) and len(xy)==2 and all(isinstance(v,(float,int)) and math.isfinite(v) for v in xy)
+                            and (round(xy[0]*2),round(xy[1]*2)) in remaining
+                            and all(math.dist(xy,self.stations[node])>=6.25 and remaining.isdisjoint(self.stop_cells(node))
+                                    for node in protected), '转向点或借道未核实车尾已离开')
             path=path[n:]
         # The cache is local to an immutable map and closure revision.
         # Always check the active task, continuity and targets above before using it.

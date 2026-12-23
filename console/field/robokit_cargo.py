@@ -237,7 +237,7 @@ class CargoOperations(ProfiledDocks):
         if j.get('dock_steps') and needs_load(j):
             mass = u.wire.call(1028).get('fork_pressure_actual')
             require(finite(mass) and 0 < mass <= dock_step(j)['payload'], '实测载荷不符合工位限制')
-        if j['kind']=='transport' and self.cfg.get('zoning', {}).get('initial_stock') and not j.get('exchange'):
+        if j['kind']=='transport' and not j.get('exchange') and self.cfg.get('zoning', {}).get('initial_stock'):
             stage = phases(j)[j['leg']]
             expected = j.get('cargo_tag')
             observed = u.wire.call(1015).get('rfids')
@@ -315,7 +315,7 @@ class CargoOperations(ProfiledDocks):
         transfer = j.get('exchange')
         if stage == 'pickup' and j['spec'].get('recfile'):
             evidence.update(recognition_requested=True, recfile=j['spec']['recfile'])
-        if self.cfg.get('zoning', {}).get('initial_stock') and not transfer:
+        if not transfer and self.cfg.get('zoning', {}).get('initial_stock'):
             tags = u.wire.call(1015).get('rfids')
             if stage=='pickup':
                 expected_tag = self.workshop_stock().get(station)

@@ -222,6 +222,7 @@ def audit(root):
     distances = Counter()
     active = {}
     errors = []
+    measured = []
     for n, rows in series.items():
         if not rows:
             continue
@@ -259,6 +260,32 @@ def audit(root):
                 if r['soc'] <= contact[1] or r['charging']:
                     issues.append([n, task, 'charge', contact, r['soc']])
                 contact = None
+            if event in (
+                'navigation-measured',
+                'alignment-measured',
+                'alignment-out-of-range',
+                'navigation-out-of-range',
+            ):
+                dx, dy = [u - v for u, v in zip(r['position'][:2], point(pts[b]))]
+                desired = pts[b]['dir']
+                longitudinal = dx * math.cos(desired) + dy * math.sin(desired)
+                lateral = dy * math.cos(desired) - dx * math.sin(desired)
+                field = event.split('-')[0] + '_error_mm'
+                configured = float(dict(s.split('=') for s in settings.get(field, [])).get(n, 0))
+                measured.append(
+                    dict(
+                        vehicle=n,
+                        station=b,
+                        task=task,
+                        event=event,
+                        ns=r['ns'],
+                        configured_mm=configured,
+                        along_mm=round(longitudinal * 1000, 3),
+                        across_mm=round(lateral * 1000, 3),
+                    )
+                )
+                if abs(longitudinal * 1000 - configured) > 0.02 or abs(lateral) > 0.00002 or r['vx']:
+                    issues.append([n, task, 'fixture', event, configured, longitudinal, lateral, r['vx']])
             if event in ('loaded', 'unloaded'):
                 inventory.append((r['ns'], n, b, r['cargo'], r['kg'], task, r['height']))
                 err = math.dist(r['position'][:2], point(pts[b]))
@@ -331,6 +358,7 @@ def audit(root):
         inventory=actual,
         held=held,
         dock_errors=errors,
+        measured=measured,
         issues=issues,
     )
 

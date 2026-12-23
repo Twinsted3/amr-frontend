@@ -502,6 +502,8 @@ class Controller(Motion, Vehicle):
             record = dict(
                 accepted_ns=time.perf_counter_ns(), wall_ns=time.time_ns(),
                 depth=depth, before=[m['task_id'] for m in self.queue[:depth]],
+                before_states=[self.history[m['task_id']] for m in self.queue[:depth]],
+                moves=moves, map=self.identity['current_map_md5'],
                 positions=[self.history[m['task_id']] for m in moves],
                 source=moves[0]['source_id'], target=moves[-1]['id'],
                 vehicle=self.identity['vehicle_id'],
@@ -1029,6 +1031,8 @@ if __name__ == '__main__':
     parser.add_argument('--track-dir', help='长稳专用，位置样本分车存储，运动事件仍记入 motion-log')
     parser.add_argument('--archive-traces', action='store_true', help='隔离长稳按文件无损压缩位置和动作记录')
     parser.add_argument('--mirror-traces', action='store_true', help='另存普通日志供逐字节比较')
+    parser.add_argument('--navigation-error-mm', action='append', default=[])
+    parser.add_argument('--alignment-error-mm', action='append', default=[])
     parser.add_argument('--disturb', action='append', default=[], metavar='V1=empty-lock', help='单车在途故障')
     parser.add_argument('--state-dir', help='控制器独立恢复目录，禁止与调度库共用')
     parser.add_argument('--manual-parking', help='单车停机检修演练，恢复时从已取消的路中位置人工移回普通站')
@@ -1054,6 +1058,14 @@ if __name__ == '__main__':
         parser.error('双写核对需要启用压缩记录')
     try:
         disturbances = incidents(args.disturb)
+        if __package__:
+            from .robokit_alignment import deviations
+        else:
+            from robokit_alignment import deviations
+        navigation = deviations(args.navigation_error_mm)
+        alignment = deviations(args.alignment_error_mm)
+        if (navigation or alignment) and not (args.zone and args.kinematic):
+            raise ValueError('工位偏差需要车间标速控制器')
     except ValueError as exc:
         parser.error(str(exc))
     if args.initial_shelf and not (args.equipment_observer and args.draft == 'shelf' and not args.state_dir):
@@ -1139,6 +1151,8 @@ if __name__ == '__main__':
             )
             peer.track_log.write(struct.pack('<4sI', b'RKT1', number))
         peer.kinematic = args.kinematic
+        peer.navigation_error = navigation.get(peer.identity['vehicle_id'], 0.0)
+        peer.alignment_error = alignment.get(peer.identity['vehicle_id'], 0.0)
         peer.pallet_recognition = not args.without_recognition
         peer.reach_limit = args.reach_limit or 0.0
         peer.faults.update(args.fault)

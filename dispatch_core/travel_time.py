@@ -15,11 +15,12 @@ def straight(length, speed, a=0.55, d=0.75, entry=0.0, exit=0.0):
     return rise + fall + coast / peak
 
 
-def duration(edges, pose, profile):
+def duration(edges, pose, profile, *, entry=0.0):
     """Run a separate estimator, with no access to a controller's simulation state."""
     transit = stopped = rolling = 0.0
     yaw = pose
-    length = initial = 0.0
+    length = 0.0
+    initial = max(0.0, entry)
     prev = None
     acc, dec = profile['acceleration'], profile['braking']
     radius = profile['radius']
@@ -45,6 +46,8 @@ def duration(edges, pose, profile):
             transit += straight(length, prev[2], acc, dec, initial, terminal)
             length, initial = 0.0, terminal
         elif not prev:
+            if delta > 0.041:
+                initial = 0.0
             stopped += delta / profile['pivot']
         yaw = bearing
         length += meters

@@ -24,6 +24,11 @@
     unknown: ['issue', '待确认'], timed_out: ['issue', '超时'],
   };
   const operations = {pickup: '取货', dropoff: '卸货'};
+  function cyclePrompt() {
+    return live?.workshop
+      ? '本次搬运轮数（2–100）。每轮驶离后请另下反向搬运单，原托盘回补后才开始下一轮。'
+      : '本次执行几轮搬运？每轮驶离后重新申请路权（2–100）';
+  }
   const actions = [
     ['view', '查看'], ['execute', '执行'], ['pause', '暂停'], ['resume', '继续'],
     ['edit', '编辑'], ['cancel', '取消'], ['delete', '删除'],
@@ -829,7 +834,7 @@
       draw();
       try{
         if(operation==='execute'){
-          const repeats=row.isCycle?Number(window.prompt('本次执行几轮搬运？每轮驶离后重新申请路权（2–100）','2')):1;
+          const repeats=row.isCycle?Number(window.prompt(cyclePrompt(),'2')):1;
           if(row.isCycle&&(!Number.isInteger(repeats)||repeats<2||repeats>100))throw Error('未指定有效循环次数，未提交');
           submitted([row.id]);
           await get('/api/field/execute-record',{kind:mode,id:row.id,revision:row.revision,map_id:live.active_map_id,repeats});
@@ -973,7 +978,7 @@
       const data = formBody();
       let repeats=1;
       if(execute){
-        if(data.isCycle)repeats=Number(window.prompt('本次搬运执行轮数（2–100）','2'));
+        if(data.isCycle)repeats=Number(window.prompt(cyclePrompt(),'2'));
         if(data.isCycle&&(!Number.isInteger(repeats)||repeats<2||repeats>100))throw Error('请指定有效循环次数');
         if(!confirm('确认在地图 #'+mapSelection+' 保存并执行 '+data.taskName+'？'))return;
         submitted([editing?.id||draftKey]);
