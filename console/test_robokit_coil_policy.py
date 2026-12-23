@@ -15,6 +15,92 @@ from robokit_coil_safety import spacing, separation
 
 
 class WorkshopStrategy(unittest.TestCase):
+
+    def test_alignment_keeps_repeated_unknowns_and_clock_regression_separate(self):
+        from robokit_coil_timeline import alignment
+
+        rows = []
+        for key, state, ms in [
+            ('one', 'unknown', 110),
+            ('two', 'unknown', 120),
+            ('one', 'unknown', 150),
+            ('one', 'acquire', 151),
+            ('one', 'executing', 170),
+            ('three', 'unknown', 200),
+            ('three', 'holding', 180),
+        ]:
+            rows.append((len(rows) + 1, f'2026-12-23T05:00:00.{ms}+00:00', key, 'V1', state, 'await'))
+        out = alignment(rows)
+        self.assertEqual(out['summary']['total'], 3)
+        self.assertEqual(out['summary']['pending'], ['two'])
+        self.assertEqual(out['summary']['reasons']['await'], 4)
+        self.assertEqual(out['summary']['wall_ms']['maximum'], 60)
+        self.assertEqual(out['summary']['invalid_wall'], 1)
+
+    def test_timeline_uses_real_parking_occurrence_and_matched_release_only(self):
+        from robokit_coil_timeline import control_timeline
+
+        orders = {
+            'arrive': dict(
+                state='succeeded', vehicle='V1', goals=['P'], grant='a', map_id=2, complete_ns=120
+            ),
+            'wait': dict(
+                state='holding',
+                gate_receipt=dict(station='S', map_id=2, vehicle='V2', grant='b', ns=145, ids=['s']),
+            ),
+            'exit': dict(state='executing'),
+        }
+
+        def batch(name, grant, tid, when):
+            return dict(
+                vehicle=name,
+                grant=grant,
+                ids=[tid],
+                leg=0,
+                commit_ns=when - 1,
+                issued=when,
+                enter=when + 1,
+                ack=when + 2,
+            )
+
+        arrived = batch('V1', 'a', 'p', 50)
+        stopped = batch('V2', 'b', 's', 75)
+        departure = batch('V1', 'r', 'e', 230)
+        rows = [dict(id=k, batches=[b]) for k, b in zip(orders, [arrived, stopped, departure])]
+        detected = dict(
+            job='wait',
+            phase='held_destination',
+            candidate='V2',
+            owner='V1',
+            authority='b',
+            map_id=2,
+            gate='S',
+            target='P',
+            detected_ns=180,
+            effective_job='exit',
+            output_ns=230,
+            confirmed_ns_tcp=232,
+            effective_segment='e',
+        )
+
+        def fields(**changes):
+            c = dict(detected, **changes)
+            control_timeline(
+                dict(conflicts=[c], jobs=rows), orders, {'p': 110, 's': 140, 'e': 310}, {'e': 250}
+            )
+            return c
+
+        proof = fields()
+        self.assertEqual(proof['coexist_ns'], 140)
+        self.assertEqual(proof['control_commit_ns'], 229)
+        self.assertEqual(proof['control_motion_ns'], 250)
+        self.assertEqual(proof['control_arrival_ns'], 310)
+        self.assertNotIn('coexist_ns', fields(gate='T'))
+        self.assertNotIn('coexist_ns', fields(authority='old'))
+        self.assertNotIn('control_vehicle', fields(effective_segment='other'))
+        rows[-1]['batches'].append(batch('V1', 'other', 'later', 149))
+        self.assertNotIn('coexist_ns', fields())
+
     def test_submission_clock_tracks_local_bracket_but_keeps_full_drift(self):
         from robokit_coil_audit import calibrated_submission
 

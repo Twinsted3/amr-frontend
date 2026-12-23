@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from robokit_coil_audit import audit, read, records, stats, duration
 from robokit_coil_safety import audit as geometry
+from robokit_coil_timeline import alignment, control_timeline
 
 
 def save(name, value):
@@ -118,7 +119,7 @@ def motion_evidence(root, names, by_task):
         if item['event'] == 'completed':
             terminal[item['task_id']] = item['ns']
         if item['event'] in ('forward', 'reverse'):
-            begin[item['task_id']] = item['ns']
+            begin.setdefault(item['task_id'], item['ns'])
         if prior and item['event'] not in ('boot-restored', 'rpc-2002'):
             dist = math.dist(prior[:2], p[:2])
             travel[step]['loaded_m' if item['cargo'] is not None else 'empty_m'] += dist
@@ -580,13 +581,16 @@ def review(root, folder):
     color = {n: roster['stations'][home][0] for n, home in names.items()}
     folder.mkdir(parents=True, exist_ok=False)
     raw = audit(root)
-    save(folder / 'ledger.json', raw)
     with closing(sqlite3.connect((root / 'runtime.db').as_uri() + '?mode=ro', uri=True)) as db:
         jobs = {
             j['id']: j for j in (json.loads(x) for x, in db.execute('select body from rk_jobs order by seq'))
         }
+        gaps = alignment(db.execute('select seq,at,job,vehicle,event,detail from rk_events order by seq'))
+    save(folder / 'alignment.json', gaps)
     by_task = {uid: j['id'] for j in raw['jobs'] for b in j['batches'] for uid in b['ids']}
     travel, terminal, begin, events = motion_evidence(root, names, by_task)
+    stages = control_timeline(raw, jobs, terminal, begin)
+    save(folder / 'ledger.json', raw)
     original = [r for r in raw['jobs'] if not r['internal']]
     tasks = {r['id']: r for r in raw['jobs']}
     owners = Counter()
@@ -782,13 +786,27 @@ def review(root, folder):
             id='冲突号',
             job='原单号',
             candidate='原候选',
+            request_received_ns='原单收单 ns',
+            owner_arrived_ns='占位车实际到位 ns',
+            coexist_ns='两车均已到位 ns',
+            coexist_to_detection_ms='同时到位至检测 ms',
             detected_ns='检测 ns',
             decided_ns='决策 ns',
             effective_action='实际动作',
             effective_job='对应指令原单',
             effective_segment='回证段号',
+            control_vehicle='执行控制车辆',
+            control_grant='控制授权',
+            control_commit_ns='控制意图提交 ns',
+            control_before_send_ns='开始发送 ns',
             output_ns='输出 ns',
+            control_enter_ns='车辆入队 ns',
             confirmed_ns_tcp='车端回证 ns',
+            control_reply_ns='服务器收到直接应答 ns',
+            control_motion_ns='控制首个位移指令执行 ns',
+            control_arrival_ns='本次下发末段完成 ns',
+            original_motion_ns='检测后原单首次行驶 ns',
+            original_done_ns='原单完成 ns',
             ms='输出耗时 ms',
             within='含真实回证且在 100 毫秒内发布',
             original_ms='本单真实输出 ms',
@@ -837,6 +855,8 @@ def review(root, folder):
         late=[r['id'] for r in relevant],
         late_with_dependency=[r['id'] for r in relevant if r['dependencies']],
         paired_exits=pairs,
+        alignment=gaps['summary'],
+        conflict_stages=stages,
         natural_episodes=len(episodes['natural']),
         recorded=Counter(c['kind'] for c in episodes['recorded']),
         issues=raw['errors'] + spatial['issues'] + checks,
