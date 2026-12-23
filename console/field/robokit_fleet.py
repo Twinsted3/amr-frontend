@@ -346,7 +346,7 @@ class RoboKitFleet(
 
     def start_committed(self, job, unit, claim):
         worker=self.pool.submit(self.transmit, job, unit, claim)
-        if (job.get('conflict') and job.get('approach_stop') and job['leg']==0
+        if (job.get('conflict') and job.get('approach_stop') and not job.get('rotation_id') and job['leg']==0
                 and self.cfg.get('zoning') and self.lab):
             # Give the sender time for its serial, independently verified TCP
             # preflight before the next CPU-heavy offer comparison. A timeout
@@ -1035,7 +1035,7 @@ class RoboKitFleet(
             for a, b in leg
             if (a, b) != (forks.SELF, forks.SELF)
         )
-        if j.get('rotation_id') and not k:
+        if j.get('rotation_id') and not k and j['kind'] == 'move':
             remaining+=sum(self.roads().edges[a,b]['length'] for a,b in j['rotation_tail'])
         elif 'windows' in j:
             remaining += sum(self.roads().edges[a, b]['length'] for part in j['windows'][k + 1:] for a, b in part)
@@ -1480,7 +1480,7 @@ class RoboKitFleet(
                 and 5 in states
                 and not j.get('gate')
                 and not j.get('clearance')
-                and j['kind'] in EMPTY
+                and (j['kind'] in EMPTY or self.failed_empty_approach(j, states))
                 and not j['spec'].get('robot')
                 and not j.get('cancel')
                 and len(self.units) > 1
@@ -1497,6 +1497,7 @@ class RoboKitFleet(
                 )
                 u.guard(permit=False)
                 require(load_matches(u.wire.call(1028)), '转派前载态发生变化')
+                proof = self.retire_approach(j,u,p,states,parked) if j['kind']=='transport' else None
                 history = j.setdefault('retired', [])
                 history.append(
                     dict(
@@ -1506,6 +1507,7 @@ class RoboKitFleet(
                         statuses=states,
                         parked=parked,
                         at=now(),
+                        **({'before_pickup':proof} if proof else {}),
                     )
                 )
                 for key in ('grant', 'vehicle', 'segments', 'progress', 'start', 'legs', 'leg'):
@@ -1693,6 +1695,8 @@ class RoboKitFleet(
         active = {}
         for j in jobs:
             if j.get('vehicle'):
+                if j.get('rotation_id') and j['kind'] == 'transport':
+                    self.match_dock_cycle(j)
                 active.setdefault(j['vehicle'], []).append(j)
         require(len(self.units) == len(self.roster), '车辆连接不完整，原占用保留')
         areas, idle = {}, {}
@@ -2071,6 +2075,7 @@ class RoboKitFleet(
         self.pending_release = {j['vehicle']:j for j in jobs if j.get('vehicle')}
         self.prepare_selection(pending, jobs, idle)
         self.prepare_quotes(pending,idle)
+        self.latest_obstructions = {}
         self.grant_pending(pending, idle, areas, moving, stops, waits)
         created = self.cycle_report(jobs, idle, areas, waits)
         created.update(self.vacate_idle(jobs,idle,areas))
@@ -2128,6 +2133,11 @@ class RoboKitFleet(
             reason = '无空闲合格车辆'
             sources = self.reachable_sources(j['goals'][0])
             checks = self.candidate_areas(j,areas)
+            # The same moving obstacle has one release time throughout this
+            # comparison. A later iteration must not win on CPU time alone.
+            quotation_ns = time.perf_counter_ns()
+            estimates, delayed = [], {}
+            best_key = None
             for name in self.candidate_order(j,idle,selected):
                 if self.quote_dominated(j, name, idle[name], best, len(offers)):
                     refusals['最快无阻行驶也不优于当前可行方案']+=1
@@ -2196,7 +2206,10 @@ class RoboKitFleet(
                     self.record_conflict(j, name, blockers, legs[0])
                     exclusions = self.routing_exclusions(name, areas)
                     replacement = None
-                    staged = self.work_prefix(j, legs, plan, name, areas, checks)
+                    # A retired or parked vehicle has no proof of future departure.
+                    # Do not strand its replacement behind a stationary blocker.
+                    staged = (self.work_prefix(j, legs, plan, name, areas, checks)
+                              if set(blockers) <= moving else None)
                     if staged:
                         early, permit, plan = staged
                         replacement = (early,permit,distance)
@@ -2218,6 +2231,9 @@ class RoboKitFleet(
                     if replacement:
                         metrics = self.projected(name, planned, replacement[0], replacement[2])
                     if not replacement or p['battery_level'] < metrics[2] + 0.2:
+                        if not replacement and checks:
+                            self.after_clearance_bid(estimates,planned,name,start,legs,distance,metrics,
+                                                     p['battery_level'],blockers,quotation_ns)
                         reason = '等待清场 ' + ','.join(blockers)
                         occupied_by.update(blockers)
                         refusals[reason] += 1
@@ -2232,12 +2248,16 @@ class RoboKitFleet(
                 bids.append(proposal)
                 if self.cfg.get('append_routes') and self.policy['mode'] not in ('classic', 'distance'):
                     self.price_quote(planned, legs, metrics, proposal,
-                                     delay=self.conflict_delay(blockers) if planned.get('approach_stop') else 0.)
+                                     delay=self.conflict_delay(blockers,at_ns=quotation_ns)
+                                     if planned.get('approach_stop') else 0.)
+                if planned.get('approach_stop'):
+                    delayed[name] = proposal, blockers
                 cost = proposal['score']
                 offer = cost, name, start, legs, cells, bool(blockers), plan
                 offers.append(offer)
-                if best is None or cost < best[0]:
-                    best = offer
+                order_key = self.bid_order(proposal)
+                if best is None or order_key < best_key:
+                    best, best_key = offer, order_key
             joint = getattr(self,'batch_choice',{}).get(j['id'])
             if joint:
                 assigned = next((o for o in offers if o[1]==joint['robot']), None)
@@ -2249,6 +2269,9 @@ class RoboKitFleet(
                 continue
             if not best:
                 if occupied_by:
+                    # Preserve the original detection timestamp separately from
+                    # the cars physically obstructing the route in this pass.
+                    self.latest_obstructions[j['id']] = sorted(occupied_by)
                     reason = '等待清场 ' + ','.join(sorted(occupied_by))
                 self.waiting[j['id']] = reason
                 self.reasons[j['id']] = dict(
@@ -2258,6 +2281,10 @@ class RoboKitFleet(
                     mode=self.policy['mode'],
                 )
                 continue
+            if estimates and best[1] in delayed and all(o[6].get('approach_stop') for o in offers):
+                staged, blockers = delayed[best[1]]
+                if self.prefer_short_return(j, staged, estimates, blockers, quotation_ns):
+                    continue
             future = None
             if not joint and 1 < len(offers) <= 8 and j['kind'] == 'move' and self.policy['mode'] == 'adaptive':
                 best, future = self.protect_next_move(

@@ -8,6 +8,7 @@ import time
 import uuid
 from field.robokit_evidence import require
 from field.robokit_roads import CellMask
+from field.robokit_rotation import transferable
 
 
 class ConcurrentFirstLegs(list):
@@ -17,6 +18,88 @@ class ConcurrentFirstLegs(list):
 
 
 class GarageRotations:
+    def dispatch_plan_after_staging(self, job, name, prefix, idle, case_id):
+        """Empty, on-route departure only. Keep every later dock operation unissued."""
+        stop = prefix[-1][1]
+        legs, mask, distance, plan = self.planned_route(stop, job)
+        steps = plan['dock_steps']
+        require(
+            steps[0].get('motion') == 'approach'
+            and steps[1]['stage'] == 'pickup'
+            and not any(self.workshop_role(a) not in ('wait', 'stop') for a, b in prefix),
+            '腾出停车位后须重新核实空载取货路径',
+        )
+        first = dict(
+            stage='approach',
+            goal=stop,
+            expected=None,
+            motion='staging',
+            travel=0.22,
+            payload=steps[0]['payload'],
+        )
+        plan = dict(
+            plan,
+            goals=[stop, *plan['goals']],
+            phases=['approach', *plan['phases']],
+            dock_steps=[first, *steps],
+            approach_stop=stop,
+        )
+        route = [prefix, *legs]
+        distance += sum(self.roads().edges[e]['length'] for e in prefix)
+        proposal = dict(job, **plan, legs=route, rotation_id=case_id)
+        self.check_workshop_grant(proposal, name)
+        metrics = self.projected(name, proposal, route, distance)
+        require(idle[name]['battery_level'] >= 0.20 + metrics[2], '完成搬运和停车的电量不足')
+        seconds = self.detailed_duration(proposal, route, metrics, dict(robot=name), 0.0)
+        require(seconds and metrics[1] > 0 and metrics[3] == 2, '未计入取卸或载货段')
+        return route, mask, seconds, plan
+
+    def match_dock_cycle(self, job):
+        """Reject any mismatch between the atomic departure plan and a persisted truck route."""
+        case = self.cases.get(job['rotation_id'])
+        n = job['vehicle']
+        require(
+            self.lab
+            and case
+            and case.get('kind') == 'split_cycle'
+            and case.get('workcells')
+            and case['phase'] == 'rotating'
+            and case['map_id'] == self.mid == job['map_id']
+            and case['jobs'].get(n) == job['id']
+            and case['specs'].get(job['id']) == job['spec'],
+            '尚未核实共同出位计划、参与车辆和地图版号',
+        )
+        step = next((s for s in case['plan'] if s['vehicle'] == n), None)
+        require(
+            step
+            and step.get('grant') == job['grant']
+            and step['start'] == job['start']
+            and step['gate'] == job['approach_stop'] == job['goals'][0]
+            and step['target'] == job['goals'][-1] == job['spec']['exit']
+            and [step['cargo']] == job['stock_moves']
+            and step['gate'] in self.cfg['holding_stations']
+            and step['job'] == job['id']
+            and [[tuple(e) for e in leg] for leg in step['legs']]
+            == [[tuple(e) for e in leg] for leg in job['legs']],
+            '共同出位涉及的取卸、空驶或接续路径不符',
+        )
+        return case
+
+    def ready_dock_cycle(self, job, jobs):
+        case = self.match_dock_cycle(job)
+        live = [j for j in jobs if j['id'] in case['sequence']]
+        if self.cycle_next.get(job['vehicle']) != job['id'] or any(
+            j['state'] != 'awaiting_road' or not j.get('approach_receipt') for j in live
+        ):
+            self.waiting[job['id']] = '等候环内所有车辆停稳并完成前序取卸'
+            return False
+        for peer in live:
+            require(self.match_dock_cycle(peer) is case, '环内计划发生变化')
+            u = self.units[peer['vehicle']]
+            self.recheck_approach(peer, u, u.observe())
+        require(self.stock_available(job, {j['id'] for j in jobs}), '接续前实物归属发生变化')
+        return True
+
     def split_cycle(self, case, by_id, idle, areas):
         names = case['members']
         if (
@@ -31,6 +114,15 @@ class GarageRotations:
         ):
             return False
         orders = {n: by_id[case['jobs'][n]] for n in names}
+        delivery = all(transferable(j, n) for n, j in orders.items())
+        if delivery and (
+            not self.cfg['zoning'].get('initial_stock')
+            or any(
+                self.qualified(n, j['spec']) or not self.dock_capable(n, j) or j.get('stock_after')
+                for n, j in orders.items()
+            )
+        ):
+            return False
         starts = {}
         ends = {}
         first = {}
@@ -43,13 +135,13 @@ class GarageRotations:
                 n not in idle
                 or n in self.cycle_next
                 or n in self.busy
-                or j['kind'] != 'move'
+                or (not delivery and j['kind'] != 'move')
                 or j['state'] != 'queued'
                 or j['spec'].get('robot') != n
                 or j.get('yield_order')
                 or j.get('retired')
                 or j.get('waiting_for')
-                or len(j['goals']) != 1
+                or (not delivery and len(j['goals']) != 1)
                 or not all(self.supports(x, n) for x in ('yield', 'holding', 'detour'))
                 or j['id'] not in self.conflicts
             ):
@@ -65,7 +157,7 @@ class GarageRotations:
                 return False
             gate = out[0]
             starts[n] = start
-            ends[n] = j['goals'][0]
+            ends[n] = j['goals'][-1]
             first[n] = gate
             mask = roads.cells(start, gate)
             if self.blocking(n, mask, areas) or self.blocking(n, mask, initial):
@@ -77,6 +169,7 @@ class GarageRotations:
         # One continues to the next free holding mark to clear the incoming throat.
         inverse = {s: n for n, s in ends.items()}
         alternatives = []
+        dock_routes = {}
         begin = time.perf_counter()
         for lead in names:
             sequence = []
@@ -101,6 +194,40 @@ class GarageRotations:
                 cumulative = 0.0
                 for n in sequence:
                     dest = ends[n]
+                    if delivery:
+                        # Every truck must physically leave its ordered pickup's
+                        # departure bay. A pocket frees the entrance for its peer.
+                        prefix = [(starts[n], first[n])]
+                        if n == lead:
+                            prefix.append((first[n], pocket))
+                        path_key = n, gates[n]
+                        try:
+                            if path_key not in dock_routes:
+                                dock_routes[path_key] = self.dispatch_plan_after_staging(
+                                    orders[n], n, prefix, idle, case['id']
+                                )
+                            journey, mask, dt, _ = dock_routes[path_key]
+                        except ValueError:
+                            break
+                        if self.blocking(n, mask, positions):
+                            break
+                        cost += dt
+                        cumulative += cost
+                        plan.append(
+                            dict(
+                                vehicle=n,
+                                job=orders[n]['id'],
+                                start=starts[n],
+                                target=dest,
+                                gate=gates[n],
+                                prefix=prefix,
+                                cargo=orders[n]['stock_moves'][0],
+                                legs=journey,
+                                edges=[edge for leg in journey for edge in leg],
+                            )
+                        )
+                        positions[n] = roads.stop_cells(dest)
+                        continue
                     try:
                         legs, mask, d = self.route(gates[n], [dest])
                     except ValueError:
@@ -145,6 +272,7 @@ class GarageRotations:
         score, plan = min(alternatives, key=lambda row: row[0])
         case.update(
             kind='split_cycle',
+            workcells=delivery,
             phase='rotating',
             plan=plan,
             sequence=[step['job'] for step in plan],
@@ -160,9 +288,12 @@ class GarageRotations:
             route = step['edges']
             d = sum(roads.edges[e]['length'] for e in route)
             soc = idle[n]['battery_level']
-            metrics = self.projected(n, j, [route], d)
+            if delivery:
+                j.update(**dock_routes[n, step['gate']][3], legs=step['legs'])
+            costing = j['legs'] if delivery else [route]
+            metrics = self.projected(n, j, costing, d)
             proposal = self.bid(j, n, d, metrics, soc, True)
-            self.price_quote(j, [route], metrics, proposal)
+            self.price_quote(j, costing, metrics, proposal)
             self.record_selection(j, n, [proposal], Counter())
             j['selection']['reason'] += ' · 环内独立出位，停稳重新核权'
             incident = dict(
@@ -178,14 +309,16 @@ class GarageRotations:
                 planned_ns=time.perf_counter_ns(),
                 vehicle=n,
                 leg=0,
-                legs=[step['prefix']],
-                goals=[step['gate']],
-                gate=step['gate'],
                 grant=uuid.uuid4().hex,
                 rotation_id=case['id'],
                 conflict=incident,
             )
-            j['rotation_tail'] = step['tail']
+            if delivery:
+                step['grant'] = j['grant']
+            else:
+                j.update(
+                    legs=[step['prefix']], goals=[step['gate']], gate=step['gate'], rotation_tail=step['tail']
+                )
             self.dispatch_leg(j, self.units[n], batch)
         self.flush_grants(batch)
         self.cases[case['id']] = case

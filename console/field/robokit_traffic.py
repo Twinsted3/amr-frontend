@@ -365,33 +365,63 @@ class Traffic:
                     return plan, '已逐段核对让行、接续、回位及占用'
         return None, '候选让行站均无完整可执行的回位过程'
 
+    def waiting_door(self,job,name,station,risk,idle,areas,active):
+        """Both marked stores share one narrow entrance. Validate the *current* obstruction."""
+        if self.workshop_role(station) != 'store' or job['kind'] not in (*EMPTY,'transport'):
+            return False
+        actor = selected_vehicle(job) or risk.get('candidate')
+        if (actor==name or actor not in idle or actor in self.busy or actor in self.cycle_next
+                or job.get('exchange') or self.qualified(actor,job['spec'])
+                or not self.dock_capable(actor,job)
+                or not self.workshop_match(actor,station)
+                or not self.stock_available(job,active)):
+            return False
+        start=idle[actor]['current_station']
+        try:
+            bound=self.workshop_job(job,actor,start)
+            legs,mask,meters,plan=self.planned_route(start,bound)
+            projected=self.projected(actor,dict(bound,**plan),legs,meters)
+        except ValueError:
+            return False
+        # The caller has verified that the idle owner is not assigned,
+        # booked or waiting on a grant. Never clear a car for a stale quote.
+        return (
+            idle[actor]['battery_level']>=.2+projected[2]
+            and not mask.isdisjoint(areas[name])
+            and self.blocking(actor,mask,areas)==[name]
+        )
+
     def vacate_idle(self,jobs,idle,areas):
         """Free a requested shared pause bay. Never move active standby, pending or unknown vehicles."""
         if not self.cfg.get('zoning') or not self.lab:
             return set()
         booked = {selected_vehicle(j) for j in jobs if j.get('state') == 'queued'}
+        active = {j['id'] for j in jobs}
         result=set()
         for job in jobs:
             if (job['state']!='queued' or job.get('vehicle') or job.get('yield_order')
                     or job.get('energy') or job.get('waiting_for') or job['id'] not in self.conflicts):
                 continue
             desired = job['goals'][-1] if job.get('exchange') else job['spec'].get('exit') or job['spec']['target']
-            if desired not in self.cfg.get('yield_stations',()):
-                continue
+            pause = desired in self.cfg.get('yield_stations',())
             risk=self.conflicts[job['id']]
-            for name in risk['blockers']:
+            for name in self.latest_obstructions.get(job['id'],()):
                 if (name not in idle or name in booked or name in self.cycle_next or name in self.busy
-                        or not self.supports('yield',name) or idle[name].get('current_station')!=desired):
+                        or not self.supports('yield',name)):
+                    continue
+                parked = idle[name]['current_station']
+                if not (pause and parked==desired) and not self.waiting_door(
+                        job,name,parked,risk,idle,areas,active):
                     continue
                 home=self.cfg['zoning']['homes'][name]
                 try:
-                    legs,mask,distance=self.route(desired,[home])
+                    legs,mask,distance=self.route(parked,[home])
                 except ValueError:
                     continue
                 if self.blocking(name,mask,areas):
                     if not self.supports('detour',name) or not self.cfg.get('reroute',True):
                         continue
-                    alternative=self.roads().alternative(desired,home,self.routing_exclusions(name,areas),name)
+                    alternative=self.roads().alternative(parked,home,self.routing_exclusions(name,areas),name)
                     if not alternative:
                         continue
                     legs,mask,distance=alternative
@@ -403,9 +433,9 @@ class Traffic:
                 stamp=time.perf_counter_ns()
                 item=dict(id=key(),kind='idle_release',phase='rotating',cause=job['id'],
                           members=[name],jobs={name:order},specs={order:req},detected_ns=stamp,
-                          first_ns=risk['detected_ns'],run=self.run_id,map_id=self.mid,
-                          reason='已核实闲车停稳、空载及回库路线，为在等业务腾出共用暂停位',
-                          sequence=[order],plan=[dict(vehicle=name,start=desired,target=home,edges=legs[0])],
+                          first_ns=risk['detected_ns'],current_blocker=name,run=self.run_id,map_id=self.mid,
+                          reason='已核实闲车停稳、空载及回库路线，为在等业务腾出共用停位或入口',
+                          sequence=[order],plan=[dict(vehicle=name,start=parked,target=home,edges=legs[0])],
                           yield_job=order,yield_jobs=[order],last_ns=stamp)
                 self.submit([req],self.mid,stamp,yield_plan=item)
                 self.cases[item['id']]=item

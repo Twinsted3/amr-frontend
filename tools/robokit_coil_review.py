@@ -250,6 +250,118 @@ def return_windows(root, jobs, tasks, terminal, begin, issues):
     return pairs
 
 
+def stock_timeline(job, first, jobs, tasks, raw, terminal, issues):
+    """Use actual unloading, completed egress, and the truck's next receipt.
+
+    A last parking trip may still be under way. Never backdate a submitted
+    business order or give an unverified release credit in the latency result.
+    """
+    entries = []
+    if not first:
+        return entries
+    for identity in job.get('stock_after', []):
+        parent = jobs.get(identity, {})
+        entering = first['enter']
+        done = parent.get('complete_ns')
+        early = not done or entering < done
+        links = [p for p in job.get('cleared_before_park', ()) if p['job'] == identity]
+        observations = [
+            x
+            for x in raw['cargo']
+            if x['job'] == identity
+            and x['stage'] == 'exit'
+            and x.get('motion') == 'egress'
+            and x.get('clearance_checked')
+        ]
+        results = []
+        for end in observations:
+            authorized = [
+                x for x in tasks[identity]['batches'] if x['grant'] == end['grant'] and x.get('ack')
+            ]
+            prior = next((b for b in authorized if b['leg'] == end['leg'] - 1), {})
+            unload = next(
+                (
+                    e
+                    for e in raw['effects']
+                    if e['job'] == identity
+                    and e['event'] == 'unloaded'
+                    and e['task_id'] in prior.get('ids', ())
+                ),
+                {},
+            )
+            finish = terminal.get(end['segment'])
+            path = next((b for b in authorized if b['leg'] == end['leg']), {})
+            drop = next(
+                (
+                    x
+                    for x in raw['cargo']
+                    if x['job'] == identity
+                    and x['stage'] == 'dropoff'
+                    and x['grant'] == end['grant']
+                    and x['leg'] == end['leg'] - 1
+                ),
+                {},
+            )
+            times = [
+                unload.get('ns'),
+                drop.get('verified_ns'),
+                path.get('before_send'),
+                path.get('enter'),
+                finish,
+                end.get('verified_ns'),
+            ]
+            if not (
+                all(times)
+                and times == sorted(times)
+                and end['mass'] == 0
+                and end.get('observed') == []
+                and unload.get('cargo') is None
+                and unload.get('kg') == 0
+                and unload.get('station') == drop.get('station') == end.get('dock')
+                and unload.get('task_id') == drop.get('segment')
+                and end['segment'] == path['ids'][-1]
+                and end.get('tag') == drop.get('tag')
+                and end.get('tag')
+                and end.get('vehicle') == unload.get('vehicle') == path.get('vehicle')
+                and end.get('map_id') == job['map_id']
+            ):
+                continue
+            results.append(end)
+        verified = max(results, key=lambda x: x['verified_ns']) if results else {}
+        stamp = verified.get('verified_ns')
+        if early:
+            proof = links[0] if len(links) == 1 else {}
+            if not (
+                proof
+                and stamp
+                and first.get('before_send')
+                and stamp <= first['before_send'] <= entering
+                and proof.get('grant') == verified.get('grant') == parent.get('grant')
+                and proof.get('vehicle') == verified.get('vehicle')
+                and proof.get('map_id') == job['map_id']
+                and proof.get('station') == verified.get('dock')
+                and proof.get('turn') == verified.get('station')
+                and proof.get('segment') == verified.get('segment')
+                and proof.get('tag') == verified.get('tag')
+                and proof.get('verified_ns') == stamp
+                and [proof.get('source'), proof.get('station'), proof.get('tag')]
+                in parent.get('stock_moves', [])
+            ):
+                issues.append([job['id'], identity, '后单先于前单停车受理，缺少同号卸货、驶离和独立清场证明'])
+        if stamp and stamp > entering:
+            issues.append([job['id'], identity, '早于已核实的实物清场'])
+        entries.append(
+            dict(
+                parent=identity,
+                physical_exit_ns=stamp,
+                parking_ns=done,
+                next_receipt_ns=entering,
+                before_parking=early,
+            )
+        )
+    return entries
+
+
 def review(root, folder):
     root = root.resolve()
     sessions = runs(root)
@@ -336,10 +448,18 @@ def review(root, folder):
                 ):
                     checks.append([k, '二次放行次序不符'])
                 row['at_gate_s'] = round((release - gate['stopped_ns']) / 1e9, 4) if release else None
-        for link in j.get('stock_after', []):
-            head = jobs.get(link, {})
-            if first and head.get('state') == 'succeeded' and head.get('complete_ns', 0) > first['enter']:
-                checks.append([k, link, '实物未释放就受理后单'])
+        proof = stock_timeline(j, first, jobs, tasks, raw, terminal, checks)
+        if proof:
+            row['stock_timeline'] = proof
+            row['before_parking'] = any(leg['before_parking'] for leg in proof)
+            if all(leg['physical_exit_ns'] for leg in proof):
+                released = max(leg['physical_exit_ns'] for leg in proof)
+                ready = max(released, row['received_ns'])
+                row.update(
+                    pallet_clear_ns=released,
+                    material_wait_ms=duration(ready, row['received_ns']),
+                    after_clear_ms=duration(first.get('ack'), ready),
+                )
         if j.get('stock_moves') and j['state'] == 'succeeded':
             expected = [(a, b, tag) for a, b, tag in j['stock_moves']]
             transfers = [
@@ -380,6 +500,10 @@ def review(root, folder):
             displayed_ms='页面显示 ms',
             first_movement_ms='首次行动 ms',
             at_gate_s='等待线停留 s',
+            pallet_clear_ns='前单工位清场 ns',
+            before_parking='收到时前车尚未停妥',
+            material_wait_ms='收单后等待前单实物 ms',
+            after_clear_ms='实物可用后至发确认 ms',
             complete_ms='整单含等待 ms',
             empty_m='估计空驶 m',
             loaded_m='估计带载 m',
@@ -446,6 +570,10 @@ def review(root, folder):
     window = window_info(root, names, color, events)
     concluded = [r for r in original if r['state'] == 'succeeded']
     complete = lambda z: sum(r['color'] == z for r in concluded)
+    save(
+        folder / 'dependencies.json',
+        {r['id']: r['stock_timeline'] for r in original if r.get('stock_timeline')},
+    )
     relevant = [r for r in original if r.get('ms') is not None and r['ms'] > 1000]
     summary = dict(
         source=[read(run / 'ready.json').get('source') for run in sessions if (run / 'ready.json').is_file()],
@@ -468,6 +596,9 @@ def review(root, folder):
         observed_laden_m=round(sum(r['loaded_m'] for r in original), 3),
         empty_including_support_m=round(sum(r['empty_m'] for r in raw['jobs']), 3),
         waiting_line_s=stats(r.get('at_gate_s') for r in original),
+        material_wait_ms=stats(r.get('material_wait_ms') for r in original),
+        after_clear_ms=stats(r.get('after_clear_ms') for r in original),
+        before_parking=[r['id'] for r in original if r.get('before_parking')],
         late=[r['id'] for r in relevant],
         late_with_dependency=[r['id'] for r in relevant if r['dependencies']],
         paired_exits=pairs,

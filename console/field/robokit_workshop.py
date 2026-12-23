@@ -463,6 +463,18 @@ class WorkshopAccess:
         policy = self.cfg.get('zoning')
         if not policy:
             return
+        if j.get('approach_stop'):
+            node = j['approach_stop']
+            from field.robokit_roads import WORK_APPROACH
+
+            if node not in WORK_APPROACH:
+                require(
+                    self.lab
+                    and node in self.cfg.get('holding_stations', ())
+                    and self.workshop_role(node) == 'stop'
+                    and (j.get('rotation_id') or self.roads().stall_exit(j['legs'][0])),
+                    '未核准的车库等候位置',
+                )
         work = {j['spec'].get('pickup'), j['spec']['target']}
         work.update(j.get('goals', []))
         for leg in j['legs']:

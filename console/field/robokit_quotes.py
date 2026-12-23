@@ -142,10 +142,17 @@ class FinishQuotes:
                 for node in j['goals']:
                     dock = self.dock_graph().workcells.get(node)
                     if dock:
-                        length = sum(
-                            self.roads().edges[e]['length'] for e in zip(dock.ingress, dock.ingress[1:])
-                        )
-                        rest += 2 * length * (1 / 0.28 - 1 / 1.5) + dock.service_s + 2
+                        # Workcell profiles retain the physical entry and exit
+                        # even when a directed link is temporarily disabled.
+                        links = [edge for path in (dock.ingress, dock.egress) for edge in zip(path, path[1:])]
+                        roads = self.roads().edges
+                        if any(edge not in roads for edge in links):
+                            rest = math.inf
+                            break
+                        length = sum(roads[edge]['length'] for edge in links)
+                        rest += length * (1 / 0.28 - 1 / 1.5) + dock.service_s + 2
+                if not math.isfinite(rest):
+                    continue
             for n, p in idle.items():
                 station = p['current_station']
                 if (
@@ -294,19 +301,125 @@ class FinishQuotes:
         score = (
             eta * self.weights['travel']
             + wait * self.weights['congestion']
+            # Even at a large congestion weight, driving an extra metre
+            # to the same release time cannot create a cheaper arrival.
+            + overlap * max(0.0, self.weights['congestion'] - self.weights['travel'])
             + detail['energy'] * self.weights['energy']
         )
         detail.update(travel=round(eta, 4), congestion=round(wait, 4))
         proposal.update(score=round(score, 5), finish_s=round(eta + wait, 4), remaining_s=round(remaining, 4))
 
-    def conflict_delay(self, blockers):
+    def bid_order(self, proposal):
+        score = proposal['score']
+        if not self.cfg.get('zoning') or self.policy['mode'] in ('classic', 'distance'):
+            return (score,)
+        # Use the same millisecond resolution for every quote. At a tie
+        # prefer less empty travel and then retain more battery.
+        return (round(score, 3), proposal['empty_m'], -proposal['predicted_soc'], proposal['robot'])
+
+    def after_clearance_bid(self, estimates, job, name, start, legs, distance, metrics, soc, blockers, at_ns):
+        """Compare a real short route after clearance to an immediate long garage approach.
+
+        This is an estimate only. Never count the blocked car as eligible or change
+        any truck's reservation. Limit the alternatives to already released cargo.
+        """
+        if not (
+            self.lab
+            and self.cfg.get('zoning')
+            and self.policy['mode'] == 'adaptive'
+            and job.get('stock_after')
+            and job.get('auto_park')
+            and job['kind'] == 'transport'
+            and len(job.get('stock_moves', ())) == 1
+            and not selected_vehicle(job)
+            and not job.get('urgent')
+            and not job.get('exchange')
+            and not self.claims[name]
+            and self.workshop_role(start) == 'wait'
+            and blockers
+            and all(
+                self.pending_release.get(n, {}).get('state') in ('sending', 'executing', 'awaiting_road')
+                for n in blockers
+            )
+        ):
+            return
+        delay = self.conflict_delay(blockers, at_ns=at_ns)
+        if delay <= 0:
+            return
+        candidate = self.bid(job, name, distance, metrics, soc, True)
+        self.price_quote(job, legs, metrics, candidate, delay=delay)
+        candidate.update(blockers=tuple(blockers), available_after_s=round(delay, 3))
+        estimates.append(candidate)
+
+    def prefer_short_return(self, job, staged, estimates, blockers, at_ns):
+        """Reconsider no longer than one set of live blocking authorities.
+
+        A shared release is required for both choices. If any extra truck would
+        have to clear the nearer route, or any blocker changes, do not wait.
+        """
+        if not estimates or not blockers or not staged.get('approach_s'):
+            return False
+        viable = [
+            r
+            for r in estimates
+            if (
+                set(r['blockers']).issubset(blockers)
+                and r['empty_m'] < staged['empty_m']
+                and r['finish_s'] < staged['finish_s']
+                and self.bid_order(r) < self.bid_order(staged)
+            )
+        ]
+        if not viable:
+            return False
+        near = min(viable, key=self.bid_order)
+        grants = {n: self.pending_release[n]['grant'] for n in near['blockers']}
+        earlier = job.get('after_clearance_bid')
+        if earlier:
+            if (
+                earlier['run'] != self.run_id
+                or earlier['grants'] != grants
+                or earlier['near']['robot'] != near['robot']
+                or at_ns >= earlier['expires_ns']
+                or at_ns < earlier['at_ns']
+            ):
+                return False
+        else:
+            # Do not spend more time waiting than this choice can save,
+            # even if the conflicting job becomes stuck or gets paused.
+            gain = staged['finish_s'] - near['finish_s']
+            budget = min(near['available_after_s'], gain)
+            if budget <= 0.0:
+                return False
+            proof = dict(
+                run=self.run_id,
+                near=near,
+                staged=staged,
+                at_ns=at_ns,
+                expires_ns=at_ns + int(budget * 1e9),
+                grants=grants,
+            )
+            self.save(job, 'queued', '两条路线均待清场，复核近车完工时间', after_clearance_bid=proof)
+        self.waiting[job['id']] = (
+            f"等待同一路段清场。{near['robot']} 预计 {near['finish_s']:.1f} 秒，"
+            f"{staged['robot']} 先出库预计 {staged['finish_s']:.1f} 秒。未下发"
+        )
+        self.reasons[job['id']] = dict(
+            rank=self.priority_text[job['id']],
+            mode=self.policy['mode'],
+            revision=self.policy_revision,
+            after_clearance=near,
+            approach=staged,
+        )
+        return True
+
+    def conflict_delay(self, blockers, *, at_ns=None):
         estimates = []
+        now = at_ns if at_ns is not None else time.perf_counter_ns()
         for n in blockers:
             active = self.pending_release.get(n)
             if not active:
                 continue
             grant = active.get('selection', {}).get('chosen', {})
-            now = time.perf_counter_ns()
             dt = max(0, now - active.get('commit_ns', 0)) / 1e9
             eta = grant.get('finish_s', 0) - dt
             receipt = active.get('approach_receipt')

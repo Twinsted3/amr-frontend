@@ -325,6 +325,42 @@ def audit(root):
                 )
                 if moves['loaded'] != expected or moves['unloaded'] != expected:
                     errors.append([k, '实际取卸次数不符', moves, expected])
+        for previous in j.get('retired', ()):
+            before = previous.get('before_pickup')
+            if not before:
+                continue
+            old = previous['segments']
+            retired_ids = [s['task_id'] for s in old]
+            states = previous['statuses']
+            fault = before['failed']
+            pos = retired_ids.index(fault) if fault in retired_ids else -1
+            vehicle = previous['vehicle']
+            first_stop = motions[fault].get('fault-at-stop')
+            failure = motions[fault].get('injected-failure')
+            later = [b for b in records_for_job if b['enter'] > before['verified_ns']]
+            if not (
+                pos >= 0
+                and states == [4] * pos + [5] + [6] * (len(states) - pos - 1)
+                and previous['parked'] == old[pos]['source_id']
+                and first_stop
+                and failure
+                and first_stop <= failure <= before['verified_ns']
+                and all('completed' in motions[uid] for uid in retired_ids[:pos])
+                and all('cancel-tail' in motions[uid] for uid in retired_ids[pos + 1 :])
+                and not any(m.get('operation') for m in old)
+                and all(
+                    not {'loaded', 'unloaded', 'recognized'}.intersection(motions[uid]) for uid in retired_ids
+                )
+                and all(
+                    b['vehicle'] != vehicle
+                    and b.get('before_send', 0)
+                    and b['before_send'] >= before['verified_ns']
+                    for b in later
+                )
+                and ([before['source'], before['target'], before['tag']] in j['stock_moves'])
+                and (j['state'] != 'succeeded' or later and before['tag'] == j.get('cargo_tag'))
+            ):
+                errors.append([k, vehicle, '取货前故障退役、后段取消或原单换车证据不符'])
         if j.get('vehicle'):
             loads[j['vehicle']] += 1
             if j['state'] == 'succeeded':
@@ -428,22 +464,48 @@ def audit(root):
                 batch = batches[step['job']]
                 if not batch:
                     continue
+                work = case.get('workcells', False)
+                expected = step['legs'] if work else [step['prefix'], step['tail']]
+                actual_spec = original['spec']
                 if (
                     batch[0]['vehicle'] != step['vehicle']
                     or step['prefix'][0][0] != step['start']
-                    or step['tail'][-1][1] != original['spec']['target']
+                    or expected[-1][-1][1] != actual_spec['exit' if work else 'target']
                 ):
                     errors.append([identity, '分段订单或目标站变化', step['job']])
+                operations = []
                 for i, b in enumerate(batch):
                     route = [[by_task[x][2]['source_id'], by_task[x][2]['id']] for x in b['ids']]
-                    if i > 1 or route != step['prefix' if not i else 'tail']:
+                    if i >= len(expected) or route != expected[i]:
                         errors.append([identity, step['job'], '实际指令与共同腾位计划不一致'])
-                stop = original.get('gate_stop')
+                    for uid in b['ids']:
+                        cmd = by_task[uid][2]
+                        if cmd.get('operation'):
+                            operations.append((cmd['operation'], cmd['id']))
+                            if not i:
+                                errors.append([identity, step['job'], '首段不允许取卸'])
+                if (
+                    work
+                    and original['state'] == 'succeeded'
+                    and (
+                        operations
+                        != [('ForkLoad', actual_spec['pickup']), ('ForkUnload', actual_spec['target'])]
+                        or step['cargo']
+                        != [actual_spec['pickup'], actual_spec['target'], original.get('cargo_tag')]
+                        or original.get('custody', {}).get('holder') != actual_spec['target']
+                        or step.get('grant') != original.get('grant')
+                    )
+                ):
+                    errors.append([identity, step['job'], '取卸顺序、货物或原授权不符'])
+                stop = original.get('approach_receipt' if work else 'gate_stop')
                 if stop:
-                    held.append(stop['ns'])
+                    held.append(stop['stopped_ns' if work else 'ns'])
+                    physical = [motions[x].get('completed') for x in batch[0]['ids']]
+                    if not all(physical) or max(physical) > held[-1]:
+                        errors.append([identity, step['job'], '首段停稳证据早于车端完成或缺失'])
                 if len(batch) > 1:
                     resume.append(batch[1]['issued'])
-                if original['state'] == 'succeeded' and (not stop or len(batch) != 2):
+                if original['state'] == 'succeeded' and (not stop or len(batch) != len(expected)):
                     errors.append([identity, '未核准环内交接', step['job']])
             published = [r['output_ns'] for r in timeline if r.get('output_ns')]
             case['first_control_ms'] = duration(min(published, default=None), case['first_ns'])

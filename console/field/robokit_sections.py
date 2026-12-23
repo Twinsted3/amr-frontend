@@ -61,9 +61,14 @@ class ApproachGrants:
         roads = self.roads()
         for i in reversed(range(1, len(legs[0]))):
             gate = legs[0][i - 1][1]
-            if gate not in safe:
-                continue
             early, rest = legs[0][:i], legs[0][i:]
+            if gate not in safe and not (
+                self.lab
+                and gate in self.cfg.get('holding_stations', ())
+                and roads.stall_exit(early)
+                and self.workshop_match(name, early[0][0])
+            ):
+                continue
             if checks:
                 claim = tuple(roads.cells(a, b) for a, b in early) + (roads.stop_cells(parking),)
                 if checks.blocked(name, claim):
@@ -215,6 +220,8 @@ class ApproachGrants:
             )
         )
         for j in waiting:
+            if j.get('rotation_id') and not self.ready_dock_cycle(j, jobs):
+                continue
             name = j['vehicle']
             u = self.units[name]
             claim = self.work_exits[name]

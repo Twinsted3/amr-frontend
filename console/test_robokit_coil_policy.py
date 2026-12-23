@@ -79,6 +79,212 @@ class WorkshopStrategy(unittest.TestCase):
         with patch('field.robokit_quotes.time.perf_counter_ns', return_value=200 * 10**9):
             self.assertEqual(q.conflict_delay(['B']), 0.0)
 
+    def test_shared_release_uses_one_clock_and_never_rewards_extra_travel(self):
+        from unittest.mock import patch
+        from field.robokit_quotes import FinishQuotes
+
+        q = FinishQuotes()
+        q.cfg = {'zoning': {'stations': {}}}
+        q.policy = dict(mode='adaptive')
+        q.pending_release = {'incumbent': dict(commit_ns=10**9, selection=dict(chosen=dict(finish_s=180)))}
+        for w in (1.0, 2.0):
+            q.weights = dict(travel=1.0, congestion=w, energy=1.0)
+            bids = []
+            for name, seconds, distance in [('V40', 72.0, 194.0), ('V11', 24.0, 98.0), ('V20', 40.0, 135.0)]:
+                with patch('field.robokit_quotes.time.perf_counter_ns', side_effect=AssertionError):
+                    delay = q.conflict_delay(['incumbent'], at_ns=31 * 10**9)
+                self.assertEqual(delay, 150.0)
+                bid = dict(
+                    robot=name,
+                    empty_m=distance,
+                    predicted_soc=0.8,
+                    cost_s=dict(energy=0, congestion=2),
+                    approach_s=seconds,
+                )
+                q.detailed_duration = lambda *a: 134.311 + seconds
+                q.price_quote({}, [], None, bid, delay=delay)
+                self.assertEqual(bid['finish_s'], 284.311)
+                bids.append(bid)
+            self.assertEqual(len({x['score'] for x in bids}), 1)
+            for rows in itertools.permutations(bids):
+                self.assertEqual(min(rows, key=q.bid_order)['robot'], 'V11')
+            # An earlier legal completion is still more important than distance.
+            bids[0]['score'] -= 1.0
+            self.assertEqual(min(bids, key=q.bid_order)['robot'], 'V40')
+
+    def test_near_wait_is_bounded_and_never_a_dispatch(self):
+        from field.robokit_quotes import FinishQuotes
+        from collections import Counter
+
+        q = FinishQuotes()
+        q.cfg = {'zoning': {'stations': {}}}
+        q.lab = True
+        q.policy = {'mode': 'adaptive'}
+        q.waiting, q.reasons, q.claims = {}, {}, Counter()
+        q.priority_text = {'back': '普通'}
+        q.run_id = 'here'
+        q.policy_revision = 9
+        q.pending_release = {
+            'incumbent': dict(
+                grant='g', state='executing', commit_ns=10**9, selection=dict(chosen=dict(finish_s=120))
+            )
+        }
+        q.workshop_role = lambda k: 'wait' if k == 'W' else 'road'
+        calls = []
+
+        def save(j, state, detail, **new):
+            self.assertEqual(state, 'queued')
+            j.update(new)
+            calls.append(detail)
+
+        q.save = save
+        j = dict(
+            id='back',
+            kind='transport',
+            spec={},
+            stock_moves=[['P', 'Q', 1]],
+            stock_after=['there'],
+            auto_park=True,
+        )
+        candidate = dict(
+            robot='near',
+            empty_m=105.0,
+            finish_s=195.0,
+            score=195.0,
+            available_after_s=90.0,
+            predicted_soc=0.65,
+            blockers=['incumbent'],
+        )
+        stage = dict(
+            robot='far', empty_m=155.0, finish_s=211.0, score=211.0, approach_s=30.0, predicted_soc=0.63
+        )
+        at = 31 * 10**9
+
+        def test(quote=candidate, when=at):
+            return q.prefer_short_return(j, stage, [quote], ['incumbent', 'other'], when)
+
+        self.assertFalse(test(dict(candidate, blockers=['x'])))
+        self.assertFalse(test(dict(candidate, empty_m=200.0)))
+        self.assertFalse(test(dict(candidate, finish_s=230.0)))
+        self.assertTrue(test())
+        self.assertTrue(test(when=at + 15 * 10**9))
+        self.assertFalse(test(when=at + 16 * 10**9))
+        q.pending_release['incumbent']['grant'] = 'other'
+        self.assertFalse(test())
+        self.assertNotIn('vehicle', j)
+        self.assertNotIn('commit_ns', j)
+        self.assertNotIn('wire_sends', j)
+        self.assertEqual(len(calls), 1)
+        inputs = []
+        for changed in (
+            dict(spec={'robot': 'V1'}),
+            dict(urgent=True),
+            dict(stock_after=[]),
+            dict(auto_park=False),
+        ):
+            q.after_clearance_bid(
+                inputs, dict(j, **changed), 'near', 'W', [], 1.0, (), 0.8, ['incumbent'], at
+            )
+        self.assertFalse(inputs)
+
+    def test_closed_dock_is_not_a_quote_or_a_coordinator_failure(self):
+        from field.robokit_quotes import FinishQuotes
+        from types import SimpleNamespace
+
+        q = FinishQuotes()
+        q.cfg = {'append_routes': True}
+        q.policy = {'mode': 'adaptive'}
+        q.distance_table = lambda dst: {}
+        q.path = lambda a, b: (None, None, 8.0)
+        dock = SimpleNamespace(ingress=['X', 'C'], egress=['C', 'X'], service_s=1.0)
+        q.dock_graph = lambda: SimpleNamespace(workcells={'C': dock})
+        roads = SimpleNamespace(edges={('C', 'X'): dict(length=4.0)})
+        q.roads = lambda: roads
+        job = dict(id='cargo', spec={}, kind='transport', dock_heights=[0.1, 0.3], goals=['C', 'D', 'E'])
+        other = dict(id='ordinary', spec={}, kind='move', goals=['B'])
+        for a, b in [('X', 'C'), ('C', 'X')]:
+            roads.edges = {(b, a): dict(length=4.0)}
+            q.prepare_quotes([job, other], {})
+            self.assertNotIn('cargo', q.shortlist)
+            self.assertIn('ordinary', q.shortlist)
+            roads.edges[a, b] = dict(length=4.0)
+            q.prepare_quotes([job, other], {})
+            self.assertIn('cargo', q.shortlist)
+
+    def test_receipt_before_parking_needs_all_independent_physical_evidence(self):
+        from robokit_coil_review import stock_timeline
+
+        job = dict(id='back', map_id=3, received_ns=100, stock_after=['out'])
+        head = dict(id='out', grant='q', state='succeeded', complete_ns=600, stock_moves=[['A', 'B', 7]])
+        common = dict(job='out', map_id=3, vehicle='V1', grant='q', tag=7)
+        drop = dict(common, station='B', segment='load-off', stage='dropoff', leg=4, verified_ns=210)
+        edge = dict(
+            common,
+            station='T',
+            dock='B',
+            segment='leave',
+            stage='exit',
+            leg=5,
+            motion='egress',
+            clearance_checked=True,
+            observed=[],
+            mass=0,
+            verified_ns=360,
+        )
+        raw = dict(
+            cargo=[drop, edge],
+            effects=[
+                dict(
+                    job='out',
+                    event='unloaded',
+                    ns=190,
+                    task_id='load-off',
+                    vehicle='V1',
+                    station='B',
+                    kg=0,
+                    cargo=None,
+                )
+            ],
+        )
+        tasks = {
+            'out': dict(
+                batches=[
+                    dict(grant='q', vehicle='V1', ids=['load-off'], ack=150, leg=4),
+                    dict(grant='q', vehicle='V1', ids=['leave'], ack=245, leg=5, before_send=220, enter=237),
+                ]
+            )
+        }
+        terminal = {'leave': 345}
+        proof = dict(common, source='A', station='B', turn='T', segment='leave', verified_ns=360)
+
+        def check(evidence, start=400):
+            issues = []
+            result = stock_timeline(
+                dict(job, cleared_before_park=evidence),
+                dict(before_send=start, enter=start + 2),
+                {'out': head},
+                tasks,
+                raw,
+                terminal,
+                issues,
+            )
+            return result, issues
+
+        result, issues = check([proof])
+        self.assertFalse(issues)
+        self.assertTrue(result[0]['before_parking'])
+        self.assertEqual(result[0]['physical_exit_ns'], 360)
+        self.assertTrue(check([], 400)[1])
+        self.assertFalse(check([], 605)[1])
+        self.assertTrue(check([proof], 358)[1])
+        self.assertTrue(check([dict(proof, grant='past')])[1])
+        for key, value in (('mass', 120.0), ('tag', 8), ('observed', [7]), ('verified_ns', 344)):
+            raw['cargo'] = [drop, dict(edge, **{key: value})]
+            self.assertTrue(check([proof])[1])
+        raw['cargo'] = [drop, edge]
+        terminal.clear()
+        self.assertTrue(check([proof])[1])
+
     def test_time_quote(self):
         self.assertGreater(straight(36, 1.8), 20)
         profile = dict(acceleration=0.55, braking=0.75, bend=0.68, radius=1.3, pivot=0.55)

@@ -118,6 +118,15 @@ class Roads:
             self.station_masks[node]=CellMask(self.raster([{'points': [self.stations[node]]}]))
         return self.station_masks[node]
 
+    def stall_exit(self, edges):
+        # Only the single direct move out of a stall; the scheduler also
+        # checks this car's home, the approved stop list and every swept area.
+        if len(edges)!=1:
+            return False
+        a,b=edges[0]
+        return (self.roles.get(a) in ('home','wait') and self.roles.get(b)=='stop'
+                and self.outgoing.get(a)==[b] and (a,b) in self.edges)
+
     def window_cells(self, edges, destination):
         # Protect a parking place at the destination, not the roads leading to it.
         parts = [self.cells(a, b) for a, b in edges]
@@ -201,12 +210,29 @@ class Roads:
             node = job['approach_stop']
             require(job['kind']=='transport' and legs[0][-1][1]==node==job['goals'][0]
                     and job['dock_steps'][0].get('motion')=='staging'
-                    and node in WORK_APPROACH and legs[1][0][0]==node,
+                    and (node in WORK_APPROACH or self.stall_exit(legs[0])
+                         or job.get('rotation_id') and self.roles.get(node)=='stop')
+                    and legs[1][0][0]==node,
                     '取货入口授权不连续')
             receipt = job.get('approach_receipt')
             if job['leg']==0:
                 require(legs[0][0][0]==job['start']
                         and all(x[1]==y[0] for x,y in zip(legs[0],legs[0][1:])), '等位段不连续')
+                if job.get('rotation_id'):
+                    # The target is still physically occupied by another member.
+                    # The whole verified plan is reserved against third parties
+                    # in Traffic.check_cases. Only this prefix is authorized.
+                    require(self.roles.get(node)=='stop' and self.roles.get(job['start'])=='wait'
+                            and 1<=len(legs[0])<=2 and all(self.roles.get(b)=='stop' for a,b in legs[0]),
+                            '共同出位只能经车位出口到核准的空载停点')
+                    if job['state']=='awaiting_road':
+                        require(receipt and receipt.get('station')==node and receipt.get('grant')==job['grant']
+                                and receipt.get('vehicle')==job['vehicle'] and receipt.get('map_id')==job['map_id']
+                                and receipt.get('ids')==[s['task_id'] for s in job['segments']]
+                                and job['progress']==[4]*len(job['segments']) and receipt.get('stopped_ns',0)>0,
+                                '未核实共同出位首段终态')
+                        return self.stop_cells(node)
+                    return CellMask.combine(self.cells(a,b) for a,b in legs[0])
                 if job['state']=='awaiting_road':
                     return CellMask.combine([self.stop_cells(node), self.stop_cells(job['goals'][-1])])
                 return self.window_cells(legs[0],job['goals'][-1])

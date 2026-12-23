@@ -266,7 +266,7 @@ class WorkshopTests(unittest.TestCase):
             for n, start, src, dst, end in rows:
                 areas[n] = s.roads().stop_cells(start)
                 idle[n] = dict(current_station=start, battery_level=0.85)
-                s.units[n] = SimpleNamespace(observe=lambda n=n: idle[n])
+                s.units[n] = SimpleNamespace(name=n, observe=lambda n=n: idle[n])
                 s.performance[n] = dict(empty_speed_mps=1.8)
                 spec = dict(robot=n, pickup=src, target=dst, exit=end, type='transport')
                 j = jobs[n] = dict(
@@ -316,6 +316,63 @@ class WorkshopTests(unittest.TestCase):
             s.barrier_cells = set()
             idle[rows[0][0]]['battery_level'] = 0.201
             self.assertIsNone(vacancy_search(s, case, jobs, idle, areas, budget=0.25)[0])
+
+            idle[rows[0][0]]['battery_level'] = 0.85
+            self.assert_workcell_departures(s, jobs, idle, areas)
+
+    def assert_workcell_departures(self, s, jobs, idle, areas):
+        s.cases = {}
+        s.cycle_next = {}
+        s.reservations = {}
+        s.busy = set()
+        s.deferred_path = {}
+        s.cfg['holding_stations'] = [k for k, v in self.plan['stations'].items() if v[1] == 'stop']
+        s.conflicts = {k: dict(id=k) for k in jobs}
+        s.deferred_conflicts = {}
+        s.flush_conflicts = lambda: None
+        s.bid = lambda *args: dict(robot=args[1], cost_s=dict(energy=0, congestion=0, travel=0))
+        s.weights = dict(energy=1, congestion=1, travel=1)
+        s.record_selection = lambda j, *args: j.update(selection=dict(reason=''))
+        s.waiting = {}
+        for j in jobs.values():
+            j['map_id'] = s.mid
+        case = dict(
+            id='cycle',
+            members=list(jobs),
+            map_id=s.mid,
+            jobs={k: k for k in jobs},
+            specs={k: j['spec'] for k, j in jobs.items()},
+        )
+
+        def commit(batch):
+            self.assertEqual(len(batch), len(jobs))
+            self.assertEqual(batch.case['id'], case['id'])
+            for job, unit, issue in batch:
+                self.assertEqual(job['leg'], 0)
+                self.assertTrue(all(not m.get('operation') for m in issue['segments']))
+                job.update(state='sending', **issue)
+
+        s.flush_grants = commit
+        self.assertTrue(s.split_cycle(case, jobs, dict(idle), areas))
+        self.assertTrue(case['workcells'])
+        self.assertEqual(case['kind'], 'split_cycle')
+        s.cases[case['id']] = json.loads(json.dumps(case))
+        serialized = list(json.loads(json.dumps(jobs)).values())
+        for j in serialized:
+            name = j['vehicle']
+            self.assertIs(s.match_dock_cycle(j), s.cases[case['id']])
+            self.assertTrue(all(areas[name].isdisjoint(v) for k, v in areas.items() if name != k))
+            self.assertFalse(s.ready_dock_cycle(j, serialized))
+            with self.assertRaises(ValueError):
+                s.match_dock_cycle(dict(j, grant='other'))
+            with self.assertRaises(ValueError):
+                s.roads().held(dict(j, state='awaiting_road'))
+        # The next group must see all previous stalls and exits as occupied.
+        outsider = next(k for k in s.units if k in jobs)
+        self.assertTrue(s.blocking('outside', areas[outsider], {}))
+        s.cases.clear()
+        s.reservations.clear()
+        s.cycle_next.clear()
 
     def test_stock_dependency_needs_verified_exit_but_not_final_empty_parking(self):
         from types import SimpleNamespace
@@ -405,6 +462,144 @@ class WorkshopTests(unittest.TestCase):
         ):
             w.db.execute('UPDATE rk_cargo SET evidence=? WHERE leg=2', (json.dumps(dict(exit, **change)),))
             self.assertEqual(ready(parent), [])
+
+    def test_pre_pickup_transfer_needs_real_failure_empty_queue_and_original_stock(self):
+        from types import SimpleNamespace
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.lab, s.mid, s.cfg = True, 2, dict(zoning=self.plan)
+        spec = dict(pickup='BP09', target='BP10', exit='BW05')
+        j = dict(
+            kind='transport',
+            map_id=2,
+            vehicle='V1',
+            spec=spec,
+            stock_moves=[['BP09', 'BP10', 1005]],
+            leg=0,
+            dock_order=dict(goals=['BP09', 'BP10', 'BW05'], phases=['pickup', 'dropoff', 'exit']),
+            dock_steps=[dict(stage='approach', motion='approach')],
+            segments=[
+                dict(source_id=a, id=b, task_id=str(i))
+                for i, (a, b) in enumerate([('A1', 'BS001'), ('BS001', 'BL0'), ('BL0', 'B0')])
+            ],
+        )
+        failed = [4, 5, 6]
+        self.assertTrue(s.failed_empty_approach(j, failed))
+        for states in ([2, 1, 1], [4, 4, 4], [4, 6, 6], [4, 5, 1], [4, 5, 5], [], [5, 6]):
+            self.assertFalse(s.failed_empty_approach(j, states))
+        for changed in (
+            dict(leg=1),
+            dict(spec=dict(spec, robot='V1')),
+            dict(stock_moves=[['BP03', 'BP10', 1002]]),
+            dict(dock_steps=[dict(stage='pickup', motion='ingress')]),
+            dict(approach_receipt={'station': 'B0'}),
+            dict(custody={'state': 'aboard'}),
+            dict(dependency={'grant': 'other'}),
+            dict(rotation_id='cycle'),
+            dict(segments=[j['segments'][0], dict(j['segments'][1], operation='ForkLoad'), j['segments'][2]]),
+        ):
+            self.assertFalse(s.failed_empty_approach(dict(j, **changed), failed))
+        s.lab = False
+        self.assertFalse(s.failed_empty_approach(j, failed))
+        s.lab = True
+        station = 'BS001'
+        stock = {'BP09': 1005}
+        reports = {
+            1004: dict(current_station=station),
+            1028: dict(fork_pressure_actual=0.0),
+            1015: dict(rfids=[]),
+        }
+        p = dict(current_station=station, fork=reports[1028])
+        u = SimpleNamespace(
+            name='V1',
+            guard=lambda **k: None,
+            observe=lambda: p,
+            wire=SimpleNamespace(call=reports.__getitem__),
+        )
+        s.verify_map = lambda *a: None
+        s.verify_roads = lambda u: None
+        s.at = lambda data, k: data['current_station'] == k
+        s.check_intent = lambda *args: None
+        s.workshop_stock = lambda: dict(stock)
+        s.bin_state = lambda u, k, filled: 188 if filled else 199
+        s.read_segments = lambda *a: failed
+        for msg, key, bad in (
+            (1015, 'rfids', [1005]),
+            (1028, 'fork_pressure_actual', 8.0),
+            (1004, 'current_station', 'BS002'),
+            (1028, 'fork_pressure_actual', False),
+        ):
+            with self.subTest(msg=msg):
+                old = reports[msg][key]
+                reports[msg][key] = bad
+                with self.assertRaises(ValueError):
+                    s.retire_approach(j, u, p, failed, station)
+                reports[msg][key] = old
+                self.assertIn('dock_order', j)
+        stock['BP10'] = 1006
+        with self.assertRaises(ValueError):
+            s.retire_approach(j, u, p, failed, station)
+        del stock['BP10']
+        proof = s.retire_approach(j, u, p, failed, station)
+        self.assertEqual(
+            (proof['failed'], proof['tag'], proof['source_bin'], proof['target_bin']), ('1', 1005, 188, 199)
+        )
+        self.assertEqual(j['goals'], ['BP09', 'BP10', 'BW05'])
+        self.assertNotIn('dock_steps', j)
+
+    def test_store_access_only_vacates_the_actual_idle_blocker(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan, yield_stations=[])
+        s.barrier_cells, s.busy, s.cases, s.cycle_next, s.reservations, s.controls = (
+            set(),
+            set(),
+            {},
+            {},
+            {},
+            dict(zones={}),
+        )
+        s.run_id = 'run'
+        s.performance = {'V71': dict(empty_speed_mps=1.8), 'V72': dict(empty_speed_mps=1.8)}
+        s.qualified = lambda *args: None
+        s.dock_capable = lambda *args: True
+        s.supports = lambda *args: True
+        idle = {
+            'V71': dict(current_station='GIN', battery_level=0.7),
+            'V72': dict(current_station='A72', battery_level=0.7),
+        }
+        areas = {n: s.roads().stop_cells(d['current_station']) for n, d in idle.items()}
+        request = dict(
+            id='door', spec=dict(robot='V72', target='GOUT'), kind='move', state='queued', goals=['GOUT']
+        )
+        s.conflicts = {'door': dict(candidate='V72', blockers=['V77'], detected_ns=1)}
+        s.latest_obstructions = {'door': ['V71']}
+        issued = []
+        s.submit = lambda requests, *args, **kw: issued.extend(requests)
+        self.assertFalse(s.vacate_idle([request], {'V72': idle['V72']}, areas))
+        self.assertFalse(
+            s.vacate_idle(
+                [request, dict(id='next', spec=dict(robot='V71', target='A71'), state='queued')], idle, areas
+            )
+        )
+        self.assertFalse(
+            s.vacate_idle([dict(request, spec=dict(robot='V72', target='GW01'), goals=['GW01'])], idle, areas)
+        )
+        idle['V72']['battery_level'] = 0.2
+        self.assertFalse(s.vacate_idle([request], idle, areas))
+        idle['V72']['battery_level'] = 0.7
+        self.assertFalse(issued)
+        self.assertEqual(len(s.vacate_idle([request], idle, areas)), 1)
+        self.assertEqual((issued[0]['robot'], issued[0]['target']), ('V71', 'A71'))
+        plan = next(iter(s.cases.values()))['plan'][0]
+        self.assertEqual((plan['start'], plan['edges'][0]), ('GIN', ('GIN', 'G0')))
 
     def test_projection_and_stock(self):
         w = WorkshopAccess()
@@ -698,6 +893,63 @@ class WorkshopTests(unittest.TestCase):
                 full = CellMask.combine(parts)
                 expected = sorted(k for k, v in areas.items() if k != name and not full.isdisjoint(v))
                 self.assertEqual(check.blocked(name, parts), expected)
+
+    def test_single_stall_departure_is_not_a_free_choice_of_hold_point(self):
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet, sweep
+        from field.robokit_roads import Roads
+
+        doc = self.shop.document()
+        roads = Roads(parse_map(doc), doc, sweep)
+        stops = [k for k, v in self.plan['stations'].items() if v[1] == 'stop']
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.lab = True
+        s.cfg = dict(zoning=self.plan, holding_stations=stops)
+        s.controls = dict(zones={})
+        s.barrier_cells = set()
+        s.reservations = {}
+        s.roads = lambda: roads
+        s.work_exits = {}
+        for name, home in self.plan['homes'].items():
+            (outlet,) = roads.outgoing[home]
+            self.assertTrue(roads.stall_exit([(home, outlet)]))
+            self.assertIn(outlet, stops)
+            self.assertTrue(s.workshop_match(name, home))
+        for edge in (
+            [('BT01', 'BT02')],
+            [('BS002', 'BS001')],
+            [('A2', 'BS002'), ('BS002', 'BS001')],
+            [('BW06', 'BF0')],
+            [('BRED', 'BBR')],
+        ):
+            self.assertFalse(roads.stall_exit(edge))
+        j = dict(kind='transport')
+        legs = [
+            [
+                ('A2', 'BS002'),
+                ('BS002', 'BS001'),
+                ('BS001', 'BL0'),
+                ('BL0', 'B0'),
+                ('B0', 'BLOW'),
+                ('BLOW', 'BT01'),
+            ]
+        ]
+        detail = dict(
+            goals=['BT01', 'BP01', 'BP02', 'BW05'],
+            phases=['approach'],
+            dock_steps=[dict(motion='approach', payload=1500)],
+        )
+        areas = {'V1': roads.stop_cells('BS001'), 'V2': roads.stop_cells('A2')}
+        route, mask, plan = s.work_prefix(j, legs, detail, 'V2', areas)
+        self.assertEqual(route[0], [('A2', 'BS002')])
+        self.assertEqual(route[0] + route[1], legs[0])
+        self.assertEqual(plan['approach_stop'], 'BS002')
+        self.assertTrue(mask.isdisjoint(areas['V1']))
+        s.work_exits = {'V1': roads.cells('BS001', 'BS002')}
+        self.assertIsNone(s.work_prefix(j, legs, detail, 'V2', areas))
+        s.work_exits = {}
+        s.cfg['holding_stations'].remove('BS002')
+        self.assertIsNone(s.work_prefix(j, legs, detail, 'V2', areas))
 
     def test_no_shared_release_without_persisted_clearance(self):
         from common.maps import parse_map

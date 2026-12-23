@@ -182,6 +182,70 @@ class CargoOperations(ProfiledDocks):
             task_kind = p.get('workcell', {}).get('kind')
             require(task_kind in (None, 'transfer', stage), '工位工艺方向不允许该操作')
 
+    def failed_empty_approach(self, j, states):
+        """Narrow recovery for a real failure on a first, operation-free pickup approach."""
+        if j['kind'] != 'transport' or not self.lab or not self.cfg.get('zoning', {}).get('initial_stock'):
+            return False
+        ready = j.get('dock_order', {})
+        steps = j.get('dock_steps', ())
+        moves = j.get('stock_moves', ())
+        if (
+            j['leg'] != 0 or not steps or not states or 5 not in states
+            or len(moves) != 1 or not moves[0][2]
+            or j['spec'].get('robot') or j.get('original_spec',{}).get('robot')
+            or j.get('custody') or j.get('cargo_tag') or j.get('completed_legs')
+            or j.get('approach_receipt') or j.get('waiting_for')
+            or j.get('change') or j.get('cut') or j.get('cancel') or j.get('interruption')
+            or j.get('exchange') or j.get('cycle_pallet') or j.get('bay_pair') or j.get('rotation_id')
+            or j.get('from_clearance') or j.get('next_job') or j.get('dependency')
+            or j.get('blocked_send') or j.get('missing')
+            or steps[0]['stage'] != 'approach' or steps[0].get('motion') not in ('approach','staging')
+            or any(m.get('operation') or m.get('recognize') for m in j['segments'])
+            or len(j['segments']) != len(states)
+            or ready.get('phases') != ['pickup','dropoff','exit']
+            or ready.get('goals') != [j['spec']['pickup'], j['spec']['target'], j['spec']['exit']]
+            or moves[0][:2] != ready['goals'][:2]
+        ):
+            return False
+        pos=states.index(5)
+        return states==[4]*pos+[5]+[6]*(len(states)-pos-1)
+
+    def retire_approach(self, j, u, p, states, parked):
+        """Do not infer pallet ownership from an empty route or a single fork reading."""
+        pending = j['segments'][states.index(5)]
+        src, dest, tag = j['stock_moves'][0]
+        require(
+            parked == pending['source_id'] and self.workshop_role(parked) in ('home','wait','stop','gate')
+            and self.workshop_match(u.name,parked)
+            and j['map_id'] == self.mid and j['vehicle'] == u.name,
+            '未确认取货前停在已授权的同色安全位置',
+        )
+        self.check_intent(j,0,j['segments'])
+        self.verify_map(u,p)
+        self.verify_roads(u)
+        inventory = self.workshop_stock()
+        require(inventory.get(src)==tag and dest not in inventory, '原托盘或目标站库存已变，保留取货前授权')
+        full = self.bin_state(u,src,True)
+        vacant = self.bin_state(u,dest,False)
+        recent = u.observe()
+        require(
+            recent['current_station']==parked and self.at(recent,parked) and self.at(u.wire.call(1004),parked)
+            and load_matches(recent.get('fork')) and load_matches(u.wire.call(1028))
+            and tag_matches(u.wire.call(1015).get('rfids'),[])
+            and self.read_segments(u,j,recent)==states,
+            '原车队列、标签、定位或货态发生变化，不可转移',
+        )
+        u.guard(loaded=False)
+        proof = dict(source=src,target=dest,tag=tag,source_bin=full,target_bin=vacant,
+                     failed=pending['task_id'],map_id=self.mid,verified_ns=time.perf_counter_ns())
+        # Keep the initial wire/accounting evidence. Re-expand the business
+        # goals only after retiring every old segment, with the new vehicle.
+        j.update(j.pop('dock_order'))
+        for key in ('dock_steps','approach_stop','approach_receipt','rearmost','reserve_soc',
+                    'conflict'):
+            j.pop(key,None)
+        return proof
+
     def bin_state(self, u, station, filled):
         seq = time.perf_counter_ns() // 1000
         binding = u.wire.call(1310, {'stations': [station]}).get('stations')
