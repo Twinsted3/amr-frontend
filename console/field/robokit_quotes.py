@@ -288,7 +288,83 @@ class FinishQuotes:
         proposal['duration_s'] = {k: round(v, 3) for k, v in result.items()}
         return sum(result.values())
 
-    def price_quote(self, j, legs, metrics, proposal, *, delay=0.0, remaining=0.0):
+    def work_backlog(self, job, areas, at_ns):
+        """Price the remaining workload on shared routes, without creating a reservation.
+
+        Use only already assigned vehicles and the time of this comparison.
+        Earlier congestion estimates never become service time on a later bid.
+        """
+        if (
+            not self.lab
+            or not self.cfg.get('zoning')
+            or job['kind'] != 'transport'
+            or not job.get('dock_heights')
+            or self.policy['mode'] != 'adaptive'
+            or job.get('exchange')
+            or job.get('rotation_id')
+        ):
+            return
+        from field.robokit_sections import CandidateAreas
+
+        masks, prices = {}, {}
+        zones = self.cfg['zoning']['stations']
+        own = zones[job['spec']['pickup']][0]
+        for name, active in self.pending_release.items():
+            if (
+                active.get('kind') != 'transport'
+                or not active.get('grant')
+                or active.get('vehicle') != name
+                or active.get('map_id') != self.mid
+                or active.get('state') not in ('executing', 'awaiting_road', 'sending', 'checking')
+                or active.get('exchange')
+                or active.get('rotation_id')
+                or active.get('dependency')
+                or active.get('change')
+                or active.get('cancel')
+                or not active.get('dock_steps')
+                or active['id'] == job['id']
+            ):
+                continue
+            quote = (active.get('selection') or {}).get('chosen', {})
+            travel = quote.get('cost_s', {}).get('travel', 0.0)
+            if not travel or quote.get('robot') != name:
+                continue
+            elapsed_from = active.get('commit_ns')
+            staged = active.get('approach_stop')
+            if staged:
+                travel -= quote.get('approach_s', 0.0)
+                elapsed_from = active.get('approach_receipt', {}).get('released_ns')
+            # A truck still on its way to the gate has not worked down
+            # its production route. The approaches can proceed in parallel.
+            if elapsed_from:
+                travel -= max(0, at_ns - elapsed_from) / 1e9
+            mask = self.work_exits.get(name) if staged and not active['leg'] else areas.get(name)
+            if not mask or travel <= 0.0:
+                continue
+            masks[name] = mask
+            prices[name] = (active['id'], travel, zones[active['spec']['pickup']][0] == own)
+        if len(masks) >= 2:
+            return CandidateAreas(masks), prices
+
+    def queue_cost(self, backlog, name, legs):
+        if not backlog:
+            return
+        index, prices = backlog
+        roads = self.roads()
+        hits = index.blocked(name, (roads.cells(a, b) for leg in legs for a, b in leg))
+        if len(hits) < 2:
+            return
+        same, serial = 0.0, 0.0
+        orders = []
+        for k in hits:
+            order, remaining, related = prices[k]
+            if related:
+                same += remaining
+            serial += remaining
+            orders.append(order)
+        return dict(orders=orders, same_zone_s=round(same, 4), serial_s=round(serial, 4))
+
+    def price_quote(self, j, legs, metrics, proposal, *, delay=0.0, remaining=0.0, backlog=None):
         eta = self.detailed_duration(j, legs, metrics, proposal, remaining)
         if eta is None:
             eta = self.estimated_seconds(j, legs, metrics)
@@ -300,6 +376,24 @@ class FinishQuotes:
         if overlap:
             proposal['overlap_s'] = round(overlap, 4)
         wait = max(detail['congestion'], delay - overlap, remaining)
+        if backlog:
+            # Compare two assumptions about the crossing roads: the other
+            # zone can overlap, or its intersecting work must be done serially.
+            # Take the centre of those estimates. Never add a second copy
+            # of the physical wait or of the drive to the garage stop.
+            prep = proposal.get('approach_s', 0.0)
+            local = max(wait, backlog['same_zone_s'] - prep)
+            serial = max(wait, backlog['serial_s'] - prep)
+            proposal['backlog'] = dict(
+                backlog,
+                direct_s=round(eta + wait, 4),
+                local_wait_s=round(local, 4),
+                serial_wait_s=round(serial, 4),
+            )
+            if serial > wait:
+                overlap = max(overlap, min(prep, backlog['serial_s']))
+                proposal['overlap_s'] = round(overlap, 4)
+                wait = (local + serial) / 2
         score = (
             eta * self.weights['travel']
             + wait * self.weights['congestion']
@@ -319,7 +413,9 @@ class FinishQuotes:
         # prefer less empty travel and then retain more battery.
         return (round(score, 3), proposal['empty_m'], -proposal['predicted_soc'], proposal['robot'])
 
-    def after_clearance_bid(self, estimates, job, name, start, legs, distance, metrics, soc, blockers, at_ns):
+    def after_clearance_bid(
+        self, estimates, job, name, start, legs, distance, metrics, soc, blockers, at_ns, backlog=None
+    ):
         """Compare a real short route after clearance to an immediate long garage approach.
 
         This is an estimate only. Never count the blocked car as eligible or change
@@ -349,7 +445,9 @@ class FinishQuotes:
         if delay <= 0:
             return
         candidate = self.bid(job, name, distance, metrics, soc, True)
-        self.price_quote(job, legs, metrics, candidate, delay=delay)
+        self.price_quote(
+            job, legs, metrics, candidate, delay=delay, backlog=self.queue_cost(backlog, name, legs)
+        )
         candidate.update(blockers=tuple(blockers), available_after_s=round(delay, 3))
         estimates.append(candidate)
 
@@ -423,7 +521,7 @@ class FinishQuotes:
                 continue
             grant = active.get('selection', {}).get('chosen', {})
             dt = max(0, now - active.get('commit_ns', 0)) / 1e9
-            eta = grant.get('finish_s', 0) - dt
+            eta = grant.get('backlog',{}).get('direct_s',grant.get('finish_s', 0)) - dt
             receipt = active.get('approach_receipt')
             if receipt and 'approach_s' in grant and 'travel' in grant.get('cost_s', {}):
                 moving = max(0, grant['cost_s']['travel'] - grant['approach_s'])

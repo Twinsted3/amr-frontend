@@ -47,6 +47,70 @@ class WorkshopStrategy(unittest.TestCase):
         self.assertFalse(control_in_time(t0, None, border))
         self.assertFalse(control_in_time(t0, border, t0 - 1))
 
+    def test_queue_estimate_uses_live_intersecting_work_once_and_preserves_permits(self):
+        import copy
+        from types import SimpleNamespace
+        from field.robokit_quotes import FinishQuotes
+
+        s = FinishQuotes()
+        s.mid, s.lab = 2, True
+        s.policy = {'mode': 'adaptive'}
+        s.weights = dict(travel=1.0, congestion=1.0, energy=1.0)
+        s.cfg = {'zoning': {'stations': {'P': ('B', 'work'), 'Q': ('Y', 'work'), 'O': ('G', 'work')}}}
+        s.roads = lambda: SimpleNamespace(cells=lambda a, b: frozenset({a, b}))
+        s.detailed_duration = lambda *args: 90.0
+
+        def order(name, fork, leg, travel, entry, release):
+            return dict(
+                id='job-' + name,
+                vehicle=name,
+                grant='permit-' + name,
+                kind='transport',
+                map_id=2,
+                state='executing' if leg else 'awaiting_road',
+                leg=leg,
+                dock_steps=[1],
+                spec={'pickup': fork},
+                approach_stop='stop',
+                approach_receipt=dict(released_ns=release),
+                selection=dict(
+                    chosen=dict(
+                        robot=name,
+                        cost_s={'travel': travel, 'congestion': 450.0},
+                        finish_s=travel + 450.0,
+                        approach_s=entry,
+                    )
+                ),
+            )
+
+        one = order('V1', 'P', 1, 140.0, 20.0, 80 * 10**9)
+        two = order('V2', 'Q', 0, 100.0, 10.0, None)
+        other = order('V3', 'O', 0, 1000.0, 30.0, None)
+        s.pending_release = {j['vehicle']: j for j in [one, two, other]}
+        s.work_exits = {'V2': {4, 5}, 'V3': {50}}
+        areas = {'V1': {1, 2}, 'V2': {6}, 'V3': {30}}
+        inputs = copy.deepcopy((s.pending_release, s.work_exits, areas))
+        job = dict(kind='transport', id='test', dock_heights=[0.1, 0.3], spec={'pickup': 'P'})
+        backlog = s.work_backlog(job, areas, 100 * 10**9)
+        self.assertIsNone(s.queue_cost(backlog, 'V4', [[(1, 6)]]))
+        self.assertIsNone(s.queue_cost(backlog, 'V1', [[(1, 4)]]))
+        traffic = s.queue_cost(backlog, 'V4', [[(1, 4), (4, 5)]])
+        self.assertEqual(traffic, dict(orders=['job-V1', 'job-V2'], same_zone_s=100.0, serial_s=190.0))
+        self.assertEqual(inputs, (s.pending_release, s.work_exits, areas))
+        bid = dict(cost_s={'congestion': 15.0, 'energy': 0.0}, approach_s=10.0)
+        s.price_quote(job, [], None, bid, delay=100.0, backlog=traffic)
+        self.assertEqual(bid['finish_s'], 225.0)
+        self.assertEqual(bid['backlog']['direct_s'], 180.0)
+        self.assertEqual(bid['cost_s']['congestion'], 135.0)
+        # A measured later release cannot be shortened by the average.
+        bid = dict(cost_s={'congestion': 15.0, 'energy': 0.0}, approach_s=10.0)
+        s.price_quote(job, [], None, bid, delay=260.0, backlog=traffic)
+        self.assertEqual(bid['finish_s'], 340.0)
+        one['map_id'] = 5
+        self.assertIsNone(s.queue_cost(s.work_backlog(job, areas, 100 * 10**9), 'V4', [[(1, 4)]]))
+        s.lab = False
+        self.assertIsNone(s.work_backlog(job, areas, 100 * 10**9))
+
     def test_minimax_then_sum(self):
         # Greedy would pick A for order 1 and delay order 2 by 40 seconds.
         rows = {1: {'A': 6.67, 'B': 20}, 2: {'A': 8, 'B': 60}}

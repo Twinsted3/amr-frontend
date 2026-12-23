@@ -2220,6 +2220,7 @@ class RoboKitFleet(
             # The same moving obstacle has one release time throughout this
             # comparison. A later iteration must not win on CPU time alone.
             quotation_ns = time.perf_counter_ns()
+            backlog = self.work_backlog(j, areas, quotation_ns) if checks else None
             estimates, delayed = [], {}
             best_key = None
             for name in self.candidate_order(j,idle,selected):
@@ -2331,7 +2332,7 @@ class RoboKitFleet(
                     if not replacement or p['battery_level'] < metrics[2] + 0.2:
                         if not replacement and checks and not material:
                             self.after_clearance_bid(estimates,planned,name,start,legs,distance,metrics,
-                                                     p['battery_level'],blockers,quotation_ns)
+                                                     p['battery_level'],blockers,quotation_ns,backlog)
                         reason = ('等待清场 ' + ','.join(blockers) if blockers else '实物未清场且无独立车库停点')
                         occupied_by.update(blockers)
                         refusals[reason] += 1
@@ -2349,7 +2350,8 @@ class RoboKitFleet(
                     if material:
                         pending_cars.add(material['vehicle'])
                     delay = self.conflict_delay(pending_cars, at_ns=quotation_ns) if planned.get('approach_stop') else 0.
-                    self.price_quote(planned, legs, metrics, proposal, delay=delay)
+                    pressure = self.queue_cost(backlog,name,legs[1:]) if planned.get('approach_stop') else None
+                    self.price_quote(planned, legs, metrics, proposal, delay=delay, backlog=pressure)
                 if planned.get('approach_stop'):
                     delayed[name] = proposal, blockers
                 cost = proposal['score']
