@@ -296,6 +296,24 @@ class WorkshopStrategy(unittest.TestCase):
             self.assertFalse(release_for_obstruction(risk, case, dict(first, **{k: v}), sent), k)
         self.assertFalse(release_for_obstruction(risk, dict(case, map_id=1), first, sent))
 
+    def test_quote_only_overlaps_the_garage_advance_with_residual_shared_wait(self):
+        from field.robokit_quotes import FinishQuotes
+
+        s = FinishQuotes()
+        s.weights = dict(travel=1.0, congestion=1.0, energy=1.0)
+        s.detailed_duration = lambda *args: 100.0
+        for serial, available, expected in ((60, 0, 150), (70, 5, 150), (120, 12, 168)):
+            bid = dict(approach_s=10, garage_advance_s=12, cost_s=dict(congestion=0, energy=0))
+            s.price_quote({}, [], (), bid, delay=60, backlog=dict(same_zone_s=60, serial_s=serial))
+            self.assertEqual(bid['finish_s'], expected)
+            self.assertEqual(bid.get('garage_overlap_s', 0), available)
+            self.assertEqual(bid['overlap_s'], 10 + available)
+        # A real wait must remain when it already dominates the whole estimate.
+        bid = dict(approach_s=10, garage_advance_s=12, cost_s=dict(congestion=140, energy=0))
+        s.price_quote({}, [], (), bid, delay=60, backlog=dict(same_zone_s=60, serial_s=120))
+        self.assertNotIn('garage_overlap_s', bid)
+        self.assertEqual(bid['score'], 240)
+
     def test_queue_estimate_uses_live_intersecting_work_once_and_preserves_permits(self):
         import copy
         from types import SimpleNamespace

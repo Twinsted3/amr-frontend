@@ -233,6 +233,18 @@ class FinishQuotes:
         steps = j.get('dock_steps', [])
         if j['kind'] == 'transport' and len(steps) != len(legs):
             return None
+        advance = 0
+        stage = j.get('material_stage') or {}
+        if (
+            stage.get('forecast', {}).get('joint_exit') and not j.get('garage_pass')
+            and len(legs) > 1 and steps and steps[0].get('motion') == 'staging'
+        ):
+            advance = self.garage_prefix(legs[1])
+            if advance:
+                # A forecast changes only the cost of this offer. Keep the
+                # original permitted route and estimate a second stop locally.
+                legs = [legs[0], legs[1][:advance], legs[1][advance:], *legs[2:]]
+                steps = [steps[0], steps[0], *steps[1:]]
         first = legs[0][0][0]
         pose = zone.get('headings', {}).get(first)
         yaw = pose[0] if pose and not pose[1] else None
@@ -276,6 +288,9 @@ class FinishQuotes:
             result['settle'] += 0.22
             if i == 0 and j.get('approach_stop') == goal and step.get('motion') == 'staging':
                 proposal['approach_s'] = round(sum(result.values()), 4)
+            if advance and i == 1 and 'approach_s' in proposal:
+                proposal['garage_advance_s'] = round(sum(result.values()) - proposal['approach_s'], 4)
+                proposal['garage_advance_to'] = goal
             if i + 2 == len(legs) and step.get('stage') == 'exit' and step.get('motion') == 'egress':
                 proposal['unloaded_clear_s'] = round(sum(result.values()), 4)
             if step.get('stage') in ('pickup', 'dropoff'):
@@ -394,6 +409,14 @@ class FinishQuotes:
                 overlap = max(overlap, min(prep, backlog['serial_s']))
                 proposal['overlap_s'] = round(overlap, 4)
                 wait = (local + serial) / 2
+                # Only the residual shared-aisle wait AFTER delivery can
+                # absorb this move. Never subtract a handling or energy cost.
+                extra = min(proposal.get('garage_advance_s', 0.0), max(0.0, wait - local))
+                if extra:
+                    wait -= extra
+                    overlap += extra
+                    proposal['garage_overlap_s'] = round(extra, 4)
+                    proposal['overlap_s'] = round(overlap, 4)
         score = (
             eta * self.weights['travel']
             + wait * self.weights['congestion']

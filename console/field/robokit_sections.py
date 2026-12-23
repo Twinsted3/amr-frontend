@@ -309,6 +309,16 @@ class ApproachGrants:
                 '入口停点或原段终态未确认',
             )
 
+    def garage_prefix(self, path):
+        """Return the last reachable garage stop before the first production edge."""
+        limit = 0
+        for i, (_, end) in enumerate(path[:-1], 1):
+            if self.workshop_role(end) not in ('stop', 'gate') and end != 'YOUT':
+                break
+            if end in WORK_APPROACH:
+                limit = i
+        return limit
+
     def advance_after_delivery(self, j, u, areas, release):
         """Use at most one extra garage permit while the main aisle is still blocked."""
         stage = j.get('material_stage') or {}
@@ -327,12 +337,7 @@ class ApproachGrants:
         path = j['legs'][1]
         # Never cross the first production edge. A later permit still needs
         # the final position check and both independent bin observations.
-        limit = 0
-        for i, (_, end) in enumerate(path[:-1], 1):
-            if self.workshop_role(end) not in ('stop', 'gate') and end != 'YOUT':
-                break
-            if end in WORK_APPROACH:
-                limit = i
+        limit = self.garage_prefix(path)
         if not limit:
             return False
         name = u.name
