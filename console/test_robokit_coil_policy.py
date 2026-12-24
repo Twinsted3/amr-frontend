@@ -159,6 +159,14 @@ class WorkshopStrategy(unittest.TestCase):
         for change in (dict(fork_kg=8), dict(count=2), dict(ns=49), dict(active='x'), dict(grant='stale')):
             self.assertEqual(check(dict(proof, **change), times), (0, 1))
         self.assertEqual(check(proof, {'x': 20, 'z': 90}), (0, 1))
+        earlier = dict(run='one', vehicle='V1', map_id=2, grant='g', ns=51, states=[4,4,2], push='earlier')
+        self.assertEqual(check(dict(proof,rechecked_from=earlier), times), (1, 0))
+        for edit in (
+            dict(vehicle='V2'), dict(grant='stale'), dict(map_id=1), dict(run=''),
+            dict(push='now'), dict(ns=49), dict(ns=55), dict(states=[4,2,1]),
+        ):
+            changed = dict(proof, rechecked_from=dict(earlier, **edit))
+            self.assertEqual(check(changed, times), (0, 1))
         case['kind'] = 'rotation'
         self.assertEqual(check(proof, times), (0, 1))
 

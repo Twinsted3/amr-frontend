@@ -1492,8 +1492,10 @@ class RoboKitFleet(
             return
         # Push is the hot path. Query before changes, terminal release and after any disconnect.
         current = statuses(p)
+        retry_return = bool(j.get('vacancy_probe')) and self.vacancy_probe_due(j, p)
         if (
             j['state'] == 'executing'
+            and not retry_return
             and not self.dock_timeout(j)
             and not j.get('cancel')
             and [current.get(s['task_id']) for s in j['segments']] == j['progress']
@@ -1511,9 +1513,14 @@ class RoboKitFleet(
                     'paused' if 3 in states and stationary(p) else 'checking' if 3 in states else 'executing'
                 )
             )
-            if state != j['state'] or states != j['progress']:
-                if state=='executing':
-                    self.retire_driven(j,u,p,states)
+            if state != j['state'] or states != j['progress'] or retry_return:
+                if state == 'executing':
+                    if j.get('yield_order'):
+                        self.update_return_tail(j, u, p, states, retry_return)
+                    else:
+                        self.retire_driven(j, u, p, states)
+                else:
+                    j.pop('vacancy_probe', None)
                 self.save(j, state, progress=states)
             return
         require(stationary(p) and stationary(u.wire.call(1005)), '等待停车反馈')

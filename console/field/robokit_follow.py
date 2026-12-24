@@ -84,6 +84,49 @@ class Following:
             and sent.get('reply_ns')
         )
 
+    def vacancy_probe_due(self, j, p):
+        """A hint to collect fresh evidence, never evidence of clearance by itself."""
+        hint = j.get('vacancy_probe')
+        if not hint or j['state'] != 'executing' or not p.get('create_on'):
+            return False
+        return (
+            hint.get('run') == self.run_id
+            and hint.get('grant') == j.get('grant')
+            and hint.get('vehicle') == j.get('vehicle')
+            and hint.get('map_id') == self.mid == j['map_id']
+            and hint.get('push') != p['create_on']
+            and hint.get('states') == j['progress']
+            and self.single_return(j)
+        )
+
+    def update_return_tail(self, j, u, p, states, retry):
+        hint = j.pop('vacancy_probe', None)
+        if j['state'] == 'unknown':
+            # Never retire from an unknown grant. After the first matched
+            # queue report has been persisted as executing, require a new
+            # push and a second complete pair of 1110 reads on that grant.
+            case = getattr(self, 'cases', {}).get(j.get('yield_order'), {})
+            if (
+                self.lab and self.cfg.get('zoning') and case.get('kind') == 'idle_release'
+                and 2 in states and states.index(2) - 1 > j.get('rearmost', {}).get('count', 0)
+                and p.get('create_on') and load_matches(p.get('fork'))
+            ):
+                j['vacancy_probe'] = dict(
+                    run=self.run_id, grant=j['grant'], vehicle=u.name, map_id=self.mid,
+                    push=p['create_on'], states=list(states), ns=time.perf_counter_ns(),
+                )
+            return
+        repeated = retry and states == j['progress']
+        if repeated:
+            require(self.single_return(j) and u.owned(u.wire.call(1060)), '回库复核时控制权不符')
+            self.verify_active(u)
+            require(load_matches(p.get('fork')) and load_matches(u.wire.call(1028)), '回库复核时空载不符')
+        previous = j.get('rearmost')
+        self.retire_driven(j, u, p, states)
+        if repeated and j.get('rearmost') is not previous:
+            j['rearmost']['rechecked_from'] = hint
+            j['road_releases'][-1]['rechecked_from'] = hint
+
     def retire_driven(self, j, u, p, states):
         if (
             not self.cfg.get('zoning')

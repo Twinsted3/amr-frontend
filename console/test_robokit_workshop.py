@@ -1975,9 +1975,7 @@ class WorkshopTests(unittest.TestCase):
                     self.assertNotIn('lifting', events)
                     self.assertEqual(u.fork['fork_pressure_actual'], 0)
 
-    def test_a_single_empty_vacancy_retires_only_the_confirmed_prefix(self):
-        import copy
-        from types import SimpleNamespace
+    def single_empty_return(self):
         from common.maps import parse_map
         from field.robokit_fleet import RoboKitFleet
 
@@ -2033,6 +2031,96 @@ class WorkshopTests(unittest.TestCase):
         pose = dict(
             x=x, y=y, angle=0.0, confidence=1.0, create_on='push', fork=dict(fork_pressure_actual=0.0)
         )
+        return s, job, case, entire, state, pose
+
+    def confirmed_departure(self):
+        from types import SimpleNamespace
+
+        s, job, case, entire, state, p = self.single_empty_return()
+        s.run_id = 'run-a'
+        s.stops = {}
+        s.verify_map = lambda *_: None
+        s.dock_timeout = lambda _: False
+        s.save = lambda j, phase, **fields: j.update(state=phase, **fields)
+        seen = []
+        s.verify_active = lambda unit: seen.append('map')
+        p.update(current_lock='mine', task_status_list=[
+            dict(task_id=v['task_id'], status=k) for v, k in zip(job['segments'], state)
+        ])
+        def query(op, *_):
+            seen.append(op)
+            return {1110:p, 1060:'mine', 1028:p['fork'], 1004:p}[op]
+        unit = SimpleNamespace(name='V21', observe=lambda: p, owned=lambda lock: lock=='mine',
+                               wire=SimpleNamespace(call=query))
+        job['state'] = 'unknown'
+        s.reconcile(job, unit)
+        self.assertEqual(job['state'], 'executing')
+        self.assertEqual(job['progress'], state)
+        self.assertEqual(seen, [1110, 1110])
+        self.assertNotIn('rearmost',job)
+        self.assertEqual(s.roads().held(job), entire)
+        return s, job, case, unit, state, p, seen
+
+    def test_recovered_single_return_needs_fresh_push_and_second_query_pair(self):
+        s, job, _, unit, state, p, seen = self.confirmed_departure()
+        self.assertIn('vacancy_probe', job)
+        s.reconcile(job, unit)
+        self.assertEqual(seen, [1110, 1110])
+        self.assertNotIn('rearmost', job)
+        p.update(create_on='new-push')
+        s.reconcile(job, unit)
+        self.assertEqual(seen, [1110, 1110, 1110, 1110, 1060, 'map', 1028, 1004])
+        proof, = job['road_releases']
+        self.assertEqual(proof['rechecked_from']['states'], state)
+        self.assertEqual(proof['rechecked_from']['push'],'push')
+        self.assertEqual((proof['push'],proof['count'],proof['buffer']),('new-push',3,'3'))
+        self.assertNotIn('vacancy_probe',job)
+        self.assertEqual(s.roads().held(job), s.route_area([job['legs'][0][3:]]))
+        p.update(create_on='later')
+        s.reconcile(job, unit)
+        self.assertEqual(len(seen), 8)
+        self.assertEqual(len(job['road_releases']), 1)
+
+    def test_recheck_never_reuses_old_authority_or_shrinks_an_unverified_tail(self):
+        import copy
+        s, job, case, unit, state, p, seen = self.confirmed_departure()
+        p.update(create_on='new-push')
+        for key,value in [('grant','wrong'),('vehicle','V20'),('run','expired'),('map_id',1),('states',[])]:
+            invalid = copy.deepcopy(job)
+            invalid['vacancy_probe'][key] = value
+            self.assertFalse(s.vacancy_probe_due(invalid,p))
+        for extra in [dict(cancel=True),dict(next_job='next'),dict(state='unknown'),dict(cut={'index':1})]:
+            self.assertFalse(s.vacancy_probe_due(dict(job,**extra),p))
+        for extra in [dict(kind='split_cycle'),dict(phase='protected'),dict(members=['V21','V20'])]:
+            s.cases['turn'] = dict(case,**extra)
+            self.assertFalse(s.vacancy_probe_due(job,p))
+        s.cases['turn'] = case
+        query = unit.wire.call
+        for code, bad in [(1060,'peer'),(1028,dict(fork_pressure_actual=250.))]:
+            invalid = copy.deepcopy(job)
+            unit.wire.call = lambda op,*a: bad if op==code else query(op,*a)
+            with self.assertRaises(ValueError):
+                s.reconcile(invalid,unit)
+            self.assertNotIn('rearmost',invalid)
+        for wrong in [dict(p,confidence=.1),dict(p,x=p['x']+.41)]:
+            invalid = copy.deepcopy(job)
+            unit.wire.call = lambda op,*a: wrong if op==1004 else query(op,*a)
+            s.reconcile(invalid,unit)
+            self.assertNotIn('rearmost',invalid)
+            self.assertNotIn('vacancy_probe',invalid)
+        mismatch = copy.deepcopy(p)
+        mismatch['task_status_list'][0]['status'] = 1
+        unit.wire.call = lambda op,*a: mismatch if op==1110 and a else query(op,*a)
+        with self.assertRaises(ValueError):
+            s.reconcile(job,unit)
+        self.assertNotIn('rearmost',job)
+
+    def test_a_single_empty_vacancy_retires_only_the_confirmed_prefix(self):
+        import copy
+        from types import SimpleNamespace
+
+        s, job, case, entire, state, pose = self.single_empty_return()
+        edges, parts, x, y = job['legs'][0], job['segments'], pose['x'], pose['y']
         u = SimpleNamespace(name='V21', wire=SimpleNamespace(call=lambda api: pose))
         for bad in (
             dict(state='unknown'),

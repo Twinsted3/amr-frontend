@@ -130,6 +130,19 @@ def return_clearance(raw, jobs, terminal, issues):
             ):
                 issues.append([key, n, '腾位提前释放缺少同车、空载、连续终态或缓冲段完成证据'])
                 continue
+            if 'rechecked_from' in proof:
+                hint = proof['rechecked_from']
+                active = ids.index(proof['active'])
+                if not (
+                    isinstance(hint, dict) and hint.get('run')
+                    and hint.get('grant') == proof['grant'] and hint.get('map_id') == proof['map_id']
+                    and hint.get('vehicle') == owner and hint.get('push') and hint['push'] != proof['push']
+                    and hint.get('states') == [4] * active + [2] + [1] * (len(ids) - active - 1)
+                    and type(hint.get('ns')) is int and wire['ack'] <= hint['ns'] < proof['ns']
+                    and all(terminal.get(step) and terminal[step] <= hint['ns'] for step in ids[:active])
+                ):
+                    issues.append([key, n, '回库状态恢复未核实同车同段、重新推送和先后次序'])
+                    continue
             previous = n
             observations.append(
                 dict(
