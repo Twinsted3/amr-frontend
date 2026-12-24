@@ -318,6 +318,94 @@ class WaitingWireTests(WireRig):
         saved.history['undocked'] = 4
         self.assertTrue(saved.business.permit(moves, saved))
 
+    def test_low_busy_order_needs_real_predecessor_charge_and_exit_even_on_restart(self):
+        self.lock()
+        order = dict(self.order, condition='previous_charge')
+        self.peer.soc = .215
+        with self.peer.lock:
+            self.peer.history['prior'] = 2
+        for bad in (dict(order, pinned=False), dict(order, anchor=None), dict(order, anchor='unknown'),
+                    dict(order, soc=.91), dict(order, predecessor=None)):
+            with self.assertRaises(Rejected):
+                self.submit(bad)
+        self.submit(order)
+        ticket = self.send(1900)[RECEIPT]
+        saved = self.restart()
+        self.assertEqual(saved.business.status(), ticket)
+        moves = self.moves(ticket['task_id'])['move_task_list']
+        saved.soc = .94
+        # A healthy battery report by itself never satisfies a promised charge.
+        with self.assertRaises(ValueError):
+            saved.business.permit(moves, saved)
+        saved.history['prior'] = 4
+        with self.assertRaises(ValueError):
+            saved.business.permit(moves, saved)
+        saved.business.power(True, .21, 'plug')
+        saved.business.power(False, .90)
+        with self.assertRaises(ValueError):
+            saved.business.permit(moves, saved)
+        saved.history['plug'] = 4
+        with self.assertRaises(ValueError):
+            saved.business.permit(moves, saved)
+        saved.finished = 'returned'
+        saved.commands['returned'] = dict(id='BA')
+        saved.history['returned'] = 4
+        for field, value in (('prior', 6), ('plug', 6), ('returned', 3)):
+            saved.history[field] = value
+            with self.assertRaises(ValueError):
+                saved.business.permit(moves, saved)
+            saved.history[field] = 4
+        self.assertTrue(saved.business.permit(moves, saved))
+        self.assertFalse(saved.queue)
+
+    def test_charge_after_an_accepted_busy_order_cannot_reuse_an_old_charge_or_foreign_grant(self):
+        service = OnboardOrders()
+        service.mid, service.tokens = 2, {'V1': self.order['map']}
+        service.save = lambda *args: None
+        order = dict(self.order, condition='previous_charge')
+        first = dict(id='first', kind='move', state='succeeded', complete_ns=7, vehicle='V1',
+                     map_id=2, grant='work', goals=['BX'])
+        power = dict(id='power', kind='charge', vehicle='V1', map_id=2, grant='fuel', received_ns=8,
+                     energy=dict(reason='forecast'), state='executing', start='BX', goals=['BC', 'BA'],
+                     wire_sends=[dict(grant='fuel', vehicle='V1', task_id='plug', reply_ns=9)])
+        ticket = dict(order=order, predecessor_grant='work', receipt=dict(task_id='actual'), received_ns=6,
+                      session='live')
+        j = dict(onboard=ticket, id='next', kind='move', vehicle='V1', priority=0, spec=dict(target='BB'),
+                 map_id=2, leg=0, grant='fresh')
+        service.run_id = 'live'
+        with patch.object(service, 'business_parent', return_value=first):
+            self.assertTrue(service.needs_charge_after_work(j, 'V1', 'BX'))
+            self.assertFalse(service.needs_charge_after_work(j, 'V1', 'BB'))
+            self.assertFalse(service.needs_charge_after_work(j, 'V2', 'BX'))
+        for change in (dict(state='cancelled'), dict(grant='other'), dict(map_id=1)):
+            with patch.object(service, 'business_parent', return_value=dict(first, **change)):
+                self.assertFalse(service.needs_charge_after_work(j, 'V1', 'BX'))
+        for change in (dict(received_ns=5), dict(map_id=1), dict(vehicle='V2'), dict(goals=['BC', 'BX']),
+                       dict(start='BA'), dict(energy=None), dict(wire_sends=[]), dict(grant='work')):
+            self.assertIsNone(service.link_charge(j, {'V1': dict(power, **change)}, first))
+            self.assertNotIn('charging_parent', ticket)
+        self.assertEqual(service.charge_after_work(j, first, {'V1': power}, {'power': power}), 'waiting')
+        self.assertEqual((ticket['predecessor_grant'], ticket['charge_grant']), ('work', 'fuel'))
+        for change in (dict(state='cancelled'), dict(grant='different'), dict(vehicle='V2')):
+            self.assertEqual(service.charge_after_work(j, first, {}, {'power': dict(power, **change)}), 'retired')
+        power.update(state='succeeded', power_rise_ns=12, power_off_ns=18, charge_exit_ns=19,
+                     complete_ns=20, charged_soc=.91)
+        segments = self.moves('unassigned')['move_task_list']
+        parent = {'first': first, 'power': power}
+        service.business_parent = parent.__getitem__
+        for change in (dict(power_rise_ns=None), dict(power_off_ns=None), dict(charge_exit_ns=17),
+                       dict(charged_soc=.89), dict(state='cancelled'), dict(grant='other'), dict(start='BZ')):
+            parent['power'] = dict(power, **change)
+            with self.assertRaises(ValueError):
+                service.bind_business_motion(j, segments)
+            self.assertNotIn('grant', ticket)
+            self.assertEqual(segments[0]['task_id'], 'unassigned')
+        parent['power'] = power
+        service.bind_business_motion(j, segments)
+        self.assertEqual(segments[0]['task_id'], 'actual')
+        self.assertEqual((ticket['completed_prior_ns'], ticket['completed_charge_ns']), (7, 20))
+        self.assertEqual(ticket['grant'], 'fresh')
+
     def test_confirmed_low_battery_cannot_start_before_complete_charge_and_departure(self):
         self.lock()
         self.peer.soc = .19

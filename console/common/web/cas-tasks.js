@@ -280,7 +280,8 @@
     }
     if (row.onboard?.withdrawing) return ['pending','核对撤回'];
     if (row.state==='queued' && row.onboard) return row.accepted_by
-      ? ['running',row.onboard.order.condition==='charge'?'已接单 · 等补能':'已接单 · 等放行']
+      ? ['running',row.onboard.order.condition==='previous_charge'?'已接单 · 等前单和补能':
+        row.onboard.order.condition==='charge'?'已接单 · 等补能':'已接单 · 等放行']
       : ['issue','回证待核'];
     if (row.state==='awaiting_road' && row.bay_stop) return ['running','等待驶离'];
     if (row.material_stage && !row.material_stage.release) {
@@ -661,7 +662,8 @@
     }
     if(row.onboard?.receipt)labels.push(
       ['车端接单',row.onboard.order.vehicle+' · '+row.onboard.receipt.task_id],
-      ['依赖任务',row.onboard.order.predecessor||row.onboard.charging_parent||'等待可用充电位'],['运动许可',row.onboard.grant||'尚未发出']);
+      ['依赖任务',[row.onboard.order.predecessor,row.onboard.charging_parent].filter(Boolean).join(' → ')||'等待可用充电位'],
+      ['运动许可',row.onboard.grant||'尚未发出']);
     for(const old of row.prior_onboard||[])labels.push(['原车已撤回',
       old.order.vehicle+' · '+old.order.target+' · '+old.receipt.task_id+' · '+old.reason]);
     if(row.selection?.reason)labels.push(['选车依据',row.selection.reason]);

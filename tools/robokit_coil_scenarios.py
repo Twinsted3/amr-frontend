@@ -1190,6 +1190,64 @@ def plugged_out(s):
     assert not s.t.state()['traffic']['chargers'] and not s.ui.errors
 
 
+def busy_then_charge(s, hold=False):
+    """A pinned vehicle can finish its current move but must refuel before the next one."""
+    assert not s.t.state()['tasks']
+    s.import_orders('first', ['working,到站,V10,,BW01,,中,'])
+    head = s.wait('working', lambda j: j['state'] == 'executing', 15)
+    assert .20 < head['reserve_soc'] <= head['start_soc'] < .22
+    s.import_orders('second', ['second,到站,V10,,BW02,,中,'])
+    queued = s.wait('second', lambda j: j.get('onboard', {}).get('receipt') or j.get('wire_sends'), 150)
+    record(s, 'first-receipt', queued)
+    if queued.get('onboard', {}).get('order', {}).get('condition') == 'previous_charge':
+        from playwright.sync_api import expect
+
+        row = s.page.locator('tr[data-order="second"]')
+        expect(row).to_have_attribute('data-received', 'true', timeout=4500)
+        expect(row).to_contain_text('已接单 · 等前单和补能', timeout=4500)
+        expect(row).to_contain_text('V10', timeout=4500)
+    s.page.screenshot(path=s.t.folder / 'busy-low.png')
+    if hold:
+        linked = s.wait('second', lambda j: j.get('onboard', {}).get('charging_parent'), 100)
+        energy_id = linked['onboard']['charging_parent']
+        s.wait(energy_id, lambda j: j['state'] == 'charging' and j.get('power_rise_ns'), 120)
+        linked = s.job('second')
+        assert linked['onboard']['receipt'] == queued['onboard']['receipt'] and not linked.get('grant')
+        record(s, 'at-plug', linked)
+        s.page.screenshot(path=s.t.folder / 'at-plug.png')
+        return
+    finish_busy_low(s, queued)
+
+
+def resume_busy_low(s):
+    queued = json.loads((s.t.folder.parent.parent / 'run-0001/edge/at-plug.json').read_text(encoding='utf8'))
+    old = queued['onboard']
+    linked = waiting_order(s, 'second', 'V10', 'previous_charge')
+    assert old['session'] != linked['session']
+    assert all(linked[k] == old[k] for k in ('receipt', 'charging_parent', 'charge_grant', 'predecessor_grant'))
+    finish_busy_low(s, queued)
+
+
+def finish_busy_low(s, queued):
+    s.drain(['working', 'second'], 340)
+    before, after = s.job('working'), s.job('second')
+    ticket = after['onboard']
+    charge = s.job(ticket.get('charging_parent') or ticket['order']['predecessor'])
+    record(s, 'complete', [before, charge, after])
+    assert not s.ui.errors, s.ui.errors
+    assert charge['kind'] == 'charge' and charge['state'] == 'succeeded'
+    assert before['vehicle'] == charge['vehicle'] == after['vehicle'] == 'V10'
+    assert ticket['received_ns'] < before['complete_ns'] <= charge['received_ns']
+    assert ticket['order']['predecessor'] == before['id'] and ticket['order']['condition'] == 'previous_charge'
+    assert ticket['order']['pinned'] and ticket['order']['origin'] == after['start'] == 'A10'
+    assert charge['start'] == 'BW01' and charge['charged_soc'] >= .9
+    assert charge['power_rise_ns'] < charge['power_off_ns'] <= charge['charge_exit_ns'] <= charge['complete_ns']
+    assert charge['complete_ns'] <= ticket['bound_ns'] <= after['wire_sends'][0]['begin_send_ns']
+    assert ticket['receipt']['task_id'] == after['wire_sends'][0]['task_id']
+    assert queued['state'] == 'queued' and not queued.get('wire_sends') and not queued.get('grant')
+    assert not after.get('prior_onboard')
+
+
 def triple_queue(s):
     """Three delayed orders for the same working vehicle, all distinct and independently authorized."""
     assert not s.t.state()['tasks']
@@ -1249,6 +1307,9 @@ def cancel_waiting_parent(s):
 
 SCENARIOS = {
     'cancel-waiting-parent': cancel_waiting_parent,
+    'busy-low': busy_then_charge,
+    'busy-low-hold': lambda s: busy_then_charge(s, hold=True),
+    'busy-low-resume': resume_busy_low,
     'triple-queue': triple_queue,
     'plug-outage': plugged_out,
     'auto-power': automatic_energy,

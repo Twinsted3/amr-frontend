@@ -2006,10 +2006,21 @@ class RoboKitFleet(
                 queued = None
             if queued and not need:
                 need = 'forecast'
+            if not need and pinned and soc < .90 and any(
+                self.needs_charge_after_work(j, name, start) for j in pending
+            ):
+                # A pinned order accepted while busy explicitly needs a full
+                # charge. Only the idle vehicle may now be sent to the plug.
+                need = 'forecast'
             for j in pending:
                 if need or soc >= (0.6 if self.cfg.get('zoning') else 0.9):
                     break
                 if j['kind'] == 'charge' or selected_vehicle(j) not in (None, name):
+                    continue
+                ticket = pending_ticket(j)
+                if ticket and ticket['order']['condition'] == 'previous_charge':
+                    # Only the matched completion above may trigger its
+                    # forecast. Do not price an obsolete or cancelled parent.
                     continue
                 if start not in self.reachable_sources(j['goals'][0]) or start == j['goals'][0]:
                     continue
@@ -2716,7 +2727,10 @@ class RoboKitFleet(
                         elif ticket.get('receipt') and ticket.get('session') == self.run_id:
                             j['accepted_by'] = ticket['order']['vehicle']
                             condition = ticket['order']['condition']
-                            reason = '补能、停供及离桩' if condition == 'charge' else '前单完成、清场及路权'
+                            reason = {
+                                'charge': '补能、停供及离桩',
+                                'previous_charge': '前单完成、补能、停供、离桩及路权',
+                            }.get(condition, '前单完成、清场及路权')
                             j['detail'] = '车端已接单，等待' + reason
                         else:
                             j['detail'] = '等待原车接单回证，禁止重派'

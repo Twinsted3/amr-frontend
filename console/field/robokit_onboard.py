@@ -12,7 +12,7 @@ import uuid
 from field.robokit_evidence import require
 from field.robokit_site import now
 from field.robokit_tcp import Rejected
-from vehicle_orders import ADDITIONAL, DEPTH, FEATURE, RECEIPT, SUBMISSION
+from vehicle_orders import ADDITIONAL, DEPTH, FEATURE, POWER_CONDITIONS, RECEIPT, SUBMISSION
 
 
 def capable(info):
@@ -101,8 +101,18 @@ class OnboardOrders:
             if j.get('stock_moves') != [[dst, src, tag]]:
                 return
             origin = head['goals'][-2]
-        if condition == 'previous' and (head.get('gate') or head.get('windows') or head.get('bay_pair')):
+        if condition in ('previous', 'previous_charge') and (
+            head.get('gate') or head.get('windows') or head.get('bay_pair')
+        ):
             return
+        if condition == 'previous_charge':
+            if (j['spec'].get('robot') != name or head['kind'] not in ('move', 'return', 'transport')
+                    or not self.cfg.get('auto_charge') or not self.supports('automatic_charge', name)
+                    or not self.supports('charge', name)):
+                return
+            # A subsequent energy job returns to this vehicle's own home.
+            # Plan the business route from there, not from the current order's end.
+            origin = parking = self.cfg['zoning']['homes'][name]
         bound = self.workshop_job(j, name, parking, previous=head['id'] if head else None)
         legs, _, distance, plan = self.planned_route(origin, bound)
         if not legs or not legs[0]:
@@ -118,9 +128,11 @@ class OnboardOrders:
         if not head and (level >= minimum or observed.get('current_station') != origin):
             return
         remaining = max(0, head.get('reserve_soc', 0.2) - 0.2) if head else 0
-        if condition != 'charge' and level < minimum + remaining:
+        if condition not in POWER_CONDITIONS and level < minimum + remaining:
+            if condition == 'previous' and spec.get('robot') == name:
+                return self.business_offer(j, head, 'previous_charge')
             return
-        if condition == 'charge' and (spec.get('robot') != name or minimum > .90):
+        if condition in POWER_CONDITIONS and (spec.get('robot') != name or minimum > .90):
             return
         order = dict(
             job=j['id'], request=uuid.uuid4().hex, vehicle=name, map=self.tokens[name], map_id=self.mid,
@@ -138,23 +150,80 @@ class OnboardOrders:
         return next((w for w in head.get('wire_sends', ()) if w['grant'] == head['grant']
                      and w['vehicle'] == name and (w.get('reply_ns') or w.get('feedback_ns'))), None)
 
-    def link_charge(self, j, active):
+    def business_parent(self, key, by_id=None):
+        if by_id and key in by_id:
+            return by_id[key]
+        with self.dispatch.lock:
+            row = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (key,)).fetchone()
+        require(row is not None, '待执行单的原前单缺失')
+        return json.loads(row[0])
+
+    def needs_charge_after_work(self, j, name, start):
+        ticket = pending_ticket(j)
+        if (not ticket or not ticket.get('receipt') or ticket.get('session') != self.run_id
+                or ticket.get('withdrawing') or ticket.get('charging_parent')):
+            return False
+        order = ticket['order']
+        if (order['condition'] != 'previous_charge' or order['vehicle'] != name
+                or not order['pinned'] or order['map_id'] != self.mid):
+            return False
+        before = self.business_parent(order['predecessor'])
+        return bool(
+            before['state'] == 'succeeded' and before.get('complete_ns')
+            and before.get('vehicle') == name and before.get('map_id') == self.mid
+            and before.get('grant') == ticket['predecessor_grant'] and start == before['goals'][-1]
+        )
+
+    @staticmethod
+    def follows_work(order, before, charge):
+        return (
+            order['pinned'] and before['id'] == order['predecessor']
+            and before['kind'] in ('move', 'return', 'transport') and before['state'] == 'succeeded'
+            and before.get('complete_ns') and before.get('grant') != charge.get('grant')
+            and before.get('vehicle') == charge.get('vehicle') == order['vehicle']
+            and before.get('map_id') == charge.get('map_id') == order['map_id']
+            and charge['kind'] == 'charge' and charge.get('energy') and charge.get('grant')
+            and charge['received_ns'] >= before['complete_ns']
+            and charge['start'] == before['goals'][-1] and charge['goals'][-1] == order['origin']
+        )
+
+    def link_charge(self, j, active, before=None):
         ticket = j['onboard']
         order = ticket['order']
         name = order['vehicle']
         head = active.get(name)
-        if (not head or head['kind'] != 'charge' or order['condition'] != 'charge'
-                or head.get('map_id') != order['map_id'] or not head.get('grant')
-                or head['goals'][-1] != order['origin'] or head['start'] != order['origin']
-                or not head.get('energy') or head['received_ns'] < ticket['received_ns']):
+        if (not head or head['kind'] != 'charge' or head.get('map_id') != order['map_id']
+                or not head.get('grant') or not head.get('energy')
+                or head['goals'][-1] != order['origin'] or head['received_ns'] < ticket['received_ns']):
+            return
+        if before:
+            if order['condition'] != 'previous_charge' or not self.follows_work(order, before, head):
+                return
+        elif order['condition'] != 'charge' or head['start'] != order['origin']:
             return
         prior = self.acknowledged_parent(head, name)
         if not prior:
             return
-        ticket.update(charging_parent=head['id'], predecessor_grant=head['grant'], charge_anchor=prior['task_id'],
-                      prior_observed_ns=prior.get('reply_ns') or prior.get('feedback_ns'))
+        observed = prior.get('reply_ns') or prior.get('feedback_ns')
+        ticket.update(charging_parent=head['id'], charge_anchor=prior['task_id'])
+        if before:
+            ticket.update(charge_grant=head['grant'], charge_observed_ns=observed)
+        else:
+            ticket.update(predecessor_grant=head['grant'], prior_observed_ns=observed)
         self.save(j, 'queued', '等待已核实的补能任务完成并驶离')
         return head['id']
+
+    def charge_after_work(self, j, before, active, by_id):
+        ticket = j['onboard']
+        key = ticket.get('charging_parent') or self.link_charge(j, active, before)
+        if not key:
+            return 'waiting'
+        charge = self.business_parent(key, by_id)
+        if (charge.get('grant') != ticket.get('charge_grant')
+                or charge['state'] in ('failed', 'cancelled', 'rejected')
+                or not self.follows_work(ticket['order'], before, charge)):
+            return 'retired'
+        return 'linked' if charge['state'] == 'succeeded' else 'waiting'
 
     def chain_offer(self, j, tail):
         """Extend a pinned empty chain only from the previous durable receipt."""
@@ -219,7 +288,7 @@ class OnboardOrders:
             current = self.check_business_channel(u)
             require(order['map_id'] == self.mid and order['map'] == self.tokens[u.name], '待执行订单图版不符')
             if new:
-                if order['condition'] != 'charge':
+                if order['condition'] not in POWER_CONDITIONS:
                     require(min(current['battery_level'], u.wire.call(1007)['battery_level']) >= ticket['required'],
                             '接续电量不足')
                 # Commit identity before any write. A restart reconciles this
@@ -355,13 +424,11 @@ class OnboardOrders:
                     if not previous:
                         ready.discard(j['id'])
                         continue
-                head = by_id.get(previous)
-                if not head:
-                    with self.dispatch.lock:
-                        result = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (previous,)).fetchone()
-                    head = json.loads(result[0]) if result else None
-                    require(head is not None, '待执行单的原前单缺失')
+                head = self.business_parent(previous, by_id)
                 link = self.chain_status(j, head)
+                if (ticket['order']['condition'] == 'previous_charge' and head['state'] == 'succeeded'
+                        and head.get('grant') == ticket['predecessor_grant']):
+                    link = self.charge_after_work(j, head, active, by_id)
                 if link in ('unknown', 'waiting'):
                     ready.discard(j['id'])
                     continue
@@ -458,15 +525,24 @@ class OnboardOrders:
         )
         predecessor = order['predecessor'] or ticket.get('charging_parent')
         require(predecessor and ticket.get('predecessor_grant'), '尚未核实本车实际前序任务')
-        before = j.get('_cleared')
-        if before is None:
-            with self.dispatch.lock:
-                row = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (predecessor,)).fetchone()
-            before = json.loads(row[0]) if row else {}
+        before = j.get('_cleared') or self.business_parent(predecessor)
         require(before.get('id') == predecessor and before.get('grant') == ticket['predecessor_grant']
                 and before.get('complete_ns') and before.get('vehicle') == j['vehicle']
                 and before.get('map_id') == self.mid and (before.get('state') == 'succeeded' or j.get('_cleared')),
                 '前单未确认完成，禁止发出待执行业务')
+        completed = before['complete_ns']
+        if order['condition'] == 'previous_charge':
+            require(order['pinned'] and ticket.get('charging_parent') and ticket.get('charge_grant'),
+                    '前单结束后尚无本车补能许可')
+            charge = self.business_parent(ticket['charging_parent'])
+            sent = self.acknowledged_parent(charge, j['vehicle'])
+            require(charge.get('grant') == ticket['charge_grant'] and charge['state'] == 'succeeded'
+                    and self.follows_work(order, before, charge)
+                    and sent and sent['task_id'] == ticket.get('charge_anchor')
+                    and completed <= ticket['charge_observed_ns'] <= charge['complete_ns'],
+                    '前单后的本车补能未核实')
+            ticket['completed_charge_ns'] = charge['complete_ns']
+            before = charge
         if before.get('kind') == 'charge':
             require(before.get('power_rise_ns') and before.get('power_off_ns') and before.get('charge_exit_ns')
                     and before['charged_soc'] >= .90 and before['power_rise_ns'] < before['power_off_ns']
@@ -476,7 +552,7 @@ class OnboardOrders:
                     and before.get('custody', {}).get('tag') == order['tag']
                     and before['custody'].get('cleared_ns') and before['custody']['holder'] == order['pickup'],
                     '未核清原托盘与卸货出口')
-        ticket.update(grant=j['grant'], completed_prior_ns=before['complete_ns'],
+        ticket.update(grant=j['grant'], completed_prior_ns=completed,
                       bound_ns=time.perf_counter_ns())
         segments[0]['task_id'] = ticket['receipt']['task_id']
 

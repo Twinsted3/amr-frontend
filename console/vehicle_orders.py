@@ -17,6 +17,7 @@ SUBMISSION = 'business_order_v1'
 RECEIPT = 'business_receipt_v1'
 ADDITIONAL = 'other_business_receipts_v1'
 DEPTH = 3
+POWER_CONDITIONS = ('charge', 'previous_charge')
 
 
 def valid(test):
@@ -138,7 +139,7 @@ class VehicleOrders:
             valid(identifier(order['predecessor']) and order['predecessor'] != order['job'])
             valid(identifier(order['anchor']) and vehicle.history.get(order['anchor']) in (1, 2, 3, 4))
             valid(order['anchor'] in vehicle.commands)
-        valid(order['condition'] in ('charge', 'previous', 'delivery'))
+        valid(order['condition'] in (*POWER_CONDITIONS, 'previous', 'delivery'))
         for goal in (order['origin'], order['target'], order['first_goal']):
             valid(identifier(goal) and vehicle.point_zones.get(goal) == vehicle.zone)
         valid(order['origin'] != order['first_goal'])
@@ -150,8 +151,10 @@ class VehicleOrders:
         else:
             valid(order['pickup'] is None and order['tag'] is None and order['exit'] is None)
             valid(order['first_goal'] == order['target'] and order['target'] not in vehicle.docks)
-        if order['condition'] == 'charge':
-            valid(order['pinned'])
+        if order['condition'] in POWER_CONDITIONS:
+            valid(order['pinned'] and order['soc'] <= .90)
+            if order['condition'] == 'previous_charge':
+                valid(order['anchor'] and not vehicle.charging and not vehicle.attached)
         else:
             valid(vehicle.soc >= order['soc'])
         if order['condition'] == 'delivery':
@@ -165,7 +168,7 @@ class VehicleOrders:
         return True
 
     def power(self, on, level, arrival=None):
-        root = next((r for r in self.waiting() if r['order']['condition'] == 'charge'), None)
+        root = next((r for r in self.waiting() if r['order']['condition'] in POWER_CONDITIONS), None)
         if not root:
             return
         if on:
@@ -198,10 +201,15 @@ class VehicleOrders:
         anchor = order['anchor'] or selected.get('charge_arrival')
         valid(anchor and vehicle.cargo is None and vehicle.soc >= order['soc'] and vehicle.history.get(anchor) == 4)
         valid(vehicle.station == moves[0]['source_id'] == order['origin'] and moves[-1]['id'] == order['first_goal'])
-        if order['condition'] == 'charge':
+        if order['condition'] in POWER_CONDITIONS:
             valid(selected.get('power_off', 0.0) >= 0.90)
-            if order['anchor'] is None:
-                valid(vehicle.history.get(vehicle.finished) == 4
+            if order['anchor'] is None or order['condition'] == 'previous_charge':
+                # The preceding business trip, arrival at the plug and
+                # actual return home must be distinct completed motions.
+                arrival = selected.get('charge_arrival')
+                valid(arrival and vehicle.history.get(arrival) == 4 and arrival != order['anchor'])
+                valid(vehicle.finished not in (arrival, order['anchor'])
+                      and vehicle.history.get(vehicle.finished) == 4
                       and vehicle.commands.get(vehicle.finished, {}).get('id') == order['origin'])
         if order['condition'] == 'delivery':
             valid(vehicle.commands.get(vehicle.finished, {}).get('source_id') == order['pickup'])

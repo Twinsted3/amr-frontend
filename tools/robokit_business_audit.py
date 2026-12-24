@@ -112,8 +112,13 @@ def prove(job, ticket, events, jobs, batches, accepted, motions, withdrawn, phys
     else:
         check(not ticket.get('grant'), '尚无经核实的前序许可即放行')
     condition = order['condition']
-    check(condition in ('charge', 'previous', 'delivery') and .2 <= order['soc'] <= 1, '等待条件不符')
-    if condition == 'charge':
+    check(condition in ('charge', 'previous_charge', 'previous', 'delivery') and .2 <= order['soc'] <= 1, '等待条件不符')
+    if condition == 'previous_charge':
+        check(order['pinned'] and order['soc'] <= .90 and head.get('kind') in ('move', 'return', 'transport')
+              and head.get('map_id') == order['map_id'] and parent and anchor
+              and not entry['charging'] and not entry['attached'] and ticket.get('predecessor_grant'),
+              '未核实指定忙车的前单或补能条件')
+    elif condition == 'charge':
         check(order['pinned'] and (not head or head['kind'] == 'charge'), '自动选择了需要先充电的车')
     else:
         check(entry['soc'] >= order['soc'] and ticket['level'] >= ticket['required']
@@ -140,6 +145,23 @@ def prove(job, ticket, events, jobs, batches, accepted, motions, withdrawn, phys
               and motions[head['segments'][-1]['task_id']]['completed'] <= head['complete_ns']
               and any(first['commit_ns'] <= e['received_ns'] <= e['start_ns'] <= first['before_send']
                       for e in reads), '前单未实完或发车前未再次核对本车队列')
+        if condition == 'previous_charge':
+            support = ticket.get('charging_parent')
+            check(support in jobs and support not in (parent, key), '未找到忙车独立的插充任务')
+            charge = jobs[support]
+            first_charge = batches[support][0]
+            check(charge['state'] == 'succeeded' and charge['kind'] == 'charge' and charge.get('energy')
+                  and charge['vehicle'] == first_charge['vehicle'] == name
+                  and charge['map_id'] == order['map_id'] and first_charge['accepted_map'] == order['map']
+                  and charge['grant'] == ticket['charge_grant'] == first_charge['grant'] != head['grant']
+                  and first_charge['ids'][0] == ticket['charge_anchor'] != anchor and first_charge.get('ack')
+                  and charge['start'] == head['goals'][-1] and charge['goals'][-1] == order['origin']
+                  and ticket['received_ns'] <= head['complete_ns'] <= charge['received_ns']
+                  <= first_charge['enter'] <= first_charge['ack_start_ns'] <= ticket['charge_observed_ns']
+                  <= motions[charge['segments'][-1]['task_id']]['completed']
+                  <= charge['complete_ns'] == ticket['completed_charge_ns'] <= ticket['bound_ns'],
+                  '前单与补能任务的顺序、车辆、许可、回证或终态不符')
+            head, prior = charge, first_charge
         if head['kind'] == 'charge':
             power = [e for e in physical[name] if e['event'] in ('rpc-6005', 'undocked')
                      and prior['enter'] <= e['ns'] <= head['complete_ns']]

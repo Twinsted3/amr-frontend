@@ -347,7 +347,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     let html='<h3>车辆受理与接续</h3>';
     if(j.onboard) {
       const ticket=j.onboard;
-      html+='<p>'+escape(ticket.order.vehicle)+' · 前单 '+escape(ticket.order.predecessor)+
+      html+='<p>'+escape(ticket.order.vehicle)+' · 前单 '+escape([ticket.order.predecessor,ticket.charging_parent].filter(Boolean).join(' → ')||'等待可用充电位')+
         ' · 车端接单号 '+escape(ticket.receipt?.task_id||'待核实')+
         ' · '+(ticket.grant?'已生成运动许可':'尚未授权行驶')+'</p>';
     }
