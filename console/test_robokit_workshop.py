@@ -1605,6 +1605,66 @@ class WorkshopTests(unittest.TestCase):
         ):
             self.assertFalse(s.imminent_returns([dict(lead, **delta)], [wait], areas), delta)
 
+    def test_new_return_grant_protects_contested_exit_before_controller_feedback(self):
+        """Reproduce the independent YW05 return and the YW06 final approach."""
+        from common.maps import parse_map
+        from field.robokit_fleet import RoboKitFleet
+        from field.robokit_policy import checked_policy
+
+        s = RoboKitFleet.__new__(RoboKitFleet)
+        s.mid, s.road_map, s.lab, s.reference = 2, None, True, False
+        s.cache, s.closures = {}, []
+        s.doc = self.shop.document()
+        s.geometry = parse_map(s.doc)
+        s.cfg = dict(zoning=self.plan, yield_stations=['YW05','YW06'],
+                     holding_stations=[k for k, (_, r) in self.plan['stations'].items() if r=='stop'])
+        s.policy = checked_policy({'mode':'adaptive'})
+        s.controls, s.cycle_next, s.barrier_cells = dict(zones={}), {'V53':'return'}, set()
+        s.supports = lambda *args: True
+        s.performance = {'V61':{},'V62':{}}
+        s.run_id = 'live'
+        lead = dict(id='in', vehicle='V61', kind='move', state='holding', leg=1, map_id=2, priority=0,
+                    created=1, spec=dict(target='YW06'), grant='in-grant', start='A61',
+                    gate='YS003', goals=['YS201','YS003'], gate_receipt=dict(run='live'), stopped_ns=1,
+                    received_ns=1, selection=dict(chosen=dict(predicted_soc=.8)))
+        next_one = dict(lead, id='next', vehicle='V62', leg=0, start='A62', gate='YS202',
+                        goals=['YS202'], grant='next-grant', stopped_ns=2)
+        legs, exit_53, _ = s.route('YW05',['A53'])
+        clearing = dict(id='return', vehicle='V53', kind='move', spec=dict(target='A53'),
+                        map_id=2, grant='return-grant', leg=0, goals=['A53'], legs=legs, yield_order='go-home',
+                        segments=[dict(source_id=a,id=b,task_id=str(k)) for k,(a,b) in enumerate(legs[0])])
+        s.cases = {'go-home':dict(members=['V53'],kind='idle_release',phase='rotating')}
+        s.reservations = {'go-home':exit_53}
+        areas = {'V53': exit_53, 'V61':s.roads().stop_cells('YS003'), 'V62':s.roads().stop_cells('YS202')}
+        self.assertFalse(s.blocking('V61',s.path('YS003','YW06')[1],areas))
+        self.assertEqual(s.blocking('V61',s.bay_exit(lead),areas),['V53'])
+        s.confirm_gate = lambda *_: self.fail('the committed exit is not free yet')
+        for state in ('sending','checking','executing'):
+            with self.subTest(state=state):
+                crossing = dict(clearing,state=state,progress=[])
+                s.pending_release = {'V53':crossing,'V61':lead,'V62':next_one}
+                s.waiting = {}
+                s.admit_gates([crossing,lead,next_one],dict(areas),{}, {})
+                self.assertIn('V53', s.waiting['in'])
+                self.assertEqual(lead['gate'],'YS003')
+        # No addition to moving or permission to approach through a pending send.
+        self.assertFalse(s.next_clear_window(next_one,s.route('YS202',['YW06'])[0][0],areas,['V53'],set()))
+        # Once V53 has actually returned, ordinary preflight is reachable.
+        # No evidence from the pending send can authorize this by itself.
+        checked = []
+        class Recheck(Exception):
+            pass
+        def visit(row):
+            checked.append(row['vehicle'])
+            raise Recheck
+        s.confirm_gate = visit
+        s.cycle_next, s.reservations = {}, {}
+        s.pending_release = {'V61':lead,'V62':next_one}
+        areas['V53'] = s.roads().stop_cells('A53')
+        with self.assertRaises(Recheck):
+            s.admit_gates([lead,next_one],areas,{}, {})
+        self.assertEqual(checked,['V61'])
+
     def test_final_clearance_precedes_even_short_crossing_advance(self):
         from common.maps import parse_map
         from field.robokit_fleet import RoboKitFleet

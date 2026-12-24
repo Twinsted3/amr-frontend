@@ -1838,6 +1838,17 @@ class RoboKitFleet(
         predecessors = self.bay_predecessors(jobs, queue_at_stop)
         contested = self.contested_bays(queue_at_stop)
         crossing = set(moving)
+        if contested:
+            # An intersecting route can already be irrevocably committed
+            # while its sender is awaiting the first TCP reply. It must
+            # protect the future exit just as an executing route does.
+            # This can only postpone an approach. Never count a pending
+            # send as motion for following, prefix release or a detour.
+            crossing.update(
+                r['vehicle'] for r in jobs
+                if r['state'] in ('sending', 'checking') and r.get('vehicle') in areas
+                and r.get('map_id') == self.mid and r.get('grant') and r.get('segments')
+            )
         for j in queue_at_stop:
             if self.ordinary_stop(j) and j.get('gate_receipt',{}).get('run') != self.run_id:
                 continue
@@ -1879,7 +1890,7 @@ class RoboKitFleet(
                             continue
                         turnover = exit_area
                     elif set(blocked_exit) <= crossing or self.ready_exit_user(blocked_exit,areas):
-                        self.waiting[j['id']] = '同站有后车，先让在途车辆通过出口 '+','.join(blocked_exit)
+                        self.waiting[j['id']] = '同站有后车，先等已授权车辆通过出口 '+','.join(blocked_exit)
                         continue
             withdrawal = None
             if blockers and not advance:
