@@ -647,6 +647,10 @@ class Controller(Motion, Vehicle):
                     self.faults.discard('lost-obstacle')
                     self.trace_motion('obstacle-reply-lost')
                     return None
+                if op == 2002 and 'lost-location' in self.faults:
+                    self.faults.discard('lost-location')
+                    self.trace_motion('location-reply-lost')
+                    return None
                 if op == 6100 and 'lost-scan' in self.faults:
                     self.faults.discard('lost-scan')
                     self.trace_motion('scan-reply-lost')
@@ -1058,6 +1062,7 @@ if __name__ == '__main__':
             'no-pallet',
             'no-recognition',
             'lost-scan',
+            'lost-location',
             'miss-obstacle',
             'lost-obstacle',
             'shift-obstacle',

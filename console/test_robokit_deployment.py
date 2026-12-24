@@ -200,6 +200,16 @@ class WorkshopInstallationTests(unittest.TestCase):
         cfg = dict(self.cfg, mode='field')
         SiteConfig(cfg, dict(self.record, configuration=cfg, purpose='field'))
 
+    def test_charging_comparison_stays_on_loopback(self):
+        cfg = dict(self.cfg, charging_strategy='fixed')
+        record = dict(self.record, configuration=cfg)
+        approved = configuration(write(self.root/'cfg', cfg), write(self.root/'review', record))
+        self.assertEqual(approved.purpose, 'rehearsal')
+        self.assertEqual(approved['charging_strategy'], 'fixed')
+        cfg = dict(cfg, mode='field')
+        record = dict(record, purpose='field', configuration=cfg)
+        self.assertRaisesRegex(ValueError, '对照仅限回环车间', SiteConfig, cfg, record)
+
     def test_simulated_scan_or_unknown_layers_cannot_be_adopted(self):
         for scan in (self.scan, dict(self.scan,simulation=False,advancedAreaList=[{'key':'restricted'}]),
                      dict(self.scan,simulation=False,normalPosList=[dict(x=0,y=0)]*4)):

@@ -34,7 +34,7 @@
   const role=k=>data.workshop.stations[k]?.[1];
   const occupied=k=>Object.hasOwn(data.workshop.stock,k);
   const same=k=>!robot.value || data.workshop.cars[robot.value]===color(k);
-  const canEdit=()=>active && data?.workshop && data.motion && data.writable && !data.error && !pending && !unclear;
+  const canEdit=()=>active && data?.workshop && data.motion && data.writable && !data.error && !data.location_pending?.vehicle && !pending && !unclear;
   const ready=()=>canEdit() && mid===data.active_map_id && Boolean(target.value)
     && (kind.value!=='transport'||pick.value&&occupied(pick.value)&&!occupied(target.value))
     && (kind.value!=='charge'||Boolean(robot.value));

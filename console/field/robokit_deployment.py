@@ -119,8 +119,11 @@ class SiteConfig(dict):
         checks = record['checks']
         require(isinstance(checks, dict) and set(checks) == checklist(self.scope, cfg)
                 and all(x is True for x in checks.values()), '现场核准项目缺失或未全部核实')
-        require(not ({'reserve', 'charging_strategy', 'append_routes'} & cfg.keys()),
-                '现场档案禁止备用清单、对照试验和普通追加')
+        require(not ({'reserve', 'append_routes'} & cfg.keys()), '现场档案禁止备用清单和普通追加')
+        require('charging_strategy' not in cfg or (
+            self.purpose == 'rehearsal' and self.scope == 'workshop'
+            and cfg['charging_strategy'] in ('fixed', 'adaptive')
+        ), '桩位策略对照仅限回环车间')
         maps = record['maps']
         require(isinstance(maps, list), '核准地图清单无效')
         self.maps = {}

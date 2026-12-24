@@ -30,6 +30,8 @@
   button(tools,'verify','复核车况');
   const diagnosis=button(tools,'diagnose','运行诊断');
   const clearErrors=button(tools,'clear_errors','复核后清错');
+  const checkLocation=button(tools,'check_location','复核定位');
+  checkLocation.hidden=true;
   const verifyDevice=button(tools,'verify_device','核对未决调试');
   const verifyObstacles=button(tools,'verify_obstacles','核对动态障碍物');
   verifyObstacles.hidden=true;
@@ -221,6 +223,9 @@
     sync.hidden=!ownScan||!['starting','building'].includes(scan.state);
     scanMode.parentElement.hidden=!v.spatial_maps;
     scanMode.disabled=pending||!!scan.vehicle;
+    const placing=data.location_pending?.vehicle;
+    checkLocation.hidden=placing!==name;
+    if(placing)status.textContent+=' · '+placing+' 定位未决，复核只查询原车';
     verifyDevice.hidden=data.device_intent?.vehicle!==name;
     verifyObstacles.hidden=review?.vehicle!==name||!review.ticket;
     if(review?.ticket)status.textContent+=' · 动态障碍物待核对 '+review.vehicle+' / '+review.ticket;
@@ -266,6 +271,7 @@
       }else if(op==='diagnose')ok=v.online&&!diagnosis.hidden;
       else if(op==='clear_errors')ok=ok&&v.stopped&&v.errors?.length&&!clearErrors.hidden;
       else if(op==='acquire')ok=writable&&v.online&&!own&&!v.owner;
+      else if(op==='check_location')ok=ok&&!checkLocation.hidden&&v.stopped&&map===data.location_pending?.map_id;
       else if(op==='verify_obstacles')ok=ok&&!verifyObstacles.hidden&&v.stopped&&map===review.map_id&&has('maintenance');
       else if(op==='scan')ok=ok&&!scan.vehicle;
       else if(op==='scan_sync')ok=ok&&!sync.hidden;
@@ -283,6 +289,8 @@
         ok=motionAllowed&&(op==='cancel_debug'||debugEmpty)&&has('manual_motion')&&!scan.vehicle&&Object.keys(data.vehicles).length===1;
       else if(op==='soft_reset')ok=ok&&has('reset');
       else if(!['release','stop','soft_stop','fork_stop'].includes(op))ok=false;
+      if(placing&&!['check_location','acquire','stop','fork_stop','soft_stop','status','verify','maps','diagnose'].includes(op)
+          &&!(placing===name&&op==='cancel_loc'))ok=false;
       if(workshop&&['scan','jog','raise','lower','fork','translate','rotate','arc'].includes(op))ok=false;
       if(survey&&((op==='jog'&&!has('manual_motion'))||['translate','rotate','arc','include'].includes(op)))ok=false;
       if(restricted&&['scan','jog','translate','rotate','arc'].includes(op))ok=false;
@@ -336,7 +344,7 @@
     const {op,action}=binding;
     if(b.dataset.rk!==op||b.dataset.debugAction!==action)return;
     if(['release','disconnect','include','scan','soft_reset','fork','raise','lower','locate','locate_xy',
-      'charge','stop_charge'].includes(op)&&!confirm('确认对 '+alias+'（'+name+'）执行「'+b.textContent+'」？'))return;
+      'charge','stop_charge','cancel_loc'].includes(op)&&!confirm('确认对 '+alias+'（'+name+'）执行「'+b.textContent+'」？'))return;
     pending=true;revision++;paint();show('等待控制器反馈…');
     try{
       if(op==='diagnose'){
@@ -380,12 +388,13 @@
           jog:'限时点动请求已发送',stop:r.confirmed?'已确认停止点动并停稳':'尚未核实点动停止',
           soft_stop:r.confirmed?'已确认软急停和停稳':'软急停或停稳未核实，请立即现场核对',
           soft_reset:r.confirmed?'软急停已复位，车辆停稳':'未核实软急停复位',
+          check_location:r.confirmed?'已复核定位状态，未重发指令':r.detail,
           cancel_loc:r.confirmed?'已取消重定位':'取消定位待核对',fork_stop:'等待货叉停稳反馈',
           scan_sync:r.state==='scanning'?'已恢复扫图状态，未重发指令':'已核实控制器空闲',
           cancel_debug:r.task_status===6?'调试已取消':'调试停止待确认'};
         if(['locate','locate_xy'].includes(op)){
           const verified=r.readback===true;
-          show(verified?'定位查询一致，等待推送':'本次定位待核对，请检查站点、坐标、朝向与置信度',!verified);
+          show(verified?(r.confirmed?'定位查询和实时推送均已确认':'定位查询一致，等待推送'):'本次定位待核对，请检查站点、坐标、朝向与置信度',!verified);
         }
         else if(['raise','lower','fork'].includes(op)) show(r.confirmed?'叉高已核实 '+r.height+' m':'等待货叉高度稳定');
         else show(notes[op]||JSON.stringify(r,null,2));

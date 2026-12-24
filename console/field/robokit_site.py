@@ -529,6 +529,7 @@ class Commissioning(FleetStartup, Registry, DeviceOperations, SpatialMaps):
             self.pending = state.get('rk_pending')
             self.scan = state.get('rk_scan', {})
             self.fork_request = state.get('rk_fork', {})
+            self.location = state.get('rk_location', {})
             self.device_intent = state.get('rk_device', {})
             self.closures = state.get('rk_closures', [])
             self.closure_pending = state.get('rk_path_pending', {})
@@ -580,6 +581,7 @@ class Commissioning(FleetStartup, Registry, DeviceOperations, SpatialMaps):
         require(self.writable, '只读部署')
         require(not self.busy and not self.open_jobs(), '请先核对未结束任务')
         require(not self.fork_request, '货叉指令尚未核实，禁止继续操作')
+        require(not self.location, '存在未核实的定位请求，请在原车复核')
 
     def map_state(self):
         with self.lock:
@@ -995,6 +997,15 @@ class Commissioning(FleetStartup, Registry, DeviceOperations, SpatialMaps):
                 else:
                     call(2000)
                 return self.stop_feedback(u, op)
+            if self.location and op in ('locate', 'cancel_loc', 'check_location'):
+                require(self.scope == 'workshop' and self.location['vehicle'] == name
+                        and type(body.get('map_id')) is int and body['map_id'] == self.mid
+                        and not self.busy and not self.open_jobs(), '须按原车和原图版核对定位')
+                if op == 'cancel_loc':
+                    return self.location_request(u)
+                require(op == 'check_location' or body.get('station') == self.location['station'],
+                        '不能变更待核定位的目标站')
+                return self.check_location(u)
             self.fence()
             if self.scope == 'workshop':
                 require(op not in ('jog', 'scan', 'fork', 'raise', 'lower', 'translate', 'rotate', 'arc'),
@@ -1238,6 +1249,8 @@ class Commissioning(FleetStartup, Registry, DeviceOperations, SpatialMaps):
             self.verify_map(u, p, loc=False)
             require(body.get('map_id') == self.mid and type(body.get('map_id')) is int, '图版已变化')
             if op == 'cancel_loc':
+                if self.scope == 'workshop':
+                    return self.location_request(u)
                 self.event(name, op)
                 call(2004)
                 code = call(1021).get('reloc_status')
@@ -1294,6 +1307,8 @@ class Commissioning(FleetStartup, Registry, DeviceOperations, SpatialMaps):
                         )
                 test = self.roads().raster([dict(points=[(args['x'], args['y'])])])
                 require(not self.blocking(name, test, other_areas), '定位点已有车辆或限流区容量不足')
+            if self.scope == 'workshop':
+                return self.location_request(u, station, args)
             self.event(name, op, args)
             call(2002, args)
             reply = call(1021)

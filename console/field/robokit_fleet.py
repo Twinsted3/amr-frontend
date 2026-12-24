@@ -465,8 +465,9 @@ class RoboKitFleet(
             and not self.pending
             and not self.scan
             and not self.device_intent
-            and not self.fork_request,
-            '请核实当前地图及扫图状态',
+            and not self.fork_request
+            and not getattr(self, 'location', None),
+            '请核实当前地图、定位及扫图状态',
         )
         require(isinstance(orders, list) and 1 <= len(orders) <= 100, '每批 1 至 100 单')
         kinds = {p['instanceName']: p['className'] for p in self.doc['advancedPointList']}
@@ -2721,6 +2722,7 @@ class RoboKitFleet(
             or self.pending
             or self.scan
             or self.fork_request
+            or getattr(self, 'location', None)
             or self.device_intent
             or self.closure_pending
         )
@@ -2897,6 +2899,7 @@ class RoboKitFleet(
                 and not self.open_jobs()
                 and not self.device_intent
                 and not self.fork_request
+                and not self.location
                 and not self.road_holds
                 and not self.barriers
                 and not self.barrier_pending
@@ -2921,6 +2924,7 @@ class RoboKitFleet(
                 motion=self.motion,
                 scan=self.scan,
                 fork_request=self.fork_request,
+                location_pending=self.location,
                 device_intent=self.device_intent,
                 user_obstacles=self.obstacle_view(units),
                 closed_paths=self.closures,
@@ -2944,7 +2948,7 @@ class RoboKitFleet(
                     if self.barriers or self.barrier_pending
                     else '请检查控制权限、扫图和未结任务',
                 ),
-                hold=self.hold,
+                hold=self.location['vehicle'] + ' 定位未决，请在原车复核' if self.location else self.hold,
                 energy_wait=self.energy_wait,
                 error=self.error,
                 cycles=self.cycles,
@@ -2979,6 +2983,7 @@ class RoboKitFleet(
                     and not self.pending
                     and not self.scan
                     and not self.fork_request
+                    and not self.location
                     and not self.device_intent
                     and not self.barrier_pending
                     and not self.closure_pending

@@ -120,7 +120,7 @@ def check_settings(s):
         not isinstance(s, dict)
         or set(s) - {'site_profile', 'survey', 'equipment', 'source', 'order_faults', 'pair_fault', 'pair_distance', 'corrections', 'disturb', 'soc', 'charging_strategy', 'charge_rate', 'navigation_error_mm', 'alignment_error_mm'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
         or ('site_profile' in s and (s['site_profile'] is not True or s['scenario'] not in ('blank','coil')
-                                      or s['speed'] > 1.8 or 'equipment' in s or 'charging_strategy' in s))
+                                      or s['speed'] > 1.8 or 'equipment' in s))
         or ('survey' in s and (not s.get('site_profile') or s['scenario'] != 'coil'
                                or not isinstance(s['survey'],str)))
         or ('equipment' in s and s['equipment'] not in ('goods', 'shelf'))
@@ -191,6 +191,8 @@ class Deployment(Trial):
         self.initial_count = {'coil': 100, 'fleet': 4, 'pair': 2}.get(self.scenario, 1)
         self.expected_online = self.initial_count
         cfg = configuration(self.scenario, settings['base'], root)
+        if settings.get('charging_strategy'):
+            cfg['charging_strategy'] = settings['charging_strategy']
         record = rehearsal(cfg, self.scenario, root) if settings.get('site_profile') else None
         if record and resume:
             from field.robokit_deployment import canonical
@@ -199,8 +201,6 @@ class Deployment(Trial):
                     or canonical(previous.get('configuration')) != canonical(cfg)):
                 raise ValueError('前次核准单与原回环设备清单不符')
             record = previous
-        if settings.get('charging_strategy'):
-            cfg['charging_strategy']=settings['charging_strategy']
         if settings.get('equipment'):
             for row in cfg['vehicles'] + cfg.get('reserve', []):
                 row.update(equipment_feedback=True, shape_target=settings['equipment'])

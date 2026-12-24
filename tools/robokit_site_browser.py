@@ -168,6 +168,84 @@ def map_orders(page, url, root):
         dump()
 
 
+def location_loss(root, source, http, base):
+    """One actual 2002, a lost reply and a new server process against the original controller."""
+    import base64
+    from robokit_trial import Trial, wait
+    from robokit_local import configuration, create, rehearsal
+    from robokit_fault_trial import stop_test_process
+    from robokit_coil import Workshop
+    from field.robokit_alignment import overlay
+    from sim.robokit_survey import survey_scan, survey_anchors
+
+    if not (1024 <= http < 20000 and 20000 <= base < 65438):
+        raise ValueError('只允许本机演练端口')
+    shop = Workshop(source)
+    root.mkdir(parents=True, exist_ok=False)
+    policy = dict(shop.policy(),homes={'V1':'A1'})
+    doc = overlay(survey_scan(),shop.document(),survey_anchors(),name='pose_check',
+                  version='1.0.6',purpose='rehearsal',reference='test')
+    create(root/'demo.smap',doc)
+    create(root/'zoning.json',policy)
+    cfg = configuration('coil', base, root)
+    cfg['vehicles'] = cfg['vehicles'][:1]
+    approval = rehearsal(cfg, 'coil', root)
+    assert approval['purpose']=='rehearsal'
+    t = Trial(root/'session', 1, base, http, False, 1.5).with_witness()
+    t.config.write_text(json.dumps(cfg),encoding='utf8')
+    t.acceptance = t.folder/'acceptance.json'
+    create(t.acceptance,approval)
+    t.controller_args += ['--zone','B','--business-log',t.folder/'business.jsonl','--state-dir',
+                          root/'controllers','--reply-log',t.folder/'replies.jsonl','--fault','lost-location']
+    blocked = []
+
+    def deny(action):
+        try:
+            action()
+        except ValueError as exc:
+            assert exc.args[0]==409, exc
+            blocked.append(str(exc))
+        else:
+            raise AssertionError('expected refusal')
+
+    with t:
+        assert t.state()['simulated'] and t.state()['deployment']['purpose']=='rehearsal'
+        t.command('acquire')
+        wait(lambda: t.state()['vehicle']['owned'])
+        mid=t.api('maps',dict(document=doc))['id']
+        t.api('field/map-application',dict(id=mid))
+        deny(lambda:t.command('locate',map_id=mid,station='A2'))
+        deny(lambda:t.command('locate',map_id=mid,station='A1'))
+        intent=t.state()['location_pending']
+        assert intent['station']=='A1'
+        wait(lambda:t.state()['vehicle'].get('station')=='A1')
+        deny(lambda:t.api('field/fleet/tasks', dict(map_id=mid,orders=[dict(id='too-early',target='BW01')])))
+        deny(lambda:t.api('field/map-application',dict(id=mid)))
+        stop_test_process(t.child)
+        t.server()
+        assert t.state()['location_pending']==intent and not t.api('health')['dispatch_ready']
+        t.command('acquire')
+        wait(lambda:t.state()['vehicle']['owned'])
+        with sync_playwright() as pw:
+            browser=pw.chromium.launch(channel='msedge')
+            page=browser.new_page(viewport={'width':1536,'height':960})
+            page.goto(t.url+'/vehicles/1/debug')
+            page.locator('[data-rk=check_location]').click(timeout=12000)
+            expect(page.locator('#rk-result')).to_contain_text('未重发指令')
+            page.screenshot(path=root/'recovered.png')
+            browser.close()
+        assert not t.state()['location_pending'] and not t.state()['tasks']
+        wait(lambda:t.api('health')['eligible']==1)
+        assert t.command('cancel_loc',map_id=mid)['confirmed']
+        assert not t.state()['vehicle']['localization_valid']
+    frames=[json.loads(x) for x in (t.folder/'wire.jsonl').read_text(encoding='utf8').splitlines()]
+    writes=[int.from_bytes(base64.b64decode(x['frame'])[8:10],'big') for x in frames if x['direction']=='rx']
+    assert writes.count(2002)==writes.count(2004)==1, writes
+    create(root/'result.json',dict(blocked=blocked,location=intent,reads=writes.count(1004),
+                                  placements=writes.count(2002),cancels=writes.count(2004)))
+    print('定位应答丢失后，重启复核原定位且未重发，取消回读已确认')
+
+
 def exercise(http, root, process=survey):
     if not 1024 <= http < 20000:
         raise ValueError('请使用隔离控制台端口')
@@ -201,5 +279,12 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('--http', required=True, type=int)
     parser.add_argument('--orders',action='store_true',help='在已定位的回环车队总览图上点选取货和卸货位置')
+    parser.add_argument('--lost-location',type=Path,metavar='SOURCE',help='使用车间输入文件验证定位丢答')
+    parser.add_argument('--base',type=int,default=35004)
     args = parser.parse_args()
-    exercise(args.http, args.directory, map_orders if args.orders else survey)
+    if args.lost_location:
+        if args.orders:
+            parser.error('请单独验证定位丢答')
+        location_loss(args.directory,args.lost_location,args.http,args.base)
+    else:
+        exercise(args.http, args.directory, map_orders if args.orders else survey)

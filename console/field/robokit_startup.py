@@ -1,5 +1,7 @@
 """Operator-triggered, stationary fleet commissioning. Never steer or set poses here."""
-from field.robokit_evidence import require
+import math
+import time
+from field.robokit_evidence import matching_position, require
 
 
 class FleetStartup:
@@ -37,6 +39,66 @@ class FleetStartup:
             self.site.reference = updated.reference
             self.site.maps = updated.maps
             return self.deployment_view()
+
+    def location_request(self, unit, station=None, pose=None):
+        """Journal the request before 2002 or 2004. A retry only reads the original placement."""
+        cancel = station is None
+        if self.location and not cancel:
+            require(self.location['station'] == station, '本车有未核实的原定位，不允许改站')
+            return self.check_location(unit)
+        if self.location and self.location['cancel']:
+            return self.check_location(unit)
+        p = unit.guard(loaded=False)
+        self.verify_map(unit, p, loc=False)
+        pending = dict(vehicle=unit.name, map_id=self.mid, token=self.tokens[unit.name],
+                       station=station, pose=pose, cancel=cancel, sample=p['create_on'])
+        self.persist(rk_location=pending)
+        self.location = pending
+        self.event(unit.name, 'cancel_loc' if cancel else 'locate', pose or {})
+        try:
+            if cancel:
+                unit.wire.call(2004)
+            else:
+                unit.wire.call(2002, pose)
+        except (ValueError, OSError) as exc:
+            self.event(unit.name, 'location-unverified', str(exc))
+            raise ValueError('定位指令应答未确认，保留原请求，请在原车复核定位') from exc
+        return self.check_location(unit)
+
+    def check_location(self, unit):
+        item = self.location
+        require(item and item['vehicle'] == unit.name and item['map_id'] == self.mid
+                and item['token'] == self.tokens[unit.name], '请回到原车及原图版复核定位')
+        deadline = time.monotonic() + 1.5
+        while True:
+            count = unit.wire.count
+            p = unit.guard(loaded=False)
+            self.verify_map(unit, p, loc=False)
+            code = unit.wire.call(1021).get('reloc_status')
+            expected = 0 if item['cancel'] else 1
+            ok = (p.get('create_on') != item['sample'] and type(code) is int and code == expected
+                  and type(p.get('reloc_status')) is int and p['reloc_status'] == expected)
+            actual = None
+            if ok and not item['cancel']:
+                live = unit.wire.call(1004)
+                pose = item['pose']
+                actual = [live.get(k) for k in ('x', 'y', 'angle')]
+                ok = (matching_position(p, live) and p['current_station'] == item['station']
+                      and math.dist(actual[:2], [pose['x'], pose['y']]) < 0.08
+                      and abs(math.remainder(pose['angle']-actual[2], math.tau)) < 0.1)
+                if ok:
+                    self.verify_map(unit, p)
+                    self.verify_active(unit)
+            if ok:
+                self.persist(rk_location={})
+                self.location = {}
+                self.event(unit.name, 'location-cancelled' if item['cancel'] else 'location-verified',
+                           item['station'] or '')
+                return dict(confirmed=True, readback=not item['cancel'], pose=actual, reloc_status=code,
+                            detail='推送与主动回读一致')
+            if time.monotonic() >= deadline or not unit.wire.wait_sample(count, deadline):
+                return dict(confirmed=False, readback=False, reloc_status=code, pose=actual,
+                            detail='等待车端定位、停稳和图版一致。可按原请求复核，不重发')
 
     def check_waiting_orders(self, unit, jobs):
         if not self.site:
