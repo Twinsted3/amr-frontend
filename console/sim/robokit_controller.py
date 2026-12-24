@@ -33,11 +33,11 @@ else:
 
 
 if __package__ == 'console.sim':
-    from ..vehicle_orders import FEATURE, RECEIPT, SUBMISSION, VehicleOrders
+    from ..vehicle_orders import ADDITIONAL, FEATURE, RECEIPT, SUBMISSION, VehicleOrders
 else:
     if not __package__:
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from vehicle_orders import FEATURE, RECEIPT, SUBMISSION, VehicleOrders
+    from vehicle_orders import ADDITIONAL, FEATURE, RECEIPT, SUBMISSION, VehicleOrders
 
 
 def scan_map():
@@ -547,7 +547,7 @@ class Controller(Motion, Vehicle):
                 return None
             monitor = self.equipment.observer
             target = monitor.target(op, data) if monitor else ''
-            if op == 6900 and isinstance(data, dict) and (SUBMISSION in data or RECEIPT in data):
+            if op == 6900 and isinstance(data, dict) and (SUBMISSION in data or RECEIPT in data or ADDITIONAL in data):
                 # Only the on-board business application consumes this namespace.
                 # Device writes and manual IO keep their normal stopped-only checks.
                 if not (self.business and self.state_file and channel == 19210 and self.owner
@@ -564,6 +564,7 @@ class Controller(Motion, Vehicle):
                         raise
                     self.order_event('stored', seq=sequence, receipt=self.business.status(), rx=order_frame,
                                      pending=[m['task_id'] for m in self.queue], soc=self.soc,
+                                     waiting=[r['task_id'] for r in self.business.waiting()],
                                      station=self.station, charging=self.charging, attached=self.attached)
                     if 'drop-order-write' in self.faults:
                         self.faults.remove('drop-order-write')
@@ -573,8 +574,11 @@ class Controller(Motion, Vehicle):
             if op == 1900 and self.business and isinstance(result, dict):
                 result = dict(result)
                 result.pop(RECEIPT, None)
+                result.pop(ADDITIONAL, None)
             if op == 1900 and self.business and isinstance(result, dict) and self.business.current:
                 result[RECEIPT] = self.business.status()
+                if self.business.others:
+                    result[ADDITIONAL] = self.business.additional()
                 if 'drop-order-read' in self.faults:
                     self.faults.remove('drop-order-read')
                     return None

@@ -810,11 +810,16 @@ class RoboKitFleet(
             if 'map_id' in body:
                 require(type(body['map_id']) is int and body['map_id'] == self.mid == j['map_id'], '任务图版已变化')
             if pending_ticket(j):
-                require(op == 'cancel', '车端已受理或待核实，请先确认原车撤回再变更')
-                self.withdraw_onboard(j, '操作员撤销', cancel=True)
-                self.save(j, 'cancelled', '原车确认撤回，未发运动许可', end=now())
-                self.arrival.set()
-                return j
+                ticket = j['onboard']
+                require(j['state'] == 'queued' and not ticket.get('withdrawing') and ticket.get('receipt')
+                        and ticket.get('session') == self.run_id, '待核清原车受理或撤回结果，暂不能变更')
+                require(op in ('priority','expedite','replace','reassign','cancel'), '待放行单仅支持排队变更或撤回')
+                self.require_current(j, body)
+                if op == 'cancel':
+                    self.withdraw_onboard(j, '操作员撤销', cancel=True)
+                    self.save(j, 'cancelled', '原车确认撤回，未发运动许可', end=now())
+                    self.arrival.set()
+                    return j
             if j.get('dependency') and not j['dependency'].get('released_ns'):
                 raise ValueError('后单已在车端，须先核实前序及真实队列')
             if j.get('rotation_id') and j.get('vehicle'):
@@ -935,7 +940,8 @@ class RoboKitFleet(
                         and not j.get('yield_order'),
                         '未获准调整系统任务优先级',
                     )
-                    self.save(j, 'queued', priority=body['priority'], urgent=None)
+                    if not self.amend_waiting(j, dict(priority=body['priority'], urgent=None)):
+                        self.save(j, 'queued', priority=body['priority'], urgent=None)
                 return j
             require(
                 op in ('pause', 'resume', 'cancel')
@@ -2682,6 +2688,13 @@ class RoboKitFleet(
                         j['legacy_holder'] = j['vehicle'] if aboard else j['spec']['target']
                         if j['state'] == 'paused':
                             j['detail'] = '旧版暂停运输，需先核实原取卸段及货物归属'
+                admitted = j.get('onboard')
+                if (admitted and admitted.get('grant') and admitted['grant'] == j.get('grant')
+                        and admitted.get('session') == self.run_id and admitted.get('receipt')
+                        and admitted['order']['vehicle'] == j.get('vehicle')):
+                    # A motion send in progress must not erase an earlier,
+                    # independently confirmed business admission.
+                    j['accepted_by'] = j['vehicle']
                 if j['state'] == 'queued':
                     j['detail'] = self.waiting.get(j['id'], '等待派单')
                     j['decision'] = self.reasons.get(j['id'])

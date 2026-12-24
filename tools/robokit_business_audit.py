@@ -35,7 +35,12 @@ def verify_frames(event):
     if op == 6900:
         check(request == {'business_order_v1': event['submitted']}, '未提交完整业务内容')
     else:
-        check(request == {} and reply.get('business_receipt_v1') == event['receipt'], '回证帧不符')
+        check(request == {} and reply.get('business_receipt_v1') == event['receipt']
+              and reply.get('other_business_receipts_v1', []) == event.get('others', []), '回证帧不符')
+        rows = [event['receipt'], *event.get('others', [])]
+        check(len({r['order']['request'] for r in rows}) == len(rows)
+              and len({r['task_id'] for r in rows}) == len(rows)
+              and sum(r['state']=='waiting' for r in rows) <= 3, '车端等待记录重复或超限')
 
 
 def prove(job, ticket, events, jobs, batches, accepted, motions, withdrawn, physical):
@@ -44,13 +49,18 @@ def prove(job, ticket, events, jobs, batches, accepted, motions, withdrawn, phys
     req, name, parent = order['request'], order['vehicle'], order['predecessor']
     receipt = ticket['receipt']
     token = receipt['task_id']
+    # A confirmed withdrawal retires the original wording. Recheck it
+    # against the committed pre-edit snapshot, never the amended target.
+    withdrawal = ticket.get('withdrawing', {}) if withdrawn else {}
+    original = withdrawal.get('before_spec', job['spec'])
+    priority = withdrawal.get('before_priority', job['priority'])
     check(isinstance(token, str) and re.fullmatch('q[0-9a-f]{31}', token)
           and receipt['state'] == 'waiting' and receipt['order'] == order
           and order['job'] == key and order['map_id'] == job['map_id']
-          and order['kind'] == job['kind'] and order['priority'] == job['priority']
-          and order['pickup'] == job['spec'].get('pickup') and order['target'] == job['spec']['target']
-          and bool(job['spec'].get('robot')) == order['pinned']
-          and (not order['pinned'] or job['spec']['robot'] == name), '业务单与实际提交、原车或回证不符')
+          and order['kind'] == job['kind'] and order['priority'] == priority
+          and order['pickup'] == original.get('pickup') and order['target'] == original['target']
+          and bool(original.get('robot')) == order['pinned']
+          and (not order['pinned'] or original['robot'] == name), '业务单与实际提交、原车或回证不符')
     stored = [e for e in events if e['event'] == 'stored' and e['receipt']['state'] == 'waiting']
     check(len(stored) == 1 and stored[0]['receipt'] == receipt, '非唯一车端持久化受理')
     entry = stored[0]
@@ -80,17 +90,27 @@ def prove(job, ticket, events, jobs, batches, accepted, motions, withdrawn, phys
         anchor = ticket.get('charge_anchor')
     head = jobs[parent] if parent else {}
     check(token not in entry['pending'], '接单时已夹带运动')
-    if parent:
+    if ticket.get('queued_after'):
+        earlier = [t for t in [head.get('onboard'), *head.get('prior_onboard', [])]
+                   if t and t['order']['request'] == ticket['queued_after']]
+        check(len(earlier) == 1 and earlier[0]['receipt']['task_id'] == anchor
+              and earlier[0]['received_ns'] == ticket['prior_observed_ns'] <= ticket['intent_ns']
+              and earlier[0]['order']['target'] == order['origin'] and earlier[0]['order']['vehicle'] == name
+              and token in entry['waiting'] and anchor in entry['waiting']
+              and len(entry['waiting']) == len(set(entry['waiting'])) <= 3,
+              '后单缺少同车前单的真实在队受理号')
+    if parent and ticket.get('predecessor_grant'):
         prior = next((batch for batch in batches[parent] if batch['grant'] == ticket['predecessor_grant']
                       and batch['vehicle'] == name and anchor == batch['ids'][0]), None)
         check(prior and prior['accepted_map'] == order['map'] and prior.get('ack')
-              and prior['ack_start_ns'] <= ticket['prior_observed_ns'], '前序指令未经确认')
+              and prior['ack_start_ns'] <= ticket.get('parent_wire_ns', ticket['prior_observed_ns']),
+              '前序指令未经确认')
         if order['predecessor'] is None:
             check(ticket['received_ns'] <= prior['enter'], '候桩单并未早于实际补能')
         else:
             check(ticket['prior_observed_ns'] <= ticket['intent_ns'], '前序受理时间不符')
     else:
-        check(not ticket.get('grant'), '尚无补能任务即放行')
+        check(not ticket.get('grant'), '尚无经核实的前序许可即放行')
     condition = order['condition']
     check(condition in ('charge', 'previous', 'delivery') and .2 <= order['soc'] <= 1, '等待条件不符')
     if condition == 'charge':
@@ -101,6 +121,7 @@ def prove(job, ticket, events, jobs, batches, accepted, motions, withdrawn, phys
     if withdrawn:
         returned = dict(receipt, state='withdrawn')
         check(token not in accepted and not motions.get(token) and not ticket.get('grant')
+              and all(b['commit_ns'] >= ticket['withdrawn_ns'] for b in batches[key])
               and sum(e['event'] == 'stored' and e['receipt'] == returned for e in events) == 1
               and any(e.get('reply') == 11900 and e['receipt'] == returned and not e['ret_code']
                       and e['start_ns'] <= ticket['withdrawn_ns'] for e in events), '撤回未回证或仍然发车')
@@ -167,9 +188,20 @@ def business_receipts(records, jobs, batches, accepted, motions, physical, error
             order = e.get('submitted') or (e.get('receipt') or {}).get('order')
             if order and not e.get('ret_code'):
                 groups[order['request']].append(e)
+                if e.get('reply') == 11900:
+                    for receipt in e.get('others', []):
+                        groups[receipt['order']['request']].append(dict(e, receipt=receipt))
         except (KeyError, ValueError, TypeError, struct.error, zlib.error) as exc:
             errors.append([e.get('vehicle'), '车端收单原始证据错误', str(exc)])
-    for key, job in jobs.items():
+    # The vehicle can receive a higher-priority job from a later CSV
+    # row first. Reconstruct the dependency order from its receipt chain.
+    def rank(item):
+        job = item[1]
+        rows = list(job.get('prior_onboard', []))
+        if job.get('onboard'):
+            rows.append(job['onboard'])
+        return min((t.get('chain_index', 0) for t in rows), default=0)
+    for key, job in sorted(jobs.items(), key=rank):
         tickets = list(job.get('prior_onboard', []))
         if job.get('onboard'):
             tickets.append(job['onboard'])
@@ -177,6 +209,8 @@ def business_receipts(records, jobs, batches, accepted, motions, physical, error
             try:
                 proof = prove(job, ticket, groups.pop(ticket['order']['request'], []),
                               jobs, batches, accepted, motions, ticket is not job.get('onboard'), physical)
+                if ticket.get('queued_after'):
+                    check(ticket['order']['anchor'] in tokens, '前单接单证据链不完整')
                 check(proof['ids'][0] not in tokens, '业务首段号重复')
                 tokens.add(proof['ids'][0])
                 results.setdefault(key, proof)

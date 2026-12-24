@@ -4,10 +4,12 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from field.robokit_onboard import capable, checked_receipt
+from field.robokit_onboard import OnboardOrders, capable, checked_receipt
 from field.robokit_tcp import Rejected
 from sim.robokit_controller import Controller
 from test_robokit_wire import WireRig
@@ -137,6 +139,42 @@ class WaitingWireTests(WireRig):
             self.submit(withdrawn)
         self.assertEqual(self.send(1900)[RECEIPT], newer)
 
+    def test_restore_between_vehicle_withdrawal_and_server_edit_commit(self):
+        self.lock()
+        self.submit()
+        receipt = self.send(1900)[RECEIPT]
+        job = dict(id='next', spec=dict(robot='V1', target='BB'), priority=0, state='queued',
+                   onboard=dict(order=self.order, receipt=receipt, session='prior-session'))
+        saved = []
+        def persist(j, state, detail, **changes):
+            j.update(state=state, **changes)
+            saved.append(deepcopy(j))
+        def connect_service():
+            s = OnboardOrders()
+            s.units = {'V1': SimpleNamespace(wire=self.wire, serial=threading.Lock())}
+            s.check_business_channel = lambda unit: unit.wire.call(1000)
+            s.arrival = threading.Event()
+            s.waiting, s.order_owners = {}, {}
+            s.save = persist
+            return s
+        initial = connect_service()
+        initial.withdraw_onboard(job, '变更前撤回', edit=dict(priority=100, urgent=None))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]['priority'], 0)
+        self.assertEqual(self.send(1900)[RECEIPT]['state'], 'withdrawn')
+        writes = self.peer.calls[6900]
+        recovered = connect_service()
+        current = deepcopy(saved[0])
+        recovered.reconcile_onboard([current])
+        self.assertTrue(recovered.arrival.is_set())
+        self.assertEqual(current['priority'], 100)
+        self.assertNotIn('onboard', current)
+        self.assertEqual(current['prior_onboard'][0]['receipt'], receipt)
+        recovered.reconcile_onboard([current])
+        self.assertEqual(len(saved), 2)
+        self.assertEqual(self.peer.calls[6900], writes)
+        self.assertFalse(self.peer.queue)
+
     def test_no_ack_after_write_failure(self):
         self.lock()
         with patch.object(self.peer, 'checkpoint', side_effect=OSError('storage unavailable')):
@@ -190,6 +228,66 @@ class WaitingWireTests(WireRig):
             p.business.permit([dict(moves[0], operation='ForkLoad')], p)
         self.assertTrue(p.business.pending())
         self.assertFalse(p.queue)
+
+    def later(self, proof, key):
+        before = proof['order']
+        return dict(before, request='request-' + key, job=key, predecessor=before['job'],
+                    origin=before['target'], target=before['origin'], first_goal=before['origin'],
+                    anchor=proof['task_id'])
+
+    def test_three_real_receipts_persist_individually_and_only_head_can_move(self):
+        self.lock()
+        self.submit()
+        first = self.send(1900)[RECEIPT]
+        self.submit(self.later(first, 'second'))
+        second = self.send(1900)[RECEIPT]
+        with self.assertRaises(Rejected):
+            self.submit(self.later(first, 'sibling'))
+        self.submit(self.later(second, 'third'))
+        data = self.send(1900)
+        third = data[RECEIPT]
+        for r in (first, second, third):
+            self.assertEqual(checked_receipt(data, dict(order=r['order'])), r)
+        with self.assertRaises(ValueError):
+            checked_receipt(dict(data, other_business_receipts_v1=[first, first]), dict(order=first['order']))
+        with self.assertRaises(Rejected):
+            self.submit(self.later(third, 'fourth'))
+        saved = self.restart()
+        self.assertFalse(saved.queue)
+        self.assertEqual(len(saved.business.waiting()), 3)
+        self.assertEqual(saved.business.additional(), data['other_business_receipts_v1'])
+        with self.assertRaises(Rejected):
+            self.send(3066, self.moves(third['task_id']))
+        self.send(3066, self.moves(first['task_id']))
+        restored = self.restart()
+        self.assertEqual(len(restored.business.waiting()), 2)
+        self.assertIn(first['task_id'], restored.history)
+        self.assertNotIn(second['task_id'], restored.history)
+        self.assertNotIn(third['task_id'], restored.history)
+
+    def test_car_rejects_missing_anchor_wrong_origin_and_cumulative_energy(self):
+        self.lock()
+        self.peer.soc = .24
+        self.submit()
+        first = self.send(1900)[RECEIPT]
+        new = self.later(first, 'second')
+        with self.assertRaises(Rejected):
+            self.submit(new)
+        self.peer.soc = .85
+        for change in (dict(anchor='prior'), dict(pinned=False), dict(predecessor='not-the-parent'),
+                       dict(map_id=4), dict(origin='BA', target='BB', first_goal='BB')):
+            with self.subTest(change=change), self.assertRaises(Rejected):
+                self.submit(dict(new, **change))
+        self.submit(new)
+        self.submit(dict(self.order, withdrawn=True, task_id=first['task_id']))
+        self.assertEqual(self.send(1900)[RECEIPT]['state'], 'withdrawn')
+        saved = self.restart()
+        self.assertTrue(saved.business.pending())
+        child = saved.business.waiting()[0]
+        saved.station = 'BB'
+        with self.assertRaises(ValueError):
+            saved.business.permit([dict(source_id='BB', id='BA', task_id=child['task_id'])], saved)
+        self.assertFalse(saved.queue)
 
     def test_unavailable_plug_wait_is_pinned_low_stationary_and_never_starts_on_soc_alone(self):
         self.lock()

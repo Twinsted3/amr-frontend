@@ -12,11 +12,11 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
   const byType=(s,kind)=>s.stations.filter(n=>s.point_types[n]===kind);
   const traceButton=j=>'<button data-trace="'+escape(j.id)+'">追溯</button>';
   const acts=j=>{
-    const op=[], moving=empty.includes(j.kind), assigned=j.vehicle||j.spec.robot;
+    const op=[], moving=empty.includes(j.kind), assigned=j.vehicle||j.accepted_by||j.spec.robot;
     const cars=Object.values(getState().vehicles).filter(c=>!assigned||c.id===assigned);
     const allows=f=>cars.some(c=>c.features?.includes(f));
     if(j.rotation_id)return j.state==='executing'?['pause']:j.state==='paused'?['resume']:[];
-    if(j.onboard && !j.onboard.grant)return j.accepted_by?['cancel']:[];
+    if(j.onboard && !j.onboard.grant && (!j.accepted_by || j.onboard.withdrawing))return [];
     if(j.waiting_for)return ['cancel'];
     if(j.dependency&&!j.dependency.released_ns)return [];
     const canChange=!j.cut&&!j.gate&&!j.clearance&&!j.energy&&!j.exchange&&!j.yield_order;
@@ -96,6 +96,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(j.material_stage)list.push('托盘 '+j.material_stage.tag+' · '+j.material_stage.job+
       (j.material_stage.release?' 已核实清场及取卸位':' · 仅空驶至 '+j.approach_stop+'，未放行取货'));
     if(j.decision?.rank)list.push(j.decision.rank);
+    if(!summary&&j.prior_onboard?.length)list.push('原车 '+j.prior_onboard.at(-1).order.vehicle+' 已核实撤回旧单');
     if(!summary&&j.dependency)list.push('前单 '+j.dependency.id+(j.dependency.released_ns?
       j.dependency.cut?' 已截停':' 已结束':'，连续路权保留中'));
     if(!summary&&!j.selection?.reason&&j.selection?.chosen?.finish_s!=null)list.push('预计 '+j.selection.chosen.finish_s+' s');
@@ -276,7 +277,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     }
     if(op==='confirm_clear')$('rk-cut').replaceChildren(...j.road_hold.anchors
       .filter(n=>state.point_types[n]==='LocationMark').map(n=>new Option(n,n)));
-    const zone=state.workshop, actor=j.vehicle||j.spec.robot, group=zone?.stations[j.spec.target]?.[0];
+    const zone=state.workshop, actor=j.vehicle||j.accepted_by||j.spec.robot, group=zone?.stations[j.spec.target]?.[0];
     options('rk-new-target',byType(state,'LocationMark').filter(n=>n!==j.spec.target&&(!group||
         zone.stations[n]?.[0]===group&&(['wait','store'].includes(zone.stations[n]?.[1])||
         zone.stations[n]?.[1]==='home'&&(!actor||zone.homes[actor]===n)))));

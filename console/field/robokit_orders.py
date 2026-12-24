@@ -140,7 +140,7 @@ class OrderOperations:
         operation = body['operation']
         queued = j['state'] == 'queued'
         spec = j['spec']
-        source = j.get('vehicle') or spec.get('robot')
+        source = j.get('vehicle') or spec.get('robot') or j.get('onboard', {}).get('order', {}).get('vehicle')
         require(
             not j.get('change')
             and not j.get('cut')
@@ -157,7 +157,10 @@ class OrderOperations:
                 queued and self.supports('priority_change', source) and not j.get('urgent'),
                 '仅可将未插队的排队任务提至紧急队列',
             )
-            self.save(j, 'queued', '已插入紧急队列，保留既有授权', priority=100, urgent=timestamp())
+            escalated = timestamp()
+            if j.get('onboard') and self.amend_waiting(j, dict(priority=100, urgent=escalated)):
+                return j
+            self.save(j, 'queued', '已插入紧急队列，保留既有授权', priority=100, urgent=escalated)
             self.arrival.set()
             return j
         require(
@@ -199,7 +202,8 @@ class OrderOperations:
             operation=operation, before=spec, after=replacement, at=timestamp(), revision=body['revision']
         )
         if queued:
-            self.apply_change(j, change)
+            if not j.get('onboard') or not self.amend_waiting(j, dict(change=change)):
+                self.apply_change(j, change)
         elif j['state'] == 'holding':
             p = self.confirm_gate(j)
             if operation == 'replace':

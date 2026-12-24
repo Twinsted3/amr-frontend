@@ -12,7 +12,7 @@ import uuid
 from field.robokit_evidence import require
 from field.robokit_site import now
 from field.robokit_tcp import Rejected
-from vehicle_orders import FEATURE, RECEIPT, SUBMISSION
+from vehicle_orders import ADDITIONAL, DEPTH, FEATURE, RECEIPT, SUBMISSION
 
 
 def capable(info):
@@ -24,7 +24,12 @@ def capable(info):
 
 
 def checked_receipt(data, ticket, state='waiting'):
-    result = data.get(RECEIPT) if isinstance(data, dict) else None
+    extra = data.get(ADDITIONAL, []) if isinstance(data, dict) else None
+    require(isinstance(extra, list) and len(extra) <= 2*DEPTH, '车端业务队列格式异常')
+    records = [data.get(RECEIPT), *extra]
+    matches = [r for r in records if isinstance(r, dict) and isinstance(r.get('order'), dict)
+               and r['order'].get('request') == ticket['order']['request']]
+    result = matches[0] if len(matches)==1 else None
     require(
         isinstance(result, dict)
         and result.get('state') == state
@@ -151,6 +156,61 @@ class OnboardOrders:
         self.save(j, 'queued', '等待已核实的补能任务完成并驶离')
         return head['id']
 
+    def chain_offer(self, j, tail):
+        """Extend a pinned empty chain only from the previous durable receipt."""
+        prior = pending_ticket(tail)
+        if not prior or prior.get('withdrawing') or not prior.get('receipt') or prior.get('session') != self.run_id:
+            return
+        first = prior['order']
+        name = first['vehicle']
+        spec = j['spec']
+        if (not first['pinned'] or not spec.get('robot') == name or first['condition'] != 'previous'
+                or first['kind'] not in ('move','return') or j['kind'] not in ('move','return')
+                or self.mid != first['map_id'] or j['map_id'] != self.mid or self.tokens[name] != first['map']
+                or self.qualified(name, spec) or not self.dock_capable(name, j)
+                or tail['received_ns'] > j['received_ns'] or name in self.busy):
+            return
+        origin = first['target']
+        legs, _, distance, plan = self.planned_route(origin, j)
+        if not legs or not legs[0] or legs[0][-1][1] != spec['target']:
+            return
+        cost = self.projected(name, dict(j, **plan) if plan else j, legs, distance)[2]
+        required = prior['required'] + cost
+        level = self.units[name].observe()['battery_level']
+        if level < required:
+            return
+        order = dict(job=j['id'], request=uuid.uuid4().hex, vehicle=name, map=first['map'], map_id=self.mid,
+                     kind=j['kind'], priority=j['priority'], pickup=None, target=spec['target'], exit=None,
+                     tag=None, predecessor=tail['id'], anchor=prior['receipt']['task_id'], condition='previous',
+                     origin=origin, first_goal=spec['target'], soc=.20+cost, pinned=True)
+        return dict(order=order, predecessor_grant=None, queued_after=first['request'],
+                    chain_index=prior.get('chain_index', 0) + 1, prior_observed_ns=prior['received_ns'],
+                    level=level, required=required)
+
+    def chain_status(self, j, head):
+        ticket = j['onboard']
+        predecessor = ticket.get('queued_after')
+        if not predecessor:
+            return 'linked'
+        if any(t['order']['request']==predecessor and t.get('withdrawn_ns')
+               for t in head.get('prior_onboard', ())):
+            return 'retired'
+        prior = head.get('onboard')
+        if (not prior or prior['order']['request'] != predecessor or not prior.get('receipt')
+                or prior['receipt']['task_id'] != ticket['order']['anchor']):
+            return 'unknown'
+        if not prior.get('grant'):
+            return 'waiting'
+        if prior['grant'] != head.get('grant') or head.get('vehicle') != ticket['order']['vehicle']:
+            return 'retired'
+        if not ticket.get('predecessor_grant'):
+            sent = self.acknowledged_parent(head, head['vehicle'])
+            if not sent or sent['task_id'] != ticket['order']['anchor']:
+                return 'unknown'
+            ticket.update(predecessor_grant=prior['grant'], parent_wire_ns=sent.get('reply_ns') or sent['feedback_ns'])
+            self.save(j, 'queued', '前单已按原车受理号获得路权，等待执行结束')
+        return 'linked'
+
     def read_onboard(self, j, *, new=False):
         ticket = j['onboard']
         order = ticket['order']
@@ -189,17 +249,41 @@ class OnboardOrders:
             ticket.update(session=self.run_id, verified_ns=time.perf_counter_ns())
             self.save(j, 'queued', '车辆已接单，等待执行条件')
 
-    def withdraw_onboard(self, j, reason, *, cancel=False):
+    def amend_waiting(self, j, edit):
+        """Retire the exact waiting document before making a validated edit visible."""
+        if not pending_ticket(j):
+            return False
+        name = j['onboard']['order']['vehicle']
+        self.withdraw_onboard(j, '排队变更，先撤回原业务内容', edit=edit)
+        self.order_owners.pop(name, None)
+        self.finish_waiting_edit(j, edit)
+        return True
+
+    def finish_waiting_edit(self, j, edit):
+        # This edit had already passed the normal map, revision, permission
+        # and operation checks before its intent was saved. After a crash
+        # either this transaction is visible, or the intent is still pending.
+        if 'change' in edit:
+            self.apply_change(j, edit['change'])
+        else:
+            self.save(j, 'queued', '已核实原车撤回，按变更后优先级重新排队',
+                      priority=edit['priority'], urgent=edit['urgent'])
+        self.arrival.set()
+
+    def withdraw_onboard(self, j, reason, *, cancel=False, edit=None):
         ticket = j['onboard']
         u = self.units[ticket['order']['vehicle']]
         with u.serial:
             self.check_business_channel(u)
             require(ticket.get('receipt') and not ticket.get('grant'), '未核清原车业务状态，禁止撤回')
             if not ticket.get('withdrawing'):
-                ticket['withdrawing'] = dict(reason=reason, cancel=cancel, ns=time.perf_counter_ns())
+                ticket['withdrawing'] = dict(reason=reason, cancel=cancel, ns=time.perf_counter_ns(),
+                                             edit=edit, before_spec=dict(j['spec']), before_priority=j['priority'])
                 self.save(j, 'queued', '等待原车撤单回证，禁止发车')
             info = u.wire.call(1900)
-            if (info.get(RECEIPT) or {}).get('state') != 'withdrawn':
+            try:
+                checked_receipt(info, ticket, 'withdrawn')
+            except ValueError:
                 proof = checked_receipt(info, ticket)
                 request = dict(ticket['order'], withdrawn=True, task_id=proof['task_id'])
                 try:
@@ -220,14 +304,15 @@ class OnboardOrders:
             if not ticket:
                 continue
             name = ticket['order']['vehicle']
-            require(name not in self.order_owners, '同车出现多个待核实业务单')
-            self.order_owners[name] = j['id']
+            self.order_owners.setdefault(name, j['id'])
             try:
                 if ticket.get('withdrawing'):
                     action = ticket['withdrawing']
                     self.withdraw_onboard(j, action['reason'], cancel=action['cancel'])
-                    self.order_owners.pop(name)
-                    if action['cancel']:
+                    self.order_owners.pop(name, None)
+                    if action.get('edit'):
+                        self.finish_waiting_edit(j, action['edit'])
+                    elif action['cancel']:
                         self.save(j, 'cancelled', '原车确认撤回，未发运动许可', end=now())
                     else:
                         self.save(j, 'queued', '已核实原车撤单，重新比较可用车辆')
@@ -244,6 +329,20 @@ class OnboardOrders:
         by_id = {x['id']: x for x in jobs}
         active = {x['vehicle']: x for x in jobs if x.get('vehicle')}
         ready = {x['id'] for x in available}
+        queues = {}
+        # Preserve every committed order. For concurrent new submissions
+        # to one busy vehicle, take explicit priority first, then CSV order.
+        # The ordinary ready list still uses the full fleet policy.
+        if sum(bool(pending_ticket(r) or r['spec'].get('robot') in active) for r in pending) > 1:
+            pending = sorted(pending, key=lambda r: (
+                (0, r['onboard'].get('chain_index', 0), 0) if pending_ticket(r)
+                else (1, r['received_ns'], -r['priority'])
+            ))
+        indices = {r['id']: k for k, r in enumerate(pending)}
+        for r in pending:
+            if pending_ticket(r):
+                queues.setdefault(r['onboard']['order']['vehicle'], []).append(r)
+        self.order_owners = {n: q[0]['id'] for n, q in queues.items()}
         for j in pending:
             ticket = pending_ticket(j)
             if ticket:
@@ -262,8 +361,15 @@ class OnboardOrders:
                         result = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (previous,)).fetchone()
                     head = json.loads(result[0]) if result else None
                     require(head is not None, '待执行单的原前单缺失')
-                if head['state'] in ('failed','cancelled','rejected','succeeded'):
-                    if head['state'] != 'succeeded' or head.get('grant') != ticket['predecessor_grant'] or (
+                link = self.chain_status(j, head)
+                if link in ('unknown', 'waiting'):
+                    ready.discard(j['id'])
+                    continue
+                # A rerouted, safely stopped or transferred parent may have
+                # retired its original grant without becoming terminal.
+                retired = link == 'retired' or head.get('grant') != ticket['predecessor_grant']
+                if retired or head['state'] in ('failed','cancelled','rejected','succeeded'):
+                    if head['state'] != 'succeeded' or retired or (
                         ticket['order']['condition'] == 'delivery' and head.get('successor') != j['id']
                     ):
                         try:
@@ -273,7 +379,12 @@ class OnboardOrders:
                             ready.discard(j['id'])
                             continue
                         self.save(j, 'queued', '已核实原车撤单，重新比较可用车辆')
-                        self.order_owners.pop(ticket['order']['vehicle'], None)
+                        name = ticket['order']['vehicle']
+                        queues[name].remove(j)
+                        if queues[name]:
+                            self.order_owners[name] = queues[name][0]['id']
+                        else:
+                            self.order_owners.pop(name, None)
                     elif ticket.get('receipt') and ticket.get('session') == self.run_id:
                         continue
                 ready.discard(j['id'])
@@ -303,10 +414,13 @@ class OnboardOrders:
             else:
                 continue
             name = head['vehicle'] if head else pinned
-            if name in self.order_owners or (condition != 'charge' and head['received_ns'] > j['received_ns']):
+            chain = queues.get(name, [])
+            if (condition != 'charge' and head['received_ns'] > j['received_ns']) or len(chain) >= DEPTH:
+                continue
+            if chain and (condition != 'previous' or indices[chain[-1]['id']] >= indices[j['id']]):
                 continue
             try:
-                ticket = self.business_offer(j, head, condition)
+                ticket = self.chain_offer(j, chain[-1]) if chain else self.business_offer(j, head, condition)
                 if not ticket:
                     continue
                 j['onboard'] = ticket
@@ -319,7 +433,8 @@ class OnboardOrders:
                     j.pop('onboard', None)
                     continue
             if j.get('onboard'):
-                self.order_owners[name] = j['id']
+                queues.setdefault(name, []).append(j)
+                self.order_owners.setdefault(name, j['id'])
                 ready.discard(j['id'])
         return [j for j in available if j['id'] in ready]
 

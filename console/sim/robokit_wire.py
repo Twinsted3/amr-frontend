@@ -409,7 +409,8 @@ class Handler(socketserver.StreamRequestHandler):
                                      rx=base64.b64encode(self.business_packet).decode('ascii'),
                                      tx=base64.b64encode(response).decode('ascii'), channel=channel,
                                      start_ns=start_ns, sent_ns=end_ns, ret_code=result.get('ret_code', 0),
-                                     submitted=data.get('business_order_v1'), receipt=result.get('business_receipt_v1'))
+                                     submitted=data.get('business_order_v1'), receipt=result.get('business_receipt_v1'),
+                                     others=result.get('other_business_receipts_v1', []))
                 if getattr(peer, 'replies', None) and op in (3066, 1110) and isinstance(data, dict):
                     rows = result.get('task_status_package', result).get('task_status_list', [])
                     ids = ([x.get('task_id') for x in data.get('move_task_list', []) if isinstance(x, dict)]

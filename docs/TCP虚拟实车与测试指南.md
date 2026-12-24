@@ -45,11 +45,14 @@ python -B tools/robokit_coil_review.py runtime/coil-01 runtime/coil-01/review-01
 | `passing`、`follow`、`stores` | 各用新目录，查绿线分向会车、封路同向跟进和入出库待停位。 |
 | `ops` | `--disturb V10=empty-failure --soc V49=0.65 --soc V80=0.72`，核 V10 退役后由同色车接原单、V49 在途插充、V80 急单和恢复。 |
 | `forecast` | `--soc V49=0.215 --soc V79=0.218 --charge-rate 0.02`。在原车队页加批，核实 V49 先确认待执行单，补能、停供、回位后才发业务导航。另核 V79 的空闲预测补能 |
+| `triple-queue` | V10 出发后再将 3 条指定后单按低、中、高导入。各单先拿到不同真实受理号，再按高、中、低顺序逐笔授权执行，前后各自的原单时间均保留 |
+| `cancel-waiting-parent` | 忙车已收后单，前单受控截停取消。旧依赖撤回并核实原站位后，按真实起点给原业务新许可 |
+| `changes` | 前车暂停，3 张指定后单待放行。调整优先级、插队、替换、转派、撤回并继续前单，核对旧受理号、原车撤回时间及后来实际执行的车辆 |
 | `auto-power` | 两个空白目录均加 `--charge-rate 0.02`，第二个另加 `--soc V10=0.205`。比较 BW01 自动订单的担当车、补能和两者的结束时间 |
 | `charge-waiting` | `--soc V49=0.18 --charge-rate 0.02`。等 V49 已接桩并开始增电，再从任务管理指定该车下单 |
 | `plug-outage` | `--soc V49=0.215 --charge-rate 0.02`。隔离全部同色桩，确认原位收单不行驶，恢复一桩后核实补能和放行 |
 | `designated-queue`、`hold-queue` → `resume-queue` | 指定 V71 和 V41 执行中各自接一笔独立返程，撤销 V41 的后单。复启试验首次启动加 `--order-fault drop-order-write --order-fault drop-order-read`。后两步分别以 `--name edge` 运行，暂停后停止，原库 `--resume --reacquire` 后继续。核实同一受理号、原车与首段号，确认撤回单无动作 |
-| `changes`、`cycle`、`variety` | 分别验原列表变更、同标签循环和回补、车队页多工位与交接待命。 |
+| `cycle`、`variety` | 分别验证同标签循环和回补、车队页多工位与交接待命。 |
 | `incident`、`restore` | 首启加 `--disturb V1=loaded-lock --disturb V41=wrong-token --disturb V71=empty-lock`。第一步结束时保存带货失权现场，`--stop`，同目录 `--resume --reacquire`，再以 `restore` 核对原授权、队列、实物和受限操作后继续。 |
 | `deviations` | `--navigation-error-mm V1=32 --alignment-error-mm V1=-4 --navigation-error-mm V41=53 --navigation-error-mm V71=-15 --alignment-error-mm V71=19`。应有 1 张完整搬运单和 2 张未决保护单。 |
 | `unavailable` | `--disturb V10=empty-failure --disturb V80=empty-failure --disturb V41=loaded-failure`。保持在线，先缩小同色可派池，再释放待命车。指定车故障和带货保护单保留原状态。 |

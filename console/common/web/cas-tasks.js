@@ -278,6 +278,7 @@
     if (display && !sim && liveError && (row.submitted || row.spec || row.bucket === 'native')) {
       return ['issue', '状态待核'];
     }
+    if (row.onboard?.withdrawing) return ['pending','核对撤回'];
     if (row.state==='queued' && row.onboard) return row.accepted_by
       ? ['running',row.onboard.order.condition==='charge'?'已接单 · 等补能':'已接单 · 等放行']
       : ['issue','回证待核'];
@@ -529,7 +530,7 @@
   // Additional operations live in the original task details. Keep emergency
   // controls and engineering diagnostics on their original pages.
   function changeControls(row){
-    const shop=live.workshop, actor=row.vehicle||row.spec?.robot;
+    const shop=live.workshop, actor=row.vehicle||row.accepted_by||row.spec?.robot;
     if(live.profile!=='rk'||!row.spec||!shop||!live.motion||live.error||liveError||
        ['succeeded','failed','rejected','cancelled'].includes(row.state))return;
     const panel=document.createElement('section');
@@ -541,7 +542,8 @@
     const queued=row.state==='queued';
     const type=n=>shop.stations[n]?.[1];
     const zone=shop.stations[row.spec.target]?.[0];
-    const restricted=row.onboard&&!row.onboard.grant||row.energy||row.exchange||row.yield_order||row.rotation_id||row.waiting_for||
+    const pendingReceipt=row.onboard&&!row.onboard.grant;
+    const restricted=pendingReceipt&&(!row.accepted_by||row.onboard.withdrawing)||row.energy||row.exchange||row.yield_order||row.rotation_id||row.waiting_for||
       row.next_job||row.cut||row.change||(row.dependency&&!row.dependency.released_ns);
     const criteria=(row.segments||[]).slice(0,-1).filter((s,i)=>row.progress?.[i]===1&&
       ['stop','gate','wait'].includes(type(s.id))&&!s.operation);
@@ -575,7 +577,8 @@
     feedback.setAttribute('role','status');
     feedback.id='cas-task-adjust-status';
     if(!list.length){
-      feedback.textContent=row.rotation_id?'正在按核准顺序腾位，已发路径受保护。':
+      feedback.textContent=pendingReceipt?'正在核实车端接单或撤回，暂不能变更。':
+        row.rotation_id?'正在按核准顺序腾位，已发路径受保护。':
         row.waiting_for?'保留原业务，等待插入任务完成。':
         row.next_job||row.dependency&&!row.dependency.released_ns?'后单已绑定车端队列，请先核实前序。':
         row.kind==='transport'?'取卸、带货和退出期间保护原授权。确认卸货、空载并清场后方可接续。':
@@ -609,7 +612,8 @@
       }
       const cut=row.state==='paused'&&['replace','reassign'].includes(op);
       edge.parentNode.hidden=!cut;
-      feedback.textContent=cut?'先核实后段取消，再点继续驶至截停点。原车停稳后变更生效。':
+      feedback.textContent=pendingReceipt?'先由原车确认撤回待执行单，再按新条件重新排队，保留最初提交时间。':
+        cut?'先核实后段取消，再点继续驶至截停点。原车停稳后变更生效。':
         ['insert_charge','interpose','cancel_at_stop'].includes(op)?'仅在核准空载停点变更。原任务与车端队列将保留核对记录。':
         '按当前图版、任务修订和车端回证核实后执行。';
       ok.disabled=false;
@@ -658,6 +662,8 @@
     if(row.onboard?.receipt)labels.push(
       ['车端接单',row.onboard.order.vehicle+' · '+row.onboard.receipt.task_id],
       ['依赖任务',row.onboard.order.predecessor||row.onboard.charging_parent||'等待可用充电位'],['运动许可',row.onboard.grant||'尚未发出']);
+    for(const old of row.prior_onboard||[])labels.push(['原车已撤回',
+      old.order.vehicle+' · '+old.order.target+' · '+old.receipt.task_id+' · '+old.reason]);
     if(row.selection?.reason)labels.push(['选车依据',row.selection.reason]);
     if(row.dependency)labels.push(['接续前单',row.dependency.id+' · '+row.dependency.end],
       ['车端队列',row.dependency.released_ns?(row.dependency.cut?'已从前单截停点接续':'前单已结束，已接续'):
@@ -958,7 +964,7 @@
           if(!note?.trim())throw Error('未提交回执，保留工位');
           await get('/api/field/fleet/tasks',{id:row.id,operation,grant:row.grant,note});
         }else await get('/api/field/fleet/tasks',{id:row.id,operation,robot:row.vehicle,grant:row.grant,
-          revision:row.revision,map_id:row.map_id});
+          revision:row.revision,map_id:row.map_id,...(operation==='cancel'?{confirm:true}:{})});
         notice('请求已登记，执行结果以控制器反馈为准。');
       }catch(error){notice(error.message,true);}
       finally{busy=false;await refresh(true);}

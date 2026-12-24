@@ -1078,9 +1078,26 @@ def designated_queue(s, hold=False):
     for key in ('current', 'other'):
         s.wait(key, lambda j: j.get('state') == 'executing', 20)
     s.import_orders('later', ['later,返程,V71,,A71,,中,', 'withdraw,返程,V41,,A41,,中,'])
-    receipt = waiting_order(s, 'later', 'V71', 'previous')
+    ticket = waiting_order(s, 'later', 'V71', 'previous')
     waiting_order(s, 'withdraw', 'V41', 'previous')
     s.page.screenshot(path=s.t.folder / 'waiting.png')
+    locked = s.job('later')
+    rejected = []
+    for delta in (dict(confirm=False), dict(revision=locked['revision']-1), dict(map_id=locked['map_id']+1),
+                  dict(operation='reassign',new_robot='V1')):
+        request = dict(id='later',operation='cancel',revision=locked['revision'],map_id=locked['map_id'],confirm=True)
+        request.update(delta)
+        try:
+            s.t.api('field/fleet/tasks', request)
+        except ValueError as exc:
+            assert exc.args[0] == 409, exc
+            rejected.append(dict(request=request, error=str(exc)))
+        else:
+            raise AssertionError('缺少确认、旧修订、错图或越色变更不应生效')
+        after = s.job('later')
+        assert after['revision'] == locked['revision'] and after['onboard'] == ticket
+        assert not after.get('wire_sends') and not after.get('prior_onboard')
+    record(s,'protected-edits',rejected)
     s.primary('withdraw', 'cancel')
     child = s.wait('withdraw', lambda j: j.get('state') == 'cancelled', 10)
     assert child['prior_onboard'][0]['withdrawn_ns'] and not child.get('wire_sends')
@@ -1091,7 +1108,7 @@ def designated_queue(s, hold=False):
         s.wait('current', lambda j: j.get('state') == 'paused', 15)
         assert not s.job('later').get('grant')
         return
-    verify_waiting_release(s, receipt)
+    verify_waiting_release(s, ticket)
 
 
 def verify_waiting_release(s, prior):
@@ -1173,7 +1190,66 @@ def plugged_out(s):
     assert not s.t.state()['traffic']['chargers'] and not s.ui.errors
 
 
+def triple_queue(s):
+    """Three delayed orders for the same working vehicle, all distinct and independently authorized."""
+    assert not s.t.state()['tasks']
+    s.import_orders('initial', ['start,到站,V10,,BW01,,中,'])
+    head = s.wait('start', lambda j: j.get('state') == 'executing', 15)
+    submitted = s.import_orders('queue', ['back2,返程,V10,,A10,,低,', 'out2,到站,V10,,BW01,,中,',
+                                         'back1,返程,V10,,A10,,高,'])
+    ids = ['back1', 'out2', 'back2']
+    assert submitted == list(reversed(ids))
+    tickets = [waiting_order(s, key, 'V10', 'previous') for key in ids]
+    assert len({t['receipt']['task_id'] for t in tickets}) == 3
+    assert s.job('start')['state'] == 'executing' and tickets[0]['order']['predecessor'] == head['id']
+    for a,b in zip(tickets,tickets[1:]):
+        assert b['order']['anchor'] == a['receipt']['task_id'] and b['queued_after'] == a['order']['request']
+        assert b['order']['predecessor'] == a['order']['job']
+        assert b['order']['origin'] == a['order']['target'] and b['required'] > a['required']
+        assert b['prior_observed_ns'] == a['received_ns'] <= b['intent_ns']
+    s.page.screenshot(path=s.t.folder/'three-waiting.png')
+    s.drain(['start', *ids],220)
+    jobs=[s.job(k) for k in ('start',*ids)]
+    assert len({j['grant'] for j in jobs}) == 4
+    for a,b,t in zip(jobs,jobs[1:],tickets):
+        assert b['onboard']['receipt']==t['receipt'] and not b.get('prior_onboard')
+        assert a['complete_ns']<=b['onboard']['bound_ns']<=b['wire_sends'][0]['begin_send_ns']
+        assert b['wire_sends'][0]['task_id']==t['receipt']['task_id']
+        assert a['vehicle']==b['vehicle']=='V10' and b['start']==a['spec']['target']
+    record(s,'executed',jobs)
+    s.page.screenshot(path=s.t.folder/'four-finished.png')
+    assert not s.ui.errors, s.ui.errors
+
+
+def cancel_waiting_parent(s):
+    """Cancel on the first safe stop after the waiting order has been received."""
+    assert not s.t.state()['tasks']
+    s.import_orders('start', ['going,到站,V71,,GW04,,中,'])
+    head = s.wait('going', lambda j: j.get('state')=='executing',20)
+    s.import_orders('back', ['home,返程,V71,,A71,,中,'])
+    old = waiting_order(s, 'home', 'V71', 'previous')
+    assert old['order']['predecessor'] == head['id']
+    s.page.screenshot(path=s.t.folder/'before-cut.png')
+    s.adjust('going','cancel_at_stop')
+    prior = s.wait('going', lambda j: j.get('state')=='cancelled',90)
+    stopped = prior['interruptions'][0]
+    assert stopped['operation']=='cancel_at_stop' and stopped['station']!='GW04'
+    assert 6 in stopped['states'] and all(v in (4,6) for v in stopped['states'])
+    done = s.wait('home', lambda j: j.get('state')=='succeeded',220)
+    withdrawn = done['prior_onboard'][0]
+    assert withdrawn['receipt']==old['receipt'] and not withdrawn.get('grant')
+    assert stopped['parked_ns'] <= withdrawn['withdrawn_ns'] <= done['wire_sends'][0]['begin_send_ns']
+    assert done['vehicle']=='V71' and done['start']==stopped['station']
+    assert all(w['task_id']!=old['receipt']['task_id'] for w in done['wire_sends'])
+    assert done['received_ns'] < stopped['issued_ns']
+    record(s,'retired-waiting',dict(head=prior,child=done))
+    s.page.screenshot(path=s.t.folder/'returned.png')
+    assert not s.ui.errors, s.ui.errors
+
+
 SCENARIOS = {
+    'cancel-waiting-parent': cancel_waiting_parent,
+    'triple-queue': triple_queue,
     'plug-outage': plugged_out,
     'auto-power': automatic_energy,
     'designated-queue': designated_queue,
