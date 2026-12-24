@@ -5,6 +5,7 @@ import uuid
 
 from warehouse_sim.traffic_policy import capacity_blockers, passage_blockers, wait_cycles
 from warehouse_sim.cycle_recovery import CycleVehicle, ring_order
+from field.robokit_deployment import workshop_enabled
 from field.robokit_orders import EMPTY, timestamp
 from field.robokit_cargo import selected_vehicle
 from field.robokit_evidence import require
@@ -420,7 +421,7 @@ class Traffic:
         feasible. The two marked stores share a throat but not a destination.
         """
         target = job['spec']['target']
-        if (not self.lab or not self.cfg.get('zoning') or self.controls['zones']
+        if (not workshop_enabled(self) or not self.cfg.get('zoning') or self.controls['zones']
                 or job['kind'] not in ('move','return') or len(blockers)!=1
                 or job.get('yield_order') or job.get('rotation_id') or job.get('dependency')
                 or job.get('change') or job.get('cut') or not edges
@@ -459,7 +460,7 @@ class Traffic:
         owner's way home is not available yet. Preserve it through restarts.
         """
         if (
-            not self.lab or not self.cfg.get('zoning') or len(blockers) != 1
+            not workshop_enabled(self) or not self.cfg.get('zoning') or len(blockers) != 1
             or job['state'] != 'holding' or job['kind'] not in EMPTY
             or job.get('map_id') != self.mid or not job.get('grant') or not job.get('stopped_ns')
             or not job.get('segments') or job.get('progress') != [4] * len(job['segments'])
@@ -542,7 +543,7 @@ class Traffic:
         Only materialize a departure after the idle check and route validation.
         No projected return is added to current physical occupancy.
         """
-        if not self.lab or not self.cfg.get('zoning'):
+        if not workshop_enabled(self) or not self.cfg.get('zoning'):
             return set()
         bays = set(self.cfg.get('yield_stations', ()))
         occupied = {p['current_station']:n for n,p in idle.items() if p['current_station'] in bays}
@@ -589,7 +590,7 @@ class Traffic:
 
     def vacate_idle(self,jobs,idle,areas,waits=None,*,held_only=False):
         """Free a requested shared pause bay. Never move active standby, pending or unknown vehicles."""
-        if not self.cfg.get('zoning') or not self.lab:
+        if not self.cfg.get('zoning') or not workshop_enabled(self):
             return set()
         booked = {selected_vehicle(j) for j in jobs if j.get('state') == 'queued'}
         active = {j['id'] for j in jobs}
@@ -686,7 +687,7 @@ class Traffic:
                 )
             if self.recheck.get(found['id'], 0) > time.monotonic():
                 continue
-            if self.lab and self.cfg.get('zoning') and all(active[k]['state']=='holding' for k in mapping.values()):
+            if workshop_enabled(self) and self.cfg.get('zoning') and all(active[k]['state']=='holding' for k in mapping.values()):
                 if not found.get('risk_id'):
                     name=group[0]
                     found['risk_id']=key()

@@ -225,6 +225,14 @@
 }
 .managed-dialog-edit { width: min(700px, calc(100vw - 28px)); }
 .managed-dialog::backdrop { background: #0008; }
+.rk-startup { line-height: 1.55; overflow-wrap: anywhere; }
+.rk-startup p { color: #435167; margin: 12px 0; font-size: 14px; }
+.rk-startup .actions { flex-wrap: wrap; }
+.rk-check-list { max-height: 40vh; overflow: auto; }
+.rk-check-list table { width: 100%; text-align: left; border-spacing: 0; font-size: 13px; }
+.rk-check-list th, .rk-check-list td { padding: 8px 10px; border-bottom: 1px solid #e4eaf1; }
+.rk-check-list th { position: sticky; top: 0; background: #f3f6fa; color: #384960; }
+.rk-check-list .rk-mismatch { color: #a8321d; background: #fff5eb; }
 .managed-dialog form { margin: 0; }
 .managed-dialog-header {
   display: flex;

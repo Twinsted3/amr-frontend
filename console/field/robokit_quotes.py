@@ -6,6 +6,7 @@ from heapq import heappop, heappush
 
 from dispatch_core.finish_time import assign_finish
 from dispatch_core.travel_time import duration
+from field.robokit_deployment import workshop_enabled
 from field.robokit_cargo import selected_vehicle
 from field.robokit_policy import business_rank
 
@@ -312,7 +313,7 @@ class FinishQuotes:
         Earlier congestion estimates never become service time on a later bid.
         """
         if (
-            not self.lab
+            not workshop_enabled(self)
             or not self.cfg.get('zoning')
             or job['kind'] != 'transport'
             or not job.get('dock_heights')
@@ -450,7 +451,7 @@ class FinishQuotes:
         any truck's reservation. Limit the alternatives to already released cargo.
         """
         if not (
-            self.lab
+            workshop_enabled(self)
             and self.cfg.get('zoning')
             and self.policy['mode'] == 'adaptive'
             and job.get('stock_after')

@@ -105,7 +105,7 @@ def forced_plug_groups(routes):
 class Selection:
     def load_policy(self, cfg, dispatch):
         self.performance = {r['id']: scoring_profile(r) for r in cfg['vehicles'] + cfg.get('reserve', [])}
-        initial = cfg.get('dispatch_policy', {} if cfg['mode'] == 'loopback' else {'mode': 'classic'})
+        initial = cfg.get('dispatch_policy', {} if cfg['mode'] == 'loopback' or getattr(cfg, 'scope', None) == 'workshop' else {'mode': 'classic'})
         checked_policy(initial)
         with dispatch.lock:
             saved = dispatch.state().get('rk_policy', {})
@@ -125,7 +125,7 @@ class Selection:
             settings={k: self.policy[k] for k in SETTINGS},
             effective=self.weights,
             basis=self.basis,
-            editable=all(self.supports('priority_change', n) for n in self.roster) and self.motion,
+            editable=not getattr(self, 'scope', None) and all(self.supports('priority_change', n) for n in self.roster) and self.motion,
         )
 
     def change_policy(self, body):

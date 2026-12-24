@@ -18,6 +18,8 @@ from field.robokit_forks import verify_reach, verify_stopped
 from field.robokit_capabilities import OPTION_KEYS, capabilities, validate_device
 from field.robokit_devices import DeviceOperations, extension_names
 from field.robokit_registry import Registry
+from field.robokit_startup import FleetStartup
+from field.robokit_deployment import SiteConfig, canonical, workshop_enabled
 from field.robokit_spatial import SpatialMaps
 from field.site_operations import finite, valid_pose
 
@@ -42,8 +44,18 @@ def same_map(left, right, key=''):
     return (type(left) is type(right) or finite(left) and finite(right)) and left == right
 
 
-def configuration(path):
-    cfg = decode(path.read_text(encoding='utf-8-sig'))
+def read_config(path):
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), '部署文件包含重复字段')
+        return obj
+
+    return json.loads(path.read_text(encoding='utf-8-sig'), parse_constant=invalid_constant,
+                      parse_float=finite_float, object_pairs_hook=unique)
+
+
+def configuration(path, acceptance=None):
+    cfg = read_config(path)
     require(
         isinstance(cfg, dict)
         and set(cfg)
@@ -80,30 +92,32 @@ def configuration(path):
     require(
         isinstance(cfg.get('warehouse'), str) and re.fullmatch(r'[\w.-]{1,64}', cfg['warehouse']), '仓库编号无效'
     )
+    site = SiteConfig(cfg, read_config(acceptance)) if acceptance else None
+    workshop = site.scope == 'workshop' if site else cfg['mode'] == 'loopback'
     require(
         type(cfg.get('idle_forecast', False)) is bool
-        and (not cfg.get('idle_forecast') or cfg.get('auto_charge') and cfg['mode'] == 'loopback'),
-        '空闲期预测只适用于已核准自动补能的隔离配置',
+        and (not cfg.get('idle_forecast') or cfg.get('auto_charge') and workshop),
+        '空闲期预测须先核准自动补能与车间调度',
     )
     bays = cfg.get('yield_stations', [])
     if 'dispatch_policy' in cfg:
         from field.robokit_policy import checked_policy
 
-        require(cfg['mode'] == 'loopback', '现场部署不启用试验策略')
+        require(workshop, '须先核准车间调度策略')
         checked_policy(cfg['dispatch_policy'])
     require(
         isinstance(bays, list)
         and all(isinstance(b, str) and b for b in bays)
-        and (not bays or cfg['mode'] == 'loopback'),
-        '仅隔离验证允许使用指定让行点',
+        and (not bays or workshop),
+        '让行点须由车间授权',
     )
     stops = cfg.get('holding_stations', [])
     require(
         isinstance(stops, list)
         and all(isinstance(s, str) and s for s in stops)
         and len(set(stops)) == len(stops)
-        and (not stops or cfg['mode'] == 'loopback'),
-        '等待线必须是隔离演练指定的不重复普通站点',
+        and (not stops or workshop),
+        '等待线必须是车间指定的不重复普通站点',
     )
     cut = cfg.get('clearance_stations', [])
     require(
@@ -133,7 +147,7 @@ def configuration(path):
             '车辆标识无效',
         )
         host = IPv4Address(r['host'])
-        validate_device(r, cfg['mode'] == 'loopback')
+        validate_device(r, cfg['mode'] == 'loopback', site)
         port = r['base']
         require(type(port) is int and type(r['version']) is int and r['version'] in (1, 2), '协议或端口错误')
         if cfg['mode'] == 'loopback':
@@ -153,17 +167,19 @@ def configuration(path):
             and cfg['charging_strategy'] in ('fixed','adaptive'),'桩位对照策略仅限隔离车间')
     policy = cfg.get('zoning')
     if 'zoning' in cfg:
-        require(cfg['mode'] == 'loopback' and isinstance(policy, dict)
+        require(workshop and isinstance(policy, dict)
                 and set(policy) - {'initial_stock','coordinates','kinematics','cells','headings','basis'} == {'homes', 'stations', 'directions', 'red'}
                 and set(policy['homes']) == ids and len(set(policy['homes'].values())) == len(ids)
                 and all(policy['stations'][h][1] == 'home' for h in policy['homes'].values()),
-                '车间分色须使用已登记的隔离车队及独立车位')
+                '车间分色须使用已登记的车队及独立车位')
     require(type(cfg.get('business_orders', False)) is bool and (not cfg.get('business_orders')
-            or cfg['mode'] == 'loopback' and cfg.get('zoning') and all('io' in v.get('interfaces', [])
-                for v in cfg['vehicles'])), '业务队列仅限已登记并支持透传的独立车间回环车')
+            or workshop and cfg.get('zoning') and all('io' in v.get('interfaces', [])
+                for v in cfg['vehicles'])), '业务队列须逐车核对透传与车间权限')
     require(type(cfg.get('append_routes', False)) is bool
             and (not cfg.get('append_routes') or cfg['mode'] == 'loopback'), '续排仅限核准的独立回环控制器')
-    return cfg
+    if site:
+        site.source = acceptance.resolve()
+    return site or cfg
 
 
 def idle_queue(data):
@@ -197,10 +213,11 @@ class DelayedPush(ValueError):
 
 
 class Unit:
-    def __init__(self, row, writable, mode):
+    def __init__(self, row, writable, mode, site=None):
         self.row = row
         self.name = row['id']
-        self.caps = capabilities(row, mode)
+        self.caps = capabilities(row, mode, site)
+        self.order_required = bool(site and site.get('business_orders'))
         self.wire = Connection(
             lambda p: (row['host'], row['base'] + p - 19204),
             row['version'],
@@ -262,7 +279,7 @@ class Unit:
         self.stamp, self.resolved = (source, count), p
         return p
 
-    def identify(self):
+    def identify(self, *, safety_stop=False):
         info = self.wire.call(1000)
         require(
             all(
@@ -274,6 +291,9 @@ class Unit:
             '控制器身份或车型不符',
         )
         require(info['version'] == self.row.get('firmware', info['version']), '控制器软件版本与配置不符')
+        if self.order_required and not safety_stop:
+            from field.robokit_onboard import capable
+            require(capable(info), '车端未明确启用业务等待队列，禁止提前接单和运动')
         self.info = info
         self.verified = time.monotonic()
         return info
@@ -283,9 +303,12 @@ class Unit:
 
     def guard(
         self, *, idle=True, own=True, permit=True, reach=0.0, paused=False,
-        loaded=None, reserve_soc=0.0, leaving=False,
+        loaded=None, reserve_soc=0.0, leaving=False, safety_stop=False,
     ):
-        self.identify()
+        if safety_stop:
+            self.identify(safety_stop=True)
+        else:
+            self.identify()
         p = self.observe()
         if own:
             require(self.owned(self.wire.call(1060)) and self.owned(p.get('current_lock')), '未确认本连接持有控制权')
@@ -414,16 +437,23 @@ class Unit:
         return result
 
 
-class Commissioning(Registry, DeviceOperations, SpatialMaps):
+class Commissioning(FleetStartup, Registry, DeviceOperations, SpatialMaps):
     def __init__(self, dispatch, cfg, enable):
         self.dispatch, self.db, self.cfg = dispatch, dispatch.db, cfg
-        self.lab = cfg['mode'] == 'loopback'
+        self.site = cfg if isinstance(cfg, SiteConfig) else None
+        self.scope = self.site.scope if self.site else None
+        if self.site:
+            self.site.check(cfg)
+        self.simulated = cfg['mode'] == 'loopback'
+        self.lab = self.simulated and not self.site
+        require(workshop_enabled(self) or not (cfg.get('zoning') or cfg.get('business_orders')
+                or cfg.get('append_routes')), '未经核准不能启用分色调度或车端队列')
         self.writable = enable and cfg.get('write', False)
         self.motion = self.writable and cfg.get('allow_motion', False)
         self.profiles = {
-            r['id']: capabilities(r, cfg['mode']) for r in cfg['vehicles'] + cfg.get('reserve', [])
+            r['id']: capabilities(r, cfg['mode'], self.site) for r in cfg['vehicles'] + cfg.get('reserve', [])
         }
-        require(self.lab or not self.motion or len(cfg['vehicles']) == 1, '现场多车运动尚未核定')
+        require(workshop_enabled(self) or not self.motion or len(cfg['vehicles']) == 1, '现场多车运动尚未核定')
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.error = ''
@@ -476,12 +506,21 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 for v, data in self.db.execute('SELECT vehicle,body FROM rk_road_holds WHERE active=1')
             }
             profile = [cfg['warehouse'], cfg['vehicles']]
+            # No implicit migration of a lab, legacy or survey database. Reviewed
+            # revisions may extend the map list, never alter a live map or roster.
+            if self.site:
+                binding = [self.site.purpose, self.scope, self.site.snapshot]
+                if 'rk_profile' in state:
+                    require(state.get('rk_site') == binding, '运行库与核准用途或参数不符，请用对应独立库')
+                state['rk_site'] = binding
+            else:
+                require('rk_site' not in state, '本库必须使用原车队核准单启动')
             require(state.setdefault('rk_profile', profile) == profile, '运行库绑定的站场或车队配置不一致')
             require(state.setdefault('rk_zoning', cfg.get('zoning')) == cfg.get('zoning'),
                     '禁止变更运行库的车间通行权限')
             self.load_registry(state)
             self.load_obstacles(state)
-            require(self.lab or not self.motion or len(self.roster) == 1, '现场禁止多车自动运行')
+            require(workshop_enabled(self) or not self.motion or len(self.roster) == 1, '现场禁止多车自动运行')
             dispatch.store_state(state)
             self.mid = state.get('map_id')
             self.pending = state.get('rk_pending')
@@ -496,8 +535,14 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
             self.tokens = state.get('rk_tokens', {})
             self.geometry = dispatch.map(self.mid) if self.mid else None
             self.doc = dispatch.map(self.mid, raw=True) if self.mid else None
+            if self.site:
+                require(not self.reference, '现场核准禁止参考图通行')
+                if self.doc:
+                    self.site.approved_map(self.doc)
+                if self.pending:
+                    self.site.approved_map(dispatch.map(self.pending, raw=True))
         self.units = {
-            n: Unit(self.catalog[n], self.writable, cfg['mode'])
+            n: Unit(self.catalog[n], self.writable, cfg['mode'], self.site)
             for n, r in self.roster.items()
             if r['connected']
         }
@@ -608,7 +653,7 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 if name not in self.roster:
                     continue
                 record = self.roster[name]
-                telemetry = {'online': False, 'mode': 'tcp', 'simulated': self.lab}
+                telemetry = {'online': False, 'mode': 'tcp', 'simulated': self.simulated}
                 unit = self.units.get(name)
                 if unit:
                     try:
@@ -636,9 +681,21 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 )
         return result
 
+    def check_install(self, u, doc):
+        with u.serial:
+            try:
+                u.guard(loaded=False)
+                maps = u.wire.call(1300).get('maps')
+                require(isinstance(maps, list), '缺少地图清单')
+                name = doc['header']['mapName']
+                if name in maps:
+                    require(same_map(u.wire.call(4011, {'map_name': name}), doc), '同名地图内容不符')
+            except (OSError, ValueError) as exc:
+                raise ValueError(f'{u.name} {exc}') from exc
+
     def install(self, u, doc, spatial=None):
         with u.serial:
-            u.guard()
+            u.guard(loaded=False if self.site else None)
             call = u.wire.call
             name = doc['header']['mapName']
             maps = call(1300).get('maps')
@@ -666,7 +723,7 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 call(2025 if combined else 4010, spatial if spatial is not None else doc)
             stored = call(4011, request)
             require(same_map(stored, doc), '同名地图内容不符，禁止覆盖')
-            u.guard()
+            u.guard(loaded=False if self.site else None)
             if not combined:
                 call(2022, request)
             end = time.monotonic() + 8
@@ -751,6 +808,11 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
             require(re.fullmatch('[A-Za-z0-9_-]+', geo['name']), '控制器图名限英文字母、数字、下划线与短横线')
             require(type(reference) is bool and (not reference or self.lab), '参考图通行仅限隔离验证')
             self.validate_graph(doc, geo, reference=reference)
+            if self.site:
+                self.site.approved_map(doc)
+                checks = [self.pool.submit(self.check_install, u, doc) for u in self.units.values()]
+                errors = [str(f.exception()) for f in checks if f.exception() is not None]
+                require(not errors, '整队预检未通过，未下发地图。' + ' / '.join(errors[:3]))
             self.pending = mid
             self.persist(rk_pending=mid, map_cutover={'old': self.mid, 'target': mid})
             self.event('*', 'map-staged', mid)
@@ -861,11 +923,14 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                     for key, prop in (('vehicle_id', 'id'), ('model', 'model'), ('id', 'device'))
                 )
                 return dict(
-                    identity_matches=matches, device=info, lock=call(1060), scan=call(1025), tasks=call(1110)
+                    identity_matches=matches and info.get('version') == u.row.get('firmware', info.get('version')), device=info, lock=call(1060), scan=call(1025), tasks=call(1110)
                 )
             if op == 'device_history':
                 return dict(records=self.device_history(u, body.get('ticket')))
-            u.identify()
+            if op in ('stop', 'soft_stop', 'fork_stop', 'release'):
+                u.identify(safety_stop=True)
+            else:
+                u.identify()
             if op == 'review_effect':
                 return self.review_effect(u, body.get('ticket'))
             if op == 'device':
@@ -925,9 +990,12 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                     call(2000)
                 return self.stop_feedback(u, op)
             self.fence()
+            if self.scope == 'workshop':
+                require(op not in ('jog', 'scan', 'fork', 'raise', 'lower', 'translate', 'rotate', 'arc'),
+                        '分色调度期间不可单车点动、建图或手动升降，请使用单车隔离调试')
             if op == 'release':
                 require(not self.scan, '请先完成扫图')
-                u.guard(permit=False)
+                u.guard(permit=False, safety_stop=True)
                 self.event(name, op)
                 call(4006)
                 require(call(1060).get('locked') is False, '释放控制权未确认')
@@ -1050,10 +1118,11 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                 return self.scan
             if op == 'jog':
                 require(self.motion and len(self.roster) == 1 and not self.pending, '仅开放单车调试')
+                require(not self.site or self.supports('manual_motion', name), '未核准单车点动')
                 p = u.guard(permit=False)
                 check_permits(p)
                 actual = u.live_permits(p)
-                verify_stopped(u.caps, p.get('fork'), actual['fork'])
+                verify_stopped(u.caps, p.get('fork'), actual['fork'], loaded=False)
                 if self.scan:
                     require(
                         self.scan == dict(vehicle=name, state='scanning')
@@ -1192,6 +1261,8 @@ class Commissioning(Registry, DeviceOperations, SpatialMaps):
                     point = next(p for p in self.doc['advancedPointList'] if p['instanceName']==station)
                     require(point.get('ignoreDir') or abs(math.remainder(angle-point['dir'],math.tau))<.0001,
                             '车位方向必须符合当前标定')
+                    if self.site and self.workshop_role(station) == 'home':
+                        require(self.cfg['zoning']['homes'][name] == station, '只能定位到本车核准车位')
                     # Only dedicated homes are pairwise clear by construction at first commissioning.
                     if self.workshop_role(station)!='home':
                         target=self.roads().stop_cells(station)

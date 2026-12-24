@@ -6,6 +6,7 @@ No movement is sent until a complete collision-free continuation is available fo
 from collections import Counter
 import time
 import uuid
+from field.robokit_deployment import workshop_enabled
 from field.robokit_evidence import require
 from field.robokit_roads import CellMask
 from field.robokit_rotation import transferable
@@ -62,7 +63,7 @@ class GarageRotations:
         case = self.cases.get(job['rotation_id'])
         n = job['vehicle']
         require(
-            self.lab
+            workshop_enabled(self)
             and case
             and case.get('kind') == 'split_cycle'
             and case.get('workcells')
@@ -138,7 +139,7 @@ class GarageRotations:
         observations after each arrival.
         """
         if (
-            not self.lab
+            not workshop_enabled(self)
             or not self.cfg.get('zoning')
             or not self.cfg.get('reroute', True)
             or self.barrier_cells
@@ -307,7 +308,7 @@ class GarageRotations:
         names = case['members']
         if (
             not self.cfg.get('zoning')
-            or not self.lab
+            or not workshop_enabled(self)
             or not 2 <= len(names) <= 6
             or self.barrier_cells
             or self.closures

@@ -65,18 +65,91 @@ class MapTrial:
             self.page.locator('#map-import button[type=submit]').click()
         return resp.value
 
+    def start_reviewed(self):
+        t = self.t
+        state = t.state()
+        deployment = state['deployment']
+        assert deployment['scope'] == 'workshop' and deployment['purpose'] == 'rehearsal'
+        assert state['simulated'] and deployment['reference'] == 'LOOPBACK-ONLY'
+        assert all(x['host'] == '127.0.0.1' for x in state['roster']['catalog'])
+        self.go('/vehicles')
+        self.page.locator('#rk-deployment').click()
+        for selector in ('rk-inspect', 'rk-claim', 'rk-release-all', 'rk-claim'):
+            with self.page.expect_response(lambda r: r.url.endswith('/api/field/startup'), timeout=90000) as call:
+                self.page.locator('#'+selector).click()
+            assert call.value.ok, call.value.text()
+            data = call.value.json()
+            self.log.setdefault('startup', []).append(data)
+            assert data['complete'] and len(data['rows']) == 100, [x for x in data['rows'] if not x['ready']][:3]
+            assert all(row['owned'] == (selector == 'rk-claim') for row in data['rows'])
+            if selector == 'rk-claim':
+                expect(self.page.locator('#rk-startup-state')).to_contain_text('持有 100 台')
+        self.capture('fleet-ownership')
+        wait(lambda: all(s['owned'] for s in t.state()['vehicles'].values()))
+        for op in ('jog', 'raise', 'scan'):
+            self.reject(op, lambda: t.command(op, direction='forward'))
+        self.reject('profile', lambda: t.api('field/startup', dict(op='release', confirm=True,
+                    deployment={**deployment, 'revision': 0})))
+
+    def reject(self, key, action):
+        try:
+            action()
+            raise AssertionError('操作未拦截 ' + key)
+        except ValueError as exc:
+            assert exc.args[0] == 409, exc
+            self.log.setdefault('protected', {})[key] = str(exc)
+
+    def map_review(self, mid, changed, revision):
+        # A separate, explicitly simulated local review, never accepted for field hosts.
+        from robokit_commission import revise, check
+        root = latest(self.root)
+        t = self.t
+        self.reject('unapproved', lambda: t.api('field/map-application', dict(id=changed)))
+        self.reject('reference', lambda: t.api('field/map-application', dict(id=mid, reference=True)))
+        t.command('release', 'V100')
+        wait(lambda: not t.state()['vehicles']['V100']['owned'])
+        self.reject('last-unowned', lambda: t.api('field/map-application', dict(id=mid)))
+        assert not t.state()['deployment']['pending'] and not t.state()['active_map_id']
+        assert all(not t.command('maps', key)['maps'] for key in t.state()['vehicles'])
+        t.command('acquire', 'V100')
+        self.apply(mid)
+        self.go('/maps')
+        expect(self.row(changed).locator('[data-field-map-apply]')).to_be_disabled()
+        source, target = root/'config.json', root/'acceptance.json'
+        old = check(source, target)
+        assert old.purpose == 'rehearsal' and old.reference == 'LOOPBACK-ONLY'
+        assert all(r['host'] == '127.0.0.1' for r in old['vehicles']) and not target.is_symlink()
+        record = revise(old, revision)
+        assert record['purpose'] == 'rehearsal' and record['configuration']['mode'] == 'loopback'
+        record.update(reference='LOOPBACK-REVIEW-2', checks=dict.fromkeys(record['checks'], True))
+        save(self.out, 'original', read(target))
+        save(self.out, 'next', record)
+        (self.out/'next.json').replace(target)
+        with self.page.expect_response(lambda r: r.url.endswith('/api/field/reviewed-maps'), timeout=90000) as resp:
+            self.page.locator('#rk-refresh-maps').click()
+        assert resp.value.ok, resp.value.text()
+        assert t.state()['active_map_id'] == mid
+        expect(self.row(changed).locator('[data-field-map-apply]')).to_be_enabled(timeout=20000)
+        self.capture('reviewed')
+        self.log['maps'] = resp.value.json()['maps']
+
     def commission(self):
         t = self.t
         data = t.state()
         assert len(data['vehicles']) == 100 and data['active_map_id'] is None and not data['tasks']
-        for n, row in data['vehicles'].items():
-            if not row['owned']:
-                t.command('acquire', n)
-        wait(lambda: all(v['owned'] for v in t.state()['vehicles'].values()))
-        t.command('scan')
-        t.command('finish')
-        draft = t.command('result')['id']
-        before = t.api(f'maps/{draft}/edit')['map']
+        reviewed = bool(data.get('deployment'))
+        if reviewed:
+            self.start_reviewed()
+            draft = None
+        else:
+            for n, row in data['vehicles'].items():
+                if not row['owned']:
+                    t.command('acquire', n)
+            wait(lambda: all(v['owned'] for v in t.state()['vehicles'].values()))
+            t.command('scan')
+            t.command('finish')
+            draft = t.command('result')['id']
+            before = t.api(f'maps/{draft}/edit')['map']
         original = self.load(self.root / 'demo.smap')
         assert original.ok, original.text()
         mid = original.json()['id']
@@ -91,7 +164,8 @@ class MapTrial:
         editor = self.page.frame_locator('#editor-frame')
         expect(editor.locator('#saveState')).to_have_text('已载入')
         self.capture('editor')
-        editor.locator('#routeBuffer').fill('1.9')
+        buffer = 2.5 if reviewed else 1.9
+        editor.locator('#routeBuffer').fill(str(buffer))
         editor.locator('#routeBuffer').press('Tab')
         with self.page.expect_response(
             lambda r: r.url.endswith('/edit') and r.request.method == 'POST'
@@ -101,7 +175,7 @@ class MapTrial:
         changed = call.value.json()['id']
         assert mid != changed
         revision = t.api(f'maps/{changed}/edit')['map']
-        assert revision['coil'] == self.doc['coil'] and revision['navigation']['route_buffer'] == 1.9
+        assert revision['coil'] == self.doc['coil'] and revision['navigation']['route_buffer'] == buffer
         assert revision['advancedCurveList'] == self.doc['advancedCurveList']
         expected = copy.deepcopy(self.doc['advancedPointList'])
         for x in expected:
@@ -109,6 +183,8 @@ class MapTrial:
                 x['workcell']['map_version'] = revision['header']['version']
         assert expected == revision['advancedPointList']
         save(self.out, 'revision', dict(mid=mid, changed=changed, document=revision))
+        if reviewed:
+            self.map_review(mid, changed, revision)
         self.apply(changed)
         for key in ['coil', 'zone', 'heading', 'recognition', 'edge']:
             forged = copy.deepcopy(revision)
@@ -140,7 +216,7 @@ class MapTrial:
         self.capture('rejected')
         assert t.state()['active_map_id'] == changed
         self.apply(mid)
-        assert t.api(f'maps/{mid}/edit')['map'] == self.doc and t.api(f'maps/{draft}/edit')['map'] == before
+        assert t.api(f'maps/{mid}/edit')['map'] == self.doc and (reviewed or t.api(f'maps/{draft}/edit')['map'] == before)
         self.locate(mid)
 
     def locate(self, mid):

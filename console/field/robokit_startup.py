@@ -1,0 +1,93 @@
+"""Operator-triggered, stationary fleet commissioning. Never steer or set poses here."""
+from field.robokit_evidence import require
+
+
+class FleetStartup:
+    def deployment_view(self):
+        if self.site:
+            return dict(scope=self.scope, purpose=self.site.purpose, reference=self.site.reference,
+                        maps=list(self.site.maps), orders=bool(self.cfg.get('business_orders')),
+                        warehouse=self.cfg['warehouse'], map_id=self.mid, pending=self.pending,
+                        motion=self.motion, revision=self.revision)
+
+    def reload_maps(self, body):
+        from field.robokit_deployment import SiteConfig, canonical
+        from field.robokit_site import read_config, same_map
+
+        with self.lock:
+            self.fence()
+            require(self.scope == 'workshop' and not self.pending and not self.scan
+                    and set(body) == {'deployment', 'confirm'} and body['confirm'] is True
+                    and canonical(body['deployment']) == canonical(self.deployment_view()),
+                    '核准单、图版或切图状态已变化')
+            # The browser can request a re-read, never choose a file, sign off
+            # an approval, retire a map or change the active operating envelope.
+            updated = SiteConfig(dict(self.site), read_config(self.site.source))
+            require(updated.scope == self.scope and updated.purpose == self.site.purpose
+                    and updated.reference != self.site.reference
+                    and updated.maps.keys() > self.site.maps.keys()
+                    and all(same_map(updated.maps[n], old) for n, old in self.site.maps.items()),
+                    '仅可按新核准单新增图名，禁止替换现有地图、车辆或参数')
+            self.event('*', 'map-approval', dict(previous=self.site.reference, current=updated.reference,
+                                                added=sorted(updated.maps.keys() - self.site.maps.keys())))
+            self.site.reference = updated.reference
+            self.site.maps = updated.maps
+            return self.deployment_view()
+
+    def check_controller(self, name):
+        unit = self.units.get(name)
+        if not unit:
+            return dict(id=name, ready=False, detail='本车已断开')
+        with unit.serial:
+            try:
+                p = unit.guard(own=False, loaded=False)
+                lock = unit.wire.call(1060)
+                owned = unit.owned(lock) and unit.owned(p.get('current_lock'))
+                free = lock.get('locked') is False and p.get('current_lock', {}).get('locked') is False
+                require(owned or free, '已有控制方或推送与查询不一致')
+                return dict(id=name, ready=True, owned=owned, version=unit.info['version'],
+                            station=p.get('current_station'), detail='本服务持有' if owned else '可申请控制权')
+            except (ValueError, OSError, AttributeError, TypeError, KeyError) as error:
+                return dict(id=name, ready=False, detail=str(error)[:200] or '状态回读失败')
+
+    def startup(self, body):
+        with self.lock:
+            require(self.site and not self.error and not self.stop.is_set(), '本部署未启用整队核对')
+            op = body.get('op')
+            require(op in ('inspect', 'acquire', 'release') and set(body) == (
+                {'op'} if op == 'inspect' else {'op', 'deployment', 'confirm'}
+            ), '只允许核对、明确申请或释放本车队控制权')
+            require(not self.busy and not self.open_jobs() and not self.scan and not self.fork_request
+                    and not self.device_intent and not self.road_holds, '存在在途任务、扫图或未决控制，禁止整队调试')
+            if op != 'inspect':
+                self.fence()
+                from field.robokit_deployment import canonical
+                require(self.scope == 'workshop' and body['confirm'] is True
+                        and canonical(body['deployment']) == canonical(self.deployment_view()),
+                        '须在最新核准单和车辆清单上确认操作')
+            # Read the whole fleet before the first 4005/4006. A foreign owner or
+            # an unhealthy device prevents every write, including to healthy peers.
+            rows = list(self.pool.map(self.check_controller, self.roster))
+            passed = all(row['ready'] for row in rows)
+            changed = []
+            if op != 'inspect' and passed:
+                for row in rows:
+                    name = row['id']
+                    if row['owned'] == (op == 'acquire'):
+                        continue
+                    try:
+                        # Re-use the normal per-vehicle control path. Never steal
+                        # ownership or retry an indeterminate write.
+                        check = self.check_controller(name)
+                        require(check['ready'] and check['owned'] == row['owned'], '控制权或车辆状态已变化')
+                        reply = self._operate(dict(op=op, vehicle=name))
+                        require(reply.get('owned') is (op == 'acquire'), '控制权回读不符')
+                        row.update(owned=reply['owned'], detail='已确认持有' if reply['owned'] else '已确认释放')
+                        changed.append(name)
+                    except (ValueError, OSError, TypeError, KeyError) as error:
+                        row.update(ready=False, detail='停止后续操作，请重新核对。' + str(error)[:200])
+                        passed = False
+                        break
+            if op != 'inspect':
+                self.event('*', 'fleet-' + op, dict(confirmed=changed, complete=passed))
+            return dict(op=op, complete=passed, changed=changed, rows=rows)

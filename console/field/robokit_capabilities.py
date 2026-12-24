@@ -4,7 +4,7 @@ from field.robokit_contract import GROUPS, SHAPE_PAGES, validate_variants
 from field.robokit_evidence import require
 
 # These are server functions, not advertised RoboKit model features. The installer
-# selects a subset for a particular device. Live deployments retain their old ceiling.
+# selects a subset for a particular device. Unreviewed deployments retain their old ceiling.
 FUNCTIONS = frozenset(
     {
         'multi',
@@ -64,11 +64,13 @@ def checked_names(value, allowed, label):
     return frozenset(value)
 
 
-def validate_device(row, loopback):
+def validate_device(row, loopback, site=None):
+    # A rehearsal on a loopback socket must have exactly the field restrictions.
+    loopback = loopback and site is None
     if 'performance' in row:
         from field.robokit_policy import validate_vehicle_performance
 
-        require(loopback, '现场车辆不能套用试验性能模型')
+        require(loopback or site is not None and site.scope == 'workshop', '现场车辆不能套用试验性能模型')
         validate_vehicle_performance(row['performance'])
     interfaces = checked_names(row.get('interfaces', []), GROUPS, '接口清单')
     features = checked_names(row.get('features', []), FUNCTIONS, '业务清单')
@@ -120,7 +122,11 @@ def validate_device(row, loopback):
         and 0 < kg <= 2000,
         '车型载荷或叉高范围无效',
     )
-    if not loopback:
+    if site is not None:
+        from field.robokit_deployment import SiteConfig, validate_site_device
+        require(isinstance(site, SiteConfig) and row in site['vehicles'], '未核准的设备档案')
+        validate_site_device(row, site.scope)
+    elif not loopback:
         require(
             not features
             and interfaces <= {'diagnostics', 'sensors', 'bin', 'tools', 'geo'}
@@ -143,13 +149,14 @@ class Capabilities:
         return type(value) in (float, int) and self.minimum <= value <= self.maximum
 
 
-def capabilities(row, mode):
-    validate_device(row, mode == 'loopback')
+def capabilities(row, mode, site=None):
+    validate_device(row, mode == 'loopback', site)
+    require(site is None or site['mode'] == mode, '核准单的连接类型错误')
     # A field address can never opt into any loopback-only operation even if
     # this class is called from a test without going through the CLI parser.
     isolated = mode == 'loopback' and row['host'] == '127.0.0.1' and 20000 <= row['base'] <= 65438
     require(mode in ('loopback', 'field') and (mode == 'field' or isolated), '隔离车地址或端口无效')
-    enabled = frozenset(row.get('features', FUNCTIONS)) if isolated else frozenset()
+    enabled = frozenset(row.get('features', FUNCTIONS)) if isolated or site is not None else frozenset()
     return Capabilities(
         enabled,
         frozenset(row.get('interfaces', ())),

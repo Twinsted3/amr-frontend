@@ -114,7 +114,7 @@
   const height=one('.debug-fork-target input');
   height.id='rk-height';height.min='.085';height.max='1.6';height.value='.22';
   button(one('.debug-fork form'),'fork_stop','停止货叉','debug-stop');
-  $('debug-fork-feedback').nextElementSibling.textContent='升降步长 0.05 m。定高仅限模拟空载。';
+  $('debug-fork-feedback').nextElementSibling.textContent='升降步长 0.05 m。仅限已核准的空载车辆。';
   const bar=one('.debug-charge-bar');
   const cp=select(bar,'rk-cp','充电点'), leave=select(bar,'rk-leave','驶离站');
   const power=one('.debug-charge-bar .debug-note');
@@ -191,6 +191,8 @@
     const map=data.active_map_id;
     if(mapId!==map){mapId=map;x.value=y.value='';}
     const shop=data.workshop;
+    const workshop=data.deployment?.scope==='workshop', survey=data.deployment?.scope==='survey';
+    $('debug-fork-feedback').nextElementSibling.textContent=workshop?'分色调度时由搬运任务控制货叉，手动升降请使用单车调试。':'升降步长 0.05 m。仅限已核准的空载车辆。';
     if(shop){
       const allowed=(k,roles)=>shop.stations[k]?.[0]===shop.cars[name]&&
         (roles.includes(shop.stations[k][1])||k===shop.homes[name]);
@@ -232,7 +234,7 @@
     diagnosis.hidden=!v.operations?.includes('runtime');
     clearErrors.hidden=!v.operations?.includes('clear_errors');
     if(v.fault)status.textContent+=' · '+v.fault;
-    nav.textContent=has('manual_motion')?'单次点动 250 ms · 导航'+({0:'空闲',2:'运动中',3:'已暂停',4:'已结束',5:'异常',6:'已取消'})[v.navigation]:
+    nav.textContent=workshop?'单车点动和建图请使用单车调试。':has('manual_motion')?'单次点动 250 ms · 导航'+({0:'空闲',2:'运动中',3:'已暂停',4:'已结束',5:'异常',6:'已取消'})[v.navigation]:
       '点动限时 250 ms。定量调试未开放。';
     $('debug-fork-feedback').textContent=Number.isFinite(v.fork?.fork_height)?
       '货叉高度 '+v.fork.fork_height.toFixed(3)+' m'+(data.fork_request?.vehicle===name?' · 等待稳定':''):'货叉高度未上报';
@@ -281,6 +283,8 @@
         ok=motionAllowed&&(op==='cancel_debug'||debugEmpty)&&has('manual_motion')&&!scan.vehicle&&Object.keys(data.vehicles).length===1;
       else if(op==='soft_reset')ok=ok&&has('reset');
       else if(!['release','stop','soft_stop','fork_stop'].includes(op))ok=false;
+      if(workshop&&['scan','jog','raise','lower','fork','translate','rotate','arc'].includes(op))ok=false;
+      if(survey&&((op==='jog'&&!has('manual_motion'))||['translate','rotate','arc','include'].includes(op)))ok=false;
       if(restricted&&['scan','jog','translate','rotate','arc'].includes(op))ok=false;
       if(review?.ticket&&!['stop','fork_stop','soft_stop','status','verify','verify_obstacles','diagnose','maps','acquire'].includes(op))ok=false;
       binding.enabled=Boolean(!pending&&ok);

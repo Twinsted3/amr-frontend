@@ -15,6 +15,7 @@ from concurrent.futures import wait as wait_for_workers
 from contextlib import contextmanager
 from functools import lru_cache
 
+from field.robokit_deployment import workshop_enabled
 from field.operations import TASK_ID
 from field.task_records import TABLES as CAS_TABLES, UUID as CAS_UUID
 from field.robokit_roads import CellMask, Roads, RoadOperations
@@ -230,6 +231,10 @@ class RoboKitFleet(
 
     def validate_graph(self, doc, geo, *, reference=False):
         zoning = getattr(self, 'cfg', {}).get('zoning')
+        RoboKitFleet.validate_layout(doc, geo, zoning, reference=reference)
+
+    @staticmethod
+    def validate_layout(doc, geo, zoning, *, reference=False):
         validate_workshop(doc, zoning)
         require(not reference or not zoning, '车间权限不可降级为参考图')
         require(geo['edges'] and not doc.get('advancedLineList'), '需先布站并连接有向曲线')
@@ -385,7 +390,7 @@ class RoboKitFleet(
     def start_committed(self, job, unit, claim):
         worker=self.pool.submit(self.transmit, job, unit, claim)
         if (job.get('conflict') and job.get('approach_stop') and not job.get('rotation_id') and job['leg']==0
-                and self.cfg.get('zoning') and self.lab):
+                and self.cfg.get('zoning') and workshop_enabled(self)):
             # Give the sender time for its serial, independently verified TCP
             # preflight before the next CPU-heavy offer comparison. A timeout
             # releases only this scheduling turn, never a permit or the vehicle.
@@ -722,7 +727,7 @@ class RoboKitFleet(
                     spec['work'] = {'options': options}
             else:
                 require(
-                    record['map_id'] == self.mid and (record['endPoint'] or self.lab) and record['endPos'],
+                    record['map_id'] == self.mid and (record['endPoint'] or workshop_enabled(self)) and record['endPos'],
                     '请确认图版、目标和驶离点',
                 )
                 self.validate_record(record)
@@ -825,6 +830,19 @@ class RoboKitFleet(
                 return self.change_policy(body)
             if op in ('close_path', 'open_path', 'cancel_path_request'):
                 return self.change_path(body)
+            if op == 'map_submit':
+                orders = body.get('orders')
+                require(self.cfg.get('zoning') and self.can_run() and self.mid == body.get('map_id')
+                        and set(body) == {'map_id', 'operation', 'orders'}
+                        and isinstance(orders, list) and len(orders) == 1 and isinstance(orders[0], dict)
+                        and set(orders[0]) <= {'id', 'type', 'robot', 'pickup', 'target', 'priority'}
+                        and orders[0].get('type') in ('transport', 'move', 'charge')
+                        and (orders[0]['type'] != 'charge' or orders[0].get('robot')),
+                        '请核对地图派单权限、图版和所选站点')
+                with self.dispatch.lock:
+                    require(self.dispatch.state().get('preview_map_id') == self.mid, '预览图与生效图不一致')
+                    self.submit(orders, self.mid, received_ns)
+                return {'received': 1}
             if op == 'submit':
                 self.submit(body.get('orders'), body.get('map_id'), received_ns)
                 return {'received': len(body['orders'])}
@@ -1828,7 +1846,7 @@ class RoboKitFleet(
         return idle, areas
 
     def ordinary_stop(self, job):
-        return (self.lab and self.cfg.get('zoning') and job['kind'] in EMPTY
+        return (workshop_enabled(self) and self.cfg.get('zoning') and job['kind'] in EMPTY
                 and not any(job.get(k) for k in ('windows','rotation_id','dependency','next_job','cut','change'))
                 and job.get('gate') in self.cfg.get('holding_stations',())
                 and self.workshop_role(job['gate']) == 'stop')
@@ -1997,7 +2015,7 @@ class RoboKitFleet(
 
     def can_serve_before_charge(self, name, j, idle, areas):
         """An optional forecast must not take the only exit from a ready business order."""
-        if (not self.lab or not self.cfg.get('business_orders') or self.policy['mode'] != 'adaptive'
+        if (not workshop_enabled(self) or not self.cfg.get('business_orders') or self.policy['mode'] != 'adaptive'
                 or self.cfg.get('charging_strategy') == 'fixed' or selected_vehicle(j)
                 or j.get('stock_after') or j.get('waiting_for') or j['kind'] not in ('move','transport','return')):
             return False
@@ -2287,7 +2305,7 @@ class RoboKitFleet(
         # garage approach independent of the first truck. Keep stock validation
         # unchanged, and give ready traffic first choice of vehicles and routes.
         self.material_holds = {}
-        if self.lab and self.cfg.get('zoning', {}).get('initial_stock') and not self.barrier_cells:
+        if workshop_enabled(self) and self.cfg.get('zoning', {}).get('initial_stock') and not self.barrier_cells:
             by_id = {j['id']:j for j in jobs}
             ready_ids = {j['id'] for j in available}
             for j in pending:
@@ -2341,7 +2359,7 @@ class RoboKitFleet(
                 self.prepare_quotes(ready,idle)
             else:
                 self.rank_pending(ready, idle)
-            departures = initialize and self.lab and self.cfg.get('zoning') and all(
+            departures = initialize and workshop_enabled(self) and self.cfg.get('zoning') and all(
                 self.cases[j['yield_order']].get('kind') == 'idle_release' for j in ready
             )
             senders = self.grant_pending(ready, idle, areas, moving, stops, {}, departures=departures)
@@ -2691,7 +2709,7 @@ class RoboKitFleet(
         return waiting
 
     def can_run(self):
-        return self.motion and not (
+        return self.motion and getattr(self, 'scope', None) != 'survey' and not (
             self.stop.is_set()
             or self.error
             or self.barrier_pending
@@ -2867,7 +2885,8 @@ class RoboKitFleet(
                 for n in self.roster
             }
             can = (
-                self.writable
+                self.scope != 'survey'
+                and self.writable
                 and not self.error
                 and not self.scan
                 and not self.busy
@@ -2892,7 +2911,8 @@ class RoboKitFleet(
                 point_types={p['instanceName']: p['className'] for p in self.doc['advancedPointList']}
                 if self.mid
                 else {},
-                simulated=self.lab,
+                simulated=self.simulated,
+                deployment=self.deployment_view(),
                 writable=self.writable,
                 motion=self.motion,
                 scan=self.scan,
@@ -2903,7 +2923,7 @@ class RoboKitFleet(
                 path_pending=self.closure_pending,
                 deferred_path=self.deferred_path,
                 path_names=list(self.edge_names) if self.mid and self.routing_graph() else [],
-                intake=dict(csv=True, save_execute=True, automatic_exit=self.lab),
+                intake=dict(csv=True, save_execute=True, automatic_exit=workshop_enabled(self)),
                 workshop=(dict(stock=self.workshop_stock(), stations=self.cfg['zoning']['stations'],
                                cars={n: self.cfg['zoning']['stations'][h][0]
                                      for n,h in self.cfg['zoning']['homes'].items()},
@@ -2914,6 +2934,8 @@ class RoboKitFleet(
                     apply_map=bool(can),
                     apply_map_reason=''
                     if can
+                    else '单车调试仅建图，应用分色地图请使用已核准车队'
+                    if self.scope == 'survey'
                     else '请先核实当前图版并具名解除动态障碍物'
                     if self.barriers or self.barrier_pending
                     else '请检查控制权限、扫图和未结任务',

@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 
+from field.robokit_deployment import workshop_enabled
 from field.robokit_evidence import require
 from field.robokit_site import now
 from field.robokit_tcp import Rejected
@@ -51,7 +52,7 @@ def pending_ticket(j):
 
 class OnboardOrders:
     def check_business_channel(self, u):
-        require(self.lab and self.cfg.get('business_orders') and self.cfg.get('zoning'),
+        require(workshop_enabled(self) and self.cfg.get('business_orders') and self.cfg.get('zoning'),
                 '当前部署未核准车端业务队列')
         self.verify_active(u)
         p = u.observe()
@@ -393,7 +394,7 @@ class OnboardOrders:
                 self.waiting[j['id']] = '等待原车核对 ' + str(exc)
 
     def deliver_waiting(self, pending, available, jobs):
-        if not self.lab or not self.cfg.get('business_orders'):
+        if not workshop_enabled(self) or not self.cfg.get('business_orders'):
             return available
         by_id = {x['id']: x for x in jobs}
         active = {x['vehicle']: x for x in jobs if x.get('vehicle')}
@@ -560,7 +561,7 @@ class OnboardOrders:
         ticket = j.get('onboard')
         if not ticket or ticket.get('grant') != j['grant'] or j['leg'] != 0:
             return
-        require(self.lab and self.cfg.get('business_orders') and capable(u.info)
+        require(workshop_enabled(self) and self.cfg.get('business_orders') and capable(u.info)
                 and ticket['order']['vehicle'] == u.name and ticket['order']['job'] == j['id']
                 and ticket['receipt']['task_id'] == j['segments'][0]['task_id'],
                 '当前车辆的业务受理记录或任务段号不符')

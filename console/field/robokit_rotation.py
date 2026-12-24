@@ -3,6 +3,7 @@ from heapq import heappop, heappush
 from itertools import count
 import time
 
+from field.robokit_deployment import workshop_enabled
 from field.robokit_orders import EMPTY
 
 
@@ -71,7 +72,7 @@ def vacancy_search(site, case, by_id, idle, areas, budget=0.048):
     jobs = {n: by_id[case['jobs'][n]] for n in names}
     hauling = {n for n, j in jobs.items() if transferable(j, n)}
     if hauling and not (
-        site.lab
+        workshop_enabled(site)
         and site.cfg.get('zoning', {}).get('initial_stock')
         and all(
             not site.qualified(n, jobs[n]['spec'])
