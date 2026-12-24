@@ -649,6 +649,37 @@
     el('detail').append(panel);
   }
 
+  // Selection exclusions describe individual vehicles. Keep those counts
+  // distinct from the order's status and from independent charging jobs.
+  function dispatchFeedback(row) {
+    const feedback = row.detail || row.reason;
+    const standard = [['最新反馈', feedback]];
+    if (liveError || live.profile !== 'rk' || row.state !== 'queued' || !row.spec ||
+        row.spec.robot || row.vehicle || row.onboard || row.accepted_by || supportTask(row) ||
+        row.retired?.length || row.wire_sends?.length || row.prior_onboard?.length) return standard;
+
+    const exclusions = Object.entries(row.decision?.excluded || {}).filter(([,count])=>count > 0);
+    const matched = exclusions.some(([reason])=>reason === feedback);
+    const info = matched ? [['最新反馈', '自动选车中，等待符合条件的车辆']] : standard;
+    if (exclusions.length) info.push(['候选排除原因', exclusions.map(([reason,count])=>reason+' '+count+' 台').join('，')]);
+
+    const shop = live.workshop;
+    const zone = shop?.stations?.[row.spec.target]?.[0];
+    const color = ({B:'蓝',Y:'黄',G:'绿'})[zone];
+    if (!color || !shop.cars || !live.roster?.entries) return info;
+    const cars = Object.keys(shop.cars).filter(name=>shop.cars[name]===zone);
+    const included = cars.filter(name=>live.roster.entries[name]?.enabled);
+    const charging = live.tasks.filter(job=>job.kind==='charge' && !closed.has(job.state) &&
+      included.includes(job.vehicle || job.spec?.robot));
+    if (cars.length) info.push(['调度范围', color+'区纳入调度 '+included.length+' / '+cars.length+' 台']);
+    if (charging.length) {
+      const sample = charging.slice(0,3).map(job=>(job.vehicle || job.spec.robot)+' → '+job.spec.target+' · '+status(job,true)[1]);
+      if (charging.length > sample.length) sample.push('共 '+charging.length+' 笔');
+      info.push(['同区补能单',sample.join('，')+'。补能回证仅对应充电任务。']);
+    }
+    return info;
+  }
+
   function view(row) {
     const labels = [['编号', row.id], ['名称', row.taskName], ['状态', status(row, true)[1]],
       ['创建时间', row.created_at ? formatTime(row.created_at) : '—'], ['备注', row.desc]];
@@ -658,7 +689,7 @@
         ['必经点', row.waypoint?.join('、')], ['停靠点', parking(row)],
         ['运货高度', row.runHeight == null ? '—' : Number(row.runHeight).toFixed(2) + ' m'],
         ['是否循环', row.isCycle ? '是' : '否'], ['执行车辆', row.vehicle_id || row.robot || row.next_robot],
-        ['最新反馈', row.detail || row.reason]);
+        ...dispatchFeedback(row));
     }
     if(row.onboard?.receipt)labels.push(
       ['车端接单',row.onboard.order.vehicle+' · '+row.onboard.receipt.task_id],
