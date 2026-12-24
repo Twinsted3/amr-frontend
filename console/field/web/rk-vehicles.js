@@ -36,12 +36,12 @@
     if(!current)return;
     const survey=current.scope==='survey';
     const prefix=current.purpose==='rehearsal'?'回环演练':'现场';
-    deployment.textContent=prefix+' · '+(survey?'单车建图':'分色车队')+'核对';
+    deployment.textContent=prefix+' · '+(current.scope==='observe'?'首次接入':survey?'单车建图':'分色车队')+'核对';
     if(!dialog.open)return;
     const fresh=JSON.stringify(view)===JSON.stringify(current);
     if(!fresh && !pending)info.textContent='清单或图版已变化，请关闭后重新核对。';
     buttons.forEach((b,i)=>{
-      b.hidden=Boolean(i&&survey);
+      b.hidden=Boolean(i&&current.scope!=='workshop');
       b.disabled=pending||!fresh||Boolean(i&&!s.rk_writable);
     });
     heading.disabled=pending;
@@ -51,10 +51,11 @@
     view=snapshot.rk_deployment;
     const survey=view.scope==='survey';
     $('rk-startup-title').textContent=deployment.textContent;
-    $('rk-scope').textContent=[view.warehouse,'核准单 '+view.reference,
+    const observe=view.scope==='observe';
+    $('rk-scope').textContent=[view.warehouse,observe?'设备清单':'核准单 '+view.reference,
       snapshot.vehicles.length+' 台', !snapshot.rk_writable?'只读':view.motion?'已授权运动':'未授权运动',
-      survey?'二维扫描':view.orders?'车端等待队列':'仅空闲车辆即时接单'].join(' · ');
-    $('rk-guidance').textContent=survey?'请在单车隔离区进入调试，取权后可空载点动、升降叉和扫图。扫描完成后到地图管理下载草稿。':
+      observe?'仅查询':survey?'二维扫描':view.orders?'车端等待队列':'仅空闲车辆即时接单'].join(' · ');
+    $('rk-guidance').textContent=observe?'仅读取设备、固件、控制权和停车状态，不发送控制指令。请按铭牌核对车辆，在调试页查看每台设备的回读。':survey?'请在单车隔离区进入调试，取权后可空载点动、升降叉和扫图。扫描完成后到地图管理下载草稿。':
       '先核对全队并申请控制权，再到地图管理应用核准图，逐车确认实际位置。核对不会开车或更改定位。核准图名有 '+view.maps.join('、')+'。';
     info.textContent='核对时请确保车辆停稳、空载，无在途任务。';
     table.parentElement.parentElement.hidden=true;

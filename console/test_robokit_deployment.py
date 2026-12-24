@@ -16,7 +16,7 @@ from field.robokit_capabilities import capabilities
 from field.robokit_deployment import SiteConfig, draft, workshop_enabled, SURVEY, WORKSHOP
 from field.robokit_site import configuration, read_config
 from robokit_coil import Workshop, SOURCE
-from robokit_commission import form, prepare, revise
+from robokit_commission import form, observation, prepare, revise
 from robokit_local import configuration as simulated, rehearsal, check_settings
 from sim.robokit_survey import survey_anchors, survey_scan
 
@@ -80,6 +80,16 @@ class CommissioningTests(unittest.TestCase):
             bad['checks']['emergency_stop'] = value
             with self.assertRaises(ValueError):
                 self.check(cfg, bad)
+
+    def test_first_connection_profile_strips_write_permissions_and_extensions(self):
+        cfg, _ = self.survey()
+        req = dict(cfg, write=True, allow_motion=True, business_orders=True)
+        req['vehicles'][0].pop('firmware')
+        profile = configuration(write(self.root/'observer', observation(req)))
+        self.assertFalse(profile['write'] or profile['allow_motion'])
+        self.assertEqual(profile['mode'], 'field')
+        self.assertNotIn('business_orders', profile)
+        self.assertEqual(set(profile['vehicles'][0]), {'host','base','device','id','model','version'})
 
     def test_no_downgrade_or_experimental_write(self):
         cfg, record = self.survey()

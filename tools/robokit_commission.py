@@ -41,6 +41,14 @@ def form(scope):
     return request
 
 
+def observation(request):
+    """Produce a basic profile before firmware/feature sign-off. No command opt-in."""
+    fields = ('id', 'device', 'host', 'model', 'version', 'base')
+    rows = [{k: row[k] for k in fields} for row in request['vehicles']]
+    return dict(mode='field', warehouse=request['warehouse'], vehicles=rows,
+                write=False, allow_motion=False)
+
+
 def reviewed_policy(routes, original, homes, stock, kinematics):
     """Bind measured edits without deriving area permissions from a user-uploaded SMAP."""
     policy = deepcopy(original)
@@ -104,6 +112,9 @@ def main():
     template = commands.add_parser('template', help='生成空白现场安装表')
     template.add_argument('scope', choices=SCOPES)
     template.add_argument('output', type=Path)
+    read_only = commands.add_parser('observe', help='用地址和铭牌生成无写入权限的首次接入配置')
+    read_only.add_argument('request', type=Path)
+    read_only.add_argument('output', type=Path)
     align = commands.add_parser('align', help='按不共线同名点刚体配准二维扫描和分色路网')
     for key in ('scan', 'routes', 'anchors', 'output'):
         align.add_argument(key, type=Path)
@@ -125,6 +136,11 @@ def main():
     try:
         if args.action == 'template':
             write(args.output, form(args.scope))
+        elif args.action == 'observe':
+            from field.robokit_site import validate_config
+            cfg = validate_config(observation(read_config(args.request)))
+            write(args.output, cfg)
+            print('只读清单已生成，未连接现场设备。')
         elif args.action == 'align':
             doc = overlay(read_config(args.scan), read_config(args.routes), read_config(args.anchors),
                           name=args.name, version=args.version, purpose='field', reference=args.reference)

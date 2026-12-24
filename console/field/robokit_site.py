@@ -55,7 +55,10 @@ def read_config(path):
 
 
 def configuration(path, acceptance=None):
-    cfg = read_config(path)
+    return validate_config(read_config(path), acceptance)
+
+
+def validate_config(cfg, acceptance=None):
     require(
         isinstance(cfg, dict)
         and set(cfg)
@@ -685,6 +688,7 @@ class Commissioning(FleetStartup, Registry, DeviceOperations, SpatialMaps):
         with u.serial:
             try:
                 u.guard(loaded=False)
+                self.check_waiting_orders(u, ())
                 maps = u.wire.call(1300).get('maps')
                 require(isinstance(maps, list), '缺少地图清单')
                 name = doc['header']['mapName']
@@ -969,6 +973,8 @@ class Commissioning(FleetStartup, Registry, DeviceOperations, SpatialMaps):
                 p = u.observe()
                 require(stationary(p) and stationary(call(1005)), '车辆未停稳')
                 require(self.can_acquire(u, call(1110)), '存在未核对的在车任务')
+                if self.site:
+                    self.check_waiting_orders(u, self.open_jobs())
                 require(call(1060).get('locked') is False, '核对期间出现其他控制方')
                 self.event(name, op)
                 call(4005, {'nick_name': u.nick})

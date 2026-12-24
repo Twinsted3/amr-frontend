@@ -33,11 +33,11 @@ else:
 
 
 if __package__ == 'console.sim':
-    from ..vehicle_orders import ADDITIONAL, FEATURE, RECEIPT, SUBMISSION, VehicleOrders
+    from ..vehicle_orders import ADDITIONAL, FEATURE, QUEUE, RECEIPT, SUBMISSION, VehicleOrders
 else:
     if not __package__:
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from vehicle_orders import ADDITIONAL, FEATURE, RECEIPT, SUBMISSION, VehicleOrders
+    from vehicle_orders import ADDITIONAL, FEATURE, QUEUE, RECEIPT, SUBMISSION, VehicleOrders
 
 
 def scan_map(workshop=False):
@@ -553,7 +553,7 @@ class Controller(Motion, Vehicle):
                 return None
             monitor = self.equipment.observer
             target = monitor.target(op, data) if monitor else ''
-            if op == 6900 and isinstance(data, dict) and (SUBMISSION in data or RECEIPT in data or ADDITIONAL in data):
+            if op == 6900 and isinstance(data, dict) and (SUBMISSION in data or RECEIPT in data or ADDITIONAL in data or QUEUE in data):
                 # Only the on-board business application consumes this namespace.
                 # Device writes and manual IO keep their normal stopped-only checks.
                 if not (self.business and self.state_file and channel == 19210 and self.owner
@@ -587,6 +587,7 @@ class Controller(Motion, Vehicle):
                 result = dict(result)
                 result.pop(RECEIPT, None)
                 result.pop(ADDITIONAL, None)
+                result[QUEUE] = self.business.inventory(self.identity['vehicle_id'])
             if op == 1900 and self.business and isinstance(result, dict) and self.business.current:
                 result[RECEIPT] = self.business.status()
                 if self.business.others:

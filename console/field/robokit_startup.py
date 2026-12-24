@@ -9,6 +9,10 @@ class FleetStartup:
                         maps=list(self.site.maps), orders=bool(self.cfg.get('business_orders')),
                         warehouse=self.cfg['warehouse'], map_id=self.mid, pending=self.pending,
                         motion=self.motion, revision=self.revision)
+        if not self.writable:
+            return dict(scope='observe', purpose='rehearsal' if self.simulated else 'field',
+                        warehouse=self.cfg['warehouse'], map_id=self.mid, pending=self.pending,
+                        motion=False, revision=self.revision, maps=[], orders=False)
 
     def reload_maps(self, body):
         from field.robokit_deployment import SiteConfig, canonical
@@ -34,6 +38,14 @@ class FleetStartup:
             self.site.maps = updated.maps
             return self.deployment_view()
 
+    def check_waiting_orders(self, unit, jobs):
+        if not self.site:
+            return
+        from field.robokit_onboard import capable, check_waiting_inventory
+        if self.cfg.get('business_orders') or capable(unit.info):
+            require('io' in unit.caps.interfaces and capable(unit.info), '须先在原车核对车端业务队列能力')
+            check_waiting_inventory(unit.wire.call(1900), unit.name, jobs)
+
     def check_controller(self, name):
         unit = self.units.get(name)
         if not unit:
@@ -41,19 +53,22 @@ class FleetStartup:
         with unit.serial:
             try:
                 p = unit.guard(own=False, loaded=False)
+                self.check_waiting_orders(unit, ())
                 lock = unit.wire.call(1060)
                 owned = unit.owned(lock) and unit.owned(p.get('current_lock'))
                 free = lock.get('locked') is False and p.get('current_lock', {}).get('locked') is False
                 require(owned or free, '已有控制方或推送与查询不一致')
                 return dict(id=name, ready=True, owned=owned, version=unit.info['version'],
-                            station=p.get('current_station'), detail='本服务持有' if owned else '可申请控制权')
+                            station=p.get('current_station'), detail='本服务持有' if owned else ('可申请控制权' if self.writable else '未占用，本站只读'))
             except (ValueError, OSError, AttributeError, TypeError, KeyError) as error:
-                return dict(id=name, ready=False, detail=str(error)[:200] or '状态回读失败')
+                return dict(id=name, ready=False, version=unit.info.get('version'),
+                            detail=str(error)[:200] or '状态回读失败')
 
     def startup(self, body):
         with self.lock:
-            require(self.site and not self.error and not self.stop.is_set(), '本部署未启用整队核对')
             op = body.get('op')
+            require((self.site or op == 'inspect' and not self.writable)
+                    and not self.error and not self.stop.is_set(), '本部署未启用整队核对')
             require(op in ('inspect', 'acquire', 'release') and set(body) == (
                 {'op'} if op == 'inspect' else {'op', 'deployment', 'confirm'}
             ), '只允许核对、明确申请或释放本车队控制权')

@@ -13,7 +13,7 @@ from field.robokit_deployment import workshop_enabled
 from field.robokit_evidence import require
 from field.robokit_site import now
 from field.robokit_tcp import Rejected
-from vehicle_orders import ADDITIONAL, DEPTH, FEATURE, POWER_CONDITIONS, RECEIPT, SUBMISSION
+from vehicle_orders import ADDITIONAL, DEPTH, FEATURE, POWER_CONDITIONS, QUEUE, RECEIPT, SUBMISSION
 
 
 def capable(info):
@@ -43,6 +43,34 @@ def checked_receipt(data, ticket, state='waiting'):
         '未读到本车该业务的持久化受理回证，禁止发车或换车',
     )
     return result
+
+
+def check_waiting_inventory(data, name, jobs):
+    """Refuse to control a controller with a waiting order missing from our durable ledger."""
+    proof = data.get(QUEUE) if isinstance(data, dict) else None
+    require(isinstance(proof, dict) and proof.get('vehicle') == name and set(proof) == {'vehicle', 'waiting'},
+            '缺少本车明确的业务队列清单，不能推断为空')
+    ids = proof['waiting']
+    require(isinstance(ids, list) and len(ids) <= DEPTH
+            and all(isinstance(x, str) and re.fullmatch('q[0-9a-f]{31}', x) for x in ids)
+            and len(ids) == len(set(ids)), '车端业务清单缺失、重复或越界')
+    others = data.get(ADDITIONAL, [])
+    require(isinstance(others, list) and len(others) <= DEPTH*2
+            and (not others or RECEIPT in data), '车端附加受理记录不完整')
+    records = ([data[RECEIPT]] if RECEIPT in data else []) + others
+    require(all(isinstance(r, dict) and isinstance(r.get('task_id'), str)
+                and isinstance(r.get('order'), dict) and r['order'].get('vehicle') == name
+                and r.get('state') in ('waiting', 'released', 'withdrawn') for r in records)
+            and len({r['task_id'] for r in records}) == len(records)
+            and set(ids) == {r['task_id'] for r in records if r['state'] == 'waiting'},
+            '车端待执行清单与受理记录不一致')
+    by_id = {j['id']: j for j in jobs}
+    for row in records:
+        if row['state'] == 'waiting':
+            key = row['order'].get('job')
+            ticket = by_id.get(key, {}).get('onboard') if isinstance(key, str) else None
+            require(ticket, '车端存在当前运行库未登记的待执行订单，请先核对原库与车端受理号')
+            checked_receipt(data, ticket)
 
 
 def pending_ticket(j):

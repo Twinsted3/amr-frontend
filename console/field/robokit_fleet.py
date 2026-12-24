@@ -205,7 +205,7 @@ class RoboKitFleet(
                 for (raw,) in reversed(history):
                     self.observe_use(json.loads(raw))
             if self.mid and not self.pending:
-                self.roads().prime()
+                self.prime_map()
             for job in self.open_jobs():
                 if job.get('vehicle'):
                     self.save(job, 'unknown', '服务重启，等待原授权、控制权、队列和车辆状态对账')
@@ -218,15 +218,19 @@ class RoboKitFleet(
         self.worker = threading.Thread(target=self.run, daemon=True, name='robokit-coordinator')
         self.worker.start()
 
+    def prime_map(self):
+        """Build immutable routing data before advertising readiness, including on restart."""
+        self.roads().prime()
+        if self.cfg.get('zoning'):
+            self.dock_graph()
+            for k, (_, role) in self.cfg['zoning']['stations'].items():
+                if role in ('work', 'plug', 'wait'):
+                    self.reachable_sources(k)
+
     def apply(self, mid, *, reference=False):
         with self.lock:
             result = super().apply(mid, reference=reference)
-            self.roads().prime()
-            if self.cfg.get('zoning'):
-                self.dock_graph()
-                for k, (zone, role) in self.cfg['zoning']['stations'].items():
-                    if role in ('work', 'plug', 'wait'):
-                        self.reachable_sources(k)
+            self.prime_map()
             return result
 
     def validate_graph(self, doc, geo, *, reference=False):
