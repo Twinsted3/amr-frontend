@@ -168,6 +168,63 @@ def map_orders(page, url, root):
         dump()
 
 
+def lost_submit(page, url, root):
+    """Record a server-side commit, then drop only its HTTP reply in the browser."""
+    from robokit_trial import wait
+
+    state = check(page, url, 'workshop')
+    mid = state['active_map_id']
+    assert mid and 'V10' in state['vehicles'] and not state['tasks']
+    assert state['vehicles']['V10']['owned'] and state['vehicles']['V10']['map_verified']
+    assert state['workshop']['homes']['V10'] == 'A10'
+    endpoint = url + '/api/field/fleet/tasks'
+    invalid = dict(id='bad-version', type='move', robot='V10', target='BW01')
+    for version in (True, str(mid), float(mid)):
+        body = dict(operation='map_submit', map_id=version, orders=[invalid])
+        response = page.request.post(endpoint, data=json.dumps(body), headers={'Content-Type':'application/json'})
+        assert response.status == 409, response.text()
+    assert not check(page, url, 'workshop')['tasks']
+    sent = []
+
+    def drop(route):
+        req = route.request
+        assert req.method == 'POST' and req.url == endpoint
+        assert not sent and req.post_data_json['operation'] == 'map_submit'
+        order, = req.post_data_json['orders']
+        assert order['robot'] == 'V10' and order['target'] == 'BW01'
+        sent.append(req.post_data_json)
+        reply = route.fetch(max_redirects=0)
+        assert reply.ok and reply.json()['received'] == 1
+        route.abort('failed')
+
+    page.route(endpoint, drop)
+    page.goto(url + '/')
+    page.locator('#rk-map-order').click()
+    page.locator('#map-order-kind').select_option('move')
+    page.locator('#map-order-robot').select_option('V10')
+    target = page.locator('#map-order-target')
+    target.select_option('BW01')
+    send = page.locator('#map-order-send')
+    send.click()
+    expect(page.locator('#map-order-hint')).to_contain_text('上一单')
+    key = sent[0]['orders'][0]['id']
+    expect(page.locator('#map-order-track')).to_have_attribute('href', '/tasks/fleet?job=' + key)
+    expect(target).to_have_value('')
+    expect(send).to_be_disabled()
+    page.screenshot(path=root/'confirmed.png')
+
+    def finished():
+        job, = check(page, url, 'workshop')['tasks']
+        assert job['id'] == key and job['state'] not in ('cancelled', 'rejected', 'failed')
+        return job if job['state'] == 'succeeded' else None
+
+    completed = wait(finished, 160)
+    assert len(sent) == 1 and completed['vehicle'] == 'V10'
+    expect(target).to_have_value('')
+    expect(send).to_be_disabled()
+    return dict(submitted=sent, completed=completed, invalid_versions=3, button_disabled=True)
+
+
 def location_loss(root, source, http, base):
     """One actual 2002, a lost reply and a new server process against the original controller."""
     import base64
@@ -278,13 +335,16 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--http', required=True, type=int)
+    parser.add_argument('--lost-submit', action='store_true', help='模拟地图下单后浏览器丢答，检查原单和选点')
     parser.add_argument('--orders',action='store_true',help='在已定位的回环车队总览图上点选取货和卸货位置')
     parser.add_argument('--lost-location',type=Path,metavar='SOURCE',help='使用车间输入文件验证定位丢答')
     parser.add_argument('--base',type=int,default=35004)
     args = parser.parse_args()
-    if args.lost_location:
-        if args.orders:
-            parser.error('请单独验证定位丢答')
+    if sum(map(bool, (args.orders, args.lost_location, args.lost_submit))) > 1:
+        parser.error('请单独验证每项场景')
+    if args.lost_submit:
+        exercise(args.http, args.directory, lost_submit)
+    elif args.lost_location:
         location_loss(args.directory,args.lost_location,args.http,args.base)
     else:
         exercise(args.http, args.directory, map_orders if args.orders else survey)

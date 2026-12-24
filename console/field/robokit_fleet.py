@@ -837,7 +837,8 @@ class RoboKitFleet(
                 return self.change_path(body)
             if op == 'map_submit':
                 orders = body.get('orders')
-                require(self.cfg.get('zoning') and self.can_run() and self.mid == body.get('map_id')
+                require(self.cfg.get('zoning') and self.can_run()
+                        and type(body.get('map_id')) is int and self.mid == body['map_id']
                         and set(body) == {'map_id', 'operation', 'orders'}
                         and isinstance(orders, list) and len(orders) == 1 and isinstance(orders[0], dict)
                         and set(orders[0]) <= {'id', 'type', 'robot', 'pickup', 'target', 'priority'}
@@ -2562,7 +2563,7 @@ class RoboKitFleet(
                     bool(planned.get('approach_stop')) or legs[-1][-1][1] != planned['goals'][-1]
                 )
                 bids.append(proposal)
-                if self.cfg.get('append_routes') and self.policy['mode'] not in ('classic', 'distance'):
+                if self.finish_quotes_enabled():
                     pending_cars = set(blockers)
                     if material:
                         pending_cars.add(material['vehicle'])

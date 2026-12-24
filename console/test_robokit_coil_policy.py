@@ -622,6 +622,55 @@ class WorkshopStrategy(unittest.TestCase):
             )
         self.assertFalse(inputs)
 
+    def test_reviewed_workshop_prices_the_batch_without_authorizing_an_append(self):
+        from field.robokit_policy import checked_policy, scoring_profile
+        from field.robokit_quotes import FinishQuotes
+        from field.robokit_continuation import Continuations
+
+        class Quotes(FinishQuotes, Continuations):
+            scope = 'workshop'
+            lab = False
+            cfg = dict(zoning=dict(stations={'C': ('B', 'wait'), 'D': ('B', 'wait')}))
+            weights = dict(travel=1, energy=1, congestion=1)
+            claims = dict(near=0, far=0)
+            performance = {n: scoring_profile({}) for n in ('near', 'far')}
+
+            def distance_table(self, target):
+                return {'N': 2, 'F': 7} if target == 'C' else {'N': 4, 'F': 90}
+
+            def roads(self):
+                return None
+
+            def workshop_match(self, vehicle, dest):
+                return True
+
+            def qualified(self, vehicle, spec):
+                return None
+
+            def dock_capable(self, vehicle, job):
+                return True
+
+        site = Quotes()
+        jobs = [dict(id=k, spec={}, kind='move', goals=[k], priority=0, created=1) for k in ('C', 'D')]
+        idle = {n: dict(current_station=s, battery_level=.85) for n, s in [('near','N'), ('far','F')]}
+        for enabled in (False, True):
+            site.cfg['business_orders'] = enabled
+            for mode in ('balanced', 'adaptive'):
+                site.policy = checked_policy(dict(mode=mode))
+                site.prepare_quotes(jobs, idle)
+                self.assertEqual({k: x['robot'] for k, x in site.batch_choice.items()}, {'C': 'far', 'D': 'near'})
+                self.assertEqual(site.candidate_order(jobs[0], idle, None)[0], 'far')
+                self.assertIsNone(site.offer_append(jobs[0], {}, [], {}, None))
+                self.assertNotIn('append_routes', site.cfg)
+            for mode in ('classic', 'distance'):
+                site.policy = checked_policy(dict(mode=mode))
+                site.prepare_quotes(jobs, idle)
+                self.assertFalse(site.shortlist)
+                self.assertFalse(site.batch_choice)
+        site.scope = 'survey'
+        site.policy = checked_policy(dict(mode='adaptive'))
+        self.assertFalse(site.finish_quotes_enabled())
+
     def test_closed_dock_is_not_a_quote_or_a_coordinator_failure(self):
         from field.robokit_quotes import FinishQuotes
         from types import SimpleNamespace

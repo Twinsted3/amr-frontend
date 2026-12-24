@@ -12,6 +12,13 @@ from field.robokit_policy import business_rank
 
 
 class FinishQuotes:
+    def finish_quotes_enabled(self):
+        # A reviewed fleet prices a whole assignment even when the device has
+        # no waiting queue. This cannot grant an append or a motion permit.
+        return self.policy['mode'] in ('balanced', 'adaptive') and (
+            getattr(self, 'scope', None) == 'workshop' or self.cfg.get('append_routes', False)
+        )
+
     def distance_table(self, target):
         roads = self.roads()
         if getattr(self, 'quote_graph', None) is not roads:
@@ -115,7 +122,7 @@ class FinishQuotes:
         self.departures(pending, idle)
         self.batch_choice = {}
         self.shortlist = {}
-        if not self.cfg.get('append_routes') or self.policy['mode'] not in ('balanced', 'adaptive'):
+        if not self.finish_quotes_enabled():
             return
         now = time.time()
         groups = defaultdict(dict)

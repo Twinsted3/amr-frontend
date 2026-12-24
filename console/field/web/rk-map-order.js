@@ -149,11 +149,13 @@
       const reply=await response.json();
       if(response.status===409&&reply.error){hint.textContent=reply.error;last=null;track.hidden=true;return;}
       if(!response.ok||reply.received!==1)throw Error();
-      pick.value=target.value='';
       hint.textContent='已提交，等待车端确认。';
     }catch{
       unclear=true;hint.textContent='提交结果未确认，禁止重复提交。请按原单号核对。';
     }finally{
+      // A lost HTTP reply can still mean the controller received this order.
+      // Never re-arm its old choices when the state stream finds the order.
+      if(last===order.id)pick.value=target.value='';
       pending=false;update();redrawMap();
     }
   };
