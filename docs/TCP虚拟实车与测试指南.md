@@ -4,6 +4,8 @@
 
 ## 同图百车的复跑方法
 
+**怎样判接单。** `forecast` 与 `flow` 分别复测指定低电和短间隔原托盘返程。原时间零点保留。核实 [透传承载的车端等待位](系统接口与RoboKit对接说明.md#业务受理与运动放行分开核实)时，对比 `订单.csv` 中的车端确认、首批导航确认和首次行动。另检查 `ledger.json` 的 `onboard_proof`、`batches` 及 `review.json` 的异常列表。原始写入、11900、独立动作和最终文件缺证均应追查，不能把 16900 单独判作接单。启用这种业务应用只适用于该回环场景。
+
 按[手动操作](../手动操作指南.md)配置回环机器。以下 PowerShell 在完整工程根目录运行。示例假定 `python` 已有 Playwright 和 psutil，并且安装了 Edge。浏览器脚本只访问本机实时 PID 匹配的 `simulated=true` 场景。每场用一个新目录，先准备车辆，再起采样，最后操作页面。不要在用户的业务库上执行。
 
 ~~~powershell
@@ -42,7 +44,11 @@ python -B tools/robokit_coil_review.py runtime/coil-01 runtime/coil-01/review-01
 | `full` | 20 位全满，2/3/3 互等、满位自动回库、空闲车腾位。场景开跑前定义为可解。等待人工、重启或取消不视为自动成功。 |
 | `passing`、`follow`、`stores` | 各用新目录，查绿线分向会车、封路同向跟进和入出库待停位。 |
 | `ops` | `--disturb V10=empty-failure --soc V49=0.65 --soc V80=0.72`，核 V10 退役后由同色车接原单、V49 在途插充、V80 急单和恢复。 |
-| `forecast` | `--soc V49=0.215 --soc V79=0.218 --charge-rate 0.02`，区分指定低电业务前补能和已有行驶记录后的空闲预测。 |
+| `forecast` | `--soc V49=0.215 --soc V79=0.218 --charge-rate 0.02`。在原车队页加批，核实 V49 先确认待执行单，补能、停供、回位后才发业务导航。另核 V79 的空闲预测补能 |
+| `auto-power` | 两个空白目录均加 `--charge-rate 0.02`，第二个另加 `--soc V10=0.205`。比较 BW01 自动订单的担当车、补能和两者的结束时间 |
+| `charge-waiting` | `--soc V49=0.18 --charge-rate 0.02`。等 V49 已接桩并开始增电，再从任务管理指定该车下单 |
+| `plug-outage` | `--soc V49=0.215 --charge-rate 0.02`。隔离全部同色桩，确认原位收单不行驶，恢复一桩后核实补能和放行 |
+| `designated-queue`、`hold-queue` → `resume-queue` | 指定 V71 和 V41 执行中各自接一笔独立返程，撤销 V41 的后单。复启试验首次启动加 `--order-fault drop-order-write --order-fault drop-order-read`。后两步分别以 `--name edge` 运行，暂停后停止，原库 `--resume --reacquire` 后继续。核实同一受理号、原车与首段号，确认撤回单无动作 |
 | `changes`、`cycle`、`variety` | 分别验原列表变更、同标签循环和回补、车队页多工位与交接待命。 |
 | `incident`、`restore` | 首启加 `--disturb V1=loaded-lock --disturb V41=wrong-token --disturb V71=empty-lock`。第一步结束时保存带货失权现场，`--stop`，同目录 `--resume --reacquire`，再以 `restore` 核对原授权、队列、实物和受限操作后继续。 |
 | `deviations` | `--navigation-error-mm V1=32 --alignment-error-mm V1=-4 --navigation-error-mm V41=53 --navigation-error-mm V71=-15 --alignment-error-mm V71=19`。应有 1 张完整搬运单和 2 张未决保护单。 |

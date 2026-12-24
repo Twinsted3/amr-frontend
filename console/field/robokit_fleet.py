@@ -44,6 +44,7 @@ from field.robokit_policy import Selection
 from field.robokit_workshop import WorkshopAccess, validate_workshop
 from field.robokit_continuation import Continuations
 from field.robokit_intake import OrderIntake
+from field.robokit_onboard import OnboardOrders, pending_ticket
 from field.robokit_sections import ApproachGrants
 from field.robokit_quotes import FinishQuotes
 from field.robokit_interruption import Interruptions
@@ -150,7 +151,7 @@ class FirstMoves(list):
 
 
 class RoboKitFleet(
-    GarageRotations, Following, BayInterlock, DirectDispatch, Interruptions, FinishQuotes, ApproachGrants, OrderIntake, Continuations, WorkshopAccess, Commissioning, RoadOperations, Recovery, CargoOperations, OrderOperations, Selection, Traffic
+    OnboardOrders, GarageRotations, Following, BayInterlock, DirectDispatch, Interruptions, FinishQuotes, ApproachGrants, OrderIntake, Continuations, WorkshopAccess, Commissioning, RoadOperations, Recovery, CargoOperations, OrderOperations, Selection, Traffic
 ):
     def __init__(self, dispatch, cfg, enable=False):
         self.load_policy(cfg, dispatch)
@@ -161,6 +162,8 @@ class RoboKitFleet(
         self.energy_wait = {}
         self.recent_use = {}
         self.power_demands = {}
+        self.deferred_forecasts = {}
+        self.order_owners = {}
         self.road_map = None
         self.conflicts = {}
         self.run_id = uid()
@@ -806,6 +809,12 @@ class RoboKitFleet(
                 )
             if 'map_id' in body:
                 require(type(body['map_id']) is int and body['map_id'] == self.mid == j['map_id'], '任务图版已变化')
+            if pending_ticket(j):
+                require(op == 'cancel', '车端已受理或待核实，请先确认原车撤回再变更')
+                self.withdraw_onboard(j, '操作员撤销', cancel=True)
+                self.save(j, 'cancelled', '原车确认撤回，未发运动许可', end=now())
+                self.arrival.set()
+                return j
             if j.get('dependency') and not j['dependency'].get('released_ns'):
                 raise ValueError('后单已在车端，须先核实前序及真实队列')
             if j.get('rotation_id') and j.get('vehicle'):
@@ -1028,6 +1037,7 @@ class RoboKitFleet(
         self.check_workshop_grant(j, u.name)
         k = j['leg']
         segments = [dict(source_id=a, id=b, task_id=uid()) for a, b in j['legs'][k]]
+        self.bind_business_motion(j, segments)
         if j['kind'] == 'chain' and j['spec'].get('work'):
             require(self.supports('chain_options', u.name) and len(segments) == 1, '附加属性只允许已授权直连段')
             segments[0].update(j['spec']['work']['options'][k])
@@ -1081,6 +1091,7 @@ class RoboKitFleet(
         )
         require(not self.qualified(u.name, j['spec']) and self.dock_capable(u.name, j), '发送前车辆能力不符')
         self.check_workshop_grant(j, u.name)
+        self.check_business_release(j, u)
         if j.get('dependency') and not j['dependency'].get('released_ns'):
             return self.append_preflight(j, u, claim)
         leaving = j['kind'] == 'charge' and j['leg'] == 1
@@ -1186,7 +1197,8 @@ class RoboKitFleet(
             state, reason = 'checking', '已应答，等待逐段回读'
         except Exception as e:
             state, reason = (
-                'unknown' if sent or j['leg'] or j.get('exchange', {}).get('released_ns') else 'rejected'
+                'unknown' if sent or j['leg'] or j.get('onboard') or j.get('exchange', {}).get('released_ns')
+                else 'rejected'
             ), str(e)
             if not sent:
                 j['blocked_send'] = dict(
@@ -1922,6 +1934,29 @@ class RoboKitFleet(
             history = self.recent_use.setdefault((self.mid, name), deque(maxlen=8))
             history.append(start - min(end, estimate))
 
+    def can_serve_before_charge(self, name, j, idle, areas):
+        """An optional forecast must not take the only exit from a ready business order."""
+        if (not self.lab or not self.cfg.get('business_orders') or self.policy['mode'] != 'adaptive'
+                or self.cfg.get('charging_strategy') == 'fixed' or selected_vehicle(j)
+                or j.get('stock_after') or j.get('waiting_for') or j['kind'] not in ('move','transport','return')):
+            return False
+        for other, sample in idle.items():
+            if (other == name or other in self.order_owners or other in self.cycle_next
+                    or sample['battery_level'] <= .20 or not self.roster[other]['enabled']
+                    or self.qualified(other, j['spec']) or not self.dock_capable(other, j)
+                    or any(old['vehicle'] == other for old in j.get('retired', []))):
+                continue
+            try:
+                start = sample['current_station']
+                bound = self.workshop_job(j, other, start)
+                legs, claim, distance, plan = self.planned_route(start, bound)
+                reserve = .20 + self.projected(other, dict(bound, **plan) if plan else bound, legs, distance)[2]
+                if sample['battery_level'] >= reserve and not self.blocking(other, claim, areas):
+                    return True
+            except ValueError:
+                continue
+        return False
+
     def plan_energy(self, idle, areas, pending):
         # Low SOC first. Select only a reachable, currently clear route including the exit.
         # An occupied plug is reconsidered on the next arbitration, not reserved by a stale request.
@@ -1946,6 +1981,14 @@ class RoboKitFleet(
             soc = p['battery_level']
             need = 'interruption' if name in self.charge_tickets else 'low' if soc <= 0.2 else None
             demand = any(selected_vehicle(job) == name and job['kind'] != 'charge' for job in pending)
+            pinned = demand
+            deficit = None
+            queued = self.deferred_forecasts.get(name)
+            if queued and (queued['map_id'] != self.mid or soc >= queued['required']):
+                self.deferred_forecasts.pop(name, None)
+                queued = None
+            if queued and not need:
+                need = 'forecast'
             for j in pending:
                 if need or soc >= (0.6 if self.cfg.get('zoning') else 0.9):
                     break
@@ -1966,8 +2009,10 @@ class RoboKitFleet(
                 except ValueError:
                     continue
                 demand = True
-                if soc < 0.2 + self.projected(name, dict(j, **plan) if plan else j, legs, distance)[2]:
+                required = 0.2 + self.projected(name, dict(j, **plan) if plan else j, legs, distance)[2]
+                if soc < required:
                     need = 'forecast'
+                    deficit = j
             if (
                 not need
                 and not demand
@@ -1982,6 +2027,14 @@ class RoboKitFleet(
                 self.power_demands.pop(name,None)
                 continue
             self.power_demands.setdefault(name,time.perf_counter_ns())
+            # The low vehicle has no right to accept this job. Give a
+            # qualified car one arbitration pass, then retain the forecast
+            # and find a plug whose complete route fits the granted traffic.
+            if not pinned and deficit and not requests and self.can_serve_before_charge(name, deficit, idle, areas):
+                self.deferred_forecasts[name] = dict(map_id=self.mid, job=deficit['id'], required=required)
+                self.energy_wait[name] = '有足电车辆可直接服务，下轮按实际路权安排预测补能'
+                self.arrival.set()
+                continue
             choices = []
             nearest = None
             reachable = False
@@ -2028,7 +2081,8 @@ class RoboKitFleet(
         for soc, _, name, start, need, reachable, initial in candidates:
             # Honour an existing unbound charge request when the same car can safely
             # service it. Do not reserve a second plug for an identical need.
-            if requests and need!='interruption' and self.policy['mode'] != 'classic':
+            if (requests and need!='interruption' and self.policy['mode'] != 'classic'
+                    and name not in self.order_owners):
                 matches = []
                 for other in requests:
                     if (
@@ -2083,6 +2137,7 @@ class RoboKitFleet(
                 energy=dict(
                     reason=need,
                     demand_ns=self.power_demands[name],
+                    **({'deferred_for': self.deferred_forecasts[name]['job']} if name in self.deferred_forecasts else {}),
                     strategy='fixed' if fixed else 'adaptive',
                     **({'parent':self.charge_tickets[name][1]} if need=='interruption' else {}),
                     soc=soc,
@@ -2095,6 +2150,7 @@ class RoboKitFleet(
                 ),
             )
             self.power_demands.pop(name,None)
+            self.deferred_forecasts.pop(name, None)
             planned = True
         return planned
 
@@ -2117,6 +2173,7 @@ class RoboKitFleet(
                 )
             )
             return
+        self.reconcile_onboard(jobs)
         self.release_bays(jobs,areas,waits)
         self.requested_stops=self.parking_requests(jobs) if self.cfg.get('zoning') else {}
         self.prepare_sections(jobs)
@@ -2162,14 +2219,14 @@ class RoboKitFleet(
             by_id = {j['id']:j for j in jobs}
             ready_ids = {j['id'] for j in available}
             for j in pending:
-                if j['id'] in ready_ids or j.get('waiting_for'):
+                if j['id'] in ready_ids or j.get('waiting_for') or pending_ticket(j):
                     continue
                 ticket = self.pending_pallet(j, by_id, areas)
                 if ticket:
                     self.material_holds[j['id']] = ticket
                     available.append(j)
-        pending = available
-        self.busy_heads = {j['vehicle']: j for j in jobs if self.appendable(j)}
+        pending = self.deliver_waiting(pending, available, jobs)
+        self.busy_heads = {j['vehicle']: j for j in jobs if self.appendable(j) and j['vehicle'] not in self.order_owners}
         self.prepare_selection(pending, jobs, idle)
         if self.material_holds:
             pending.sort(key=lambda row: row['id'] in self.material_holds)
@@ -2244,6 +2301,9 @@ class RoboKitFleet(
             estimates, delayed = [], {}
             best_key = None
             for name in self.candidate_order(j,idle,selected):
+                if getattr(self, 'order_owners', {}).get(name, j['id']) != j['id'] and not j.get('energy'):
+                    refusals['车辆已接收另一张待执行单'] += 1
+                    continue
                 if self.quote_dominated(j, name, idle[name], best, len(offers)):
                     refusals['最快无阻行驶也不优于当前可行方案']+=1
                     continue
@@ -2360,6 +2420,23 @@ class RoboKitFleet(
                             waits.setdefault(name, dict(blockers=blockers, job=j['id']))
                         continue
                     legs, cells, distance = replacement
+                waiting = pending_ticket(j)
+                if waiting and (not legs or start != waiting['order']['origin']
+                                or legs[0][-1][1] != waiting['order']['first_goal']
+                                or planned['spec'].get('exit') != waiting['order']['exit']
+                                or j['kind'] in EMPTY and blockers
+                                or j['kind'] in EMPTY and any(
+                                    b in self.cfg.get('clearance_stations', ()) for _, b in legs[0][:-1]
+                                )):
+                    reason = '待执行单的原始起点、停靠点或首段尚未具备完整路权'
+                    refusals[reason] += 1
+                    if blockers:
+                        occupied_by.update(blockers)
+                        waits.setdefault(name, dict(blockers=blockers, job=j['id']))
+                    continue
+                if p['battery_level'] < metrics[2] + (0.02 if j['kind'] == 'charge' else 0.2):
+                    refusals['调整路径后电量不足'] += 1
+                    continue
                 proposal = self.bid(
                     planned, name, distance, metrics, p['battery_level'],
                     bool(planned.get('approach_stop')) or legs[-1][-1][1] != planned['goals'][-1]
@@ -2385,7 +2462,7 @@ class RoboKitFleet(
                 assigned = next((o for o in offers if o[1]==joint['robot']), None)
                 if assigned and not assigned[5]:
                     best=assigned
-            successor = None if material else self.offer_append(j, areas, bids, refusals, best)
+            successor = None if material or pending_ticket(j) else self.offer_append(j, areas, bids, refusals, best)
             if successor:
                 self.attach(j, successor, areas, bids, refusals, uid())
                 continue
@@ -2608,6 +2685,17 @@ class RoboKitFleet(
                 if j['state'] == 'queued':
                     j['detail'] = self.waiting.get(j['id'], '等待派单')
                     j['decision'] = self.reasons.get(j['id'])
+                    if pending_ticket(j):
+                        ticket = j['onboard']
+                        if ticket.get('withdrawing'):
+                            j['detail'] = '待原车核实撤回，禁止发车'
+                        elif ticket.get('receipt') and ticket.get('session') == self.run_id:
+                            j['accepted_by'] = ticket['order']['vehicle']
+                            condition = ticket['order']['condition']
+                            reason = '补能、停供及离桩' if condition == 'charge' else '前单完成、清场及路权'
+                            j['detail'] = '车端已接单，等待' + reason
+                        else:
+                            j['detail'] = '等待原车接单回证，禁止重派'
                 elif j['state'] in ('holding','awaiting_road') and j['id'] in self.waiting:
                     j['detail'] = self.waiting[j['id']]
             # Recent execution means last terminal transition. An older standby or an

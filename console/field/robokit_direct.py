@@ -45,6 +45,13 @@ class DirectDispatch:
             for r in jobs
             if r['state'] == 'queued'
             and selected_vehicle(r) in (None, u.name)
+            and (not r.get('onboard') or (
+                r['onboard'].get('session') == self.run_id and r['onboard'].get('receipt')
+                and not r['onboard'].get('withdrawing')
+                and r['onboard']['order']['condition'] == 'delivery'
+                and r['onboard']['order']['predecessor'] == head['id']
+                and r['onboard']['predecessor_grant'] == head['grant']
+            ))
             and not self.qualified(u.name, r['spec'])
             and not r.get('waiting_for')
         ]
@@ -73,9 +80,14 @@ class DirectDispatch:
         quotes = []
         excluded = Counter()
         winner = None
+        # Compare the same alternatives at the actual stop even after an
+        # automatic waiting order. A changed winner must first wait for the
+        # original vehicle to park and acknowledge withdrawal.
+        requested = job['spec'].get('robot') if job.get('onboard') else selected_vehicle(job)
         for name, sample in idle.items():
             if (
-                selected_vehicle(job) not in (None, name)
+                requested not in (None, name)
+                or getattr(self, 'order_owners', {}).get(name, job['id']) != job['id']
                 or self.qualified(name, job['spec'])
                 or not self.dock_capable(name, job)
                 or name in self.cycle_next

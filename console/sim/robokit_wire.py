@@ -260,6 +260,7 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write(packet)
         if tracing:
             self.trace('tx', packet, tx_begin_ns=begin)
+        return packet
 
     def read_request(self):
         header = self.read_bytes(16)
@@ -273,6 +274,8 @@ class Handler(socketserver.StreamRequestHandler):
         ):
             raise EOFError
         raw = self.read_bytes(size)
+        if op in (6900, 1900) and getattr(self.server.peer, 'order_log', None):
+            self.business_packet = header + raw
         if getattr(self.server.peer, 'trace_output', None):
             self.trace('rx', header + raw)
         if codec in (1, 2, 201, 202):
@@ -374,7 +377,10 @@ class Handler(socketserver.StreamRequestHandler):
                     result = {'ret_code': 40002}
                 else:
                     try:
-                        if getattr(getattr(peer, 'equipment', None), 'observer', None):
+                        if op == 6900 and getattr(peer, 'order_log', None):
+                            result = peer.request(channel, op, data, self.client_address, sequence=seq,
+                                                  order_frame=base64.b64encode(self.business_packet).decode('ascii'))
+                        elif getattr(getattr(peer, 'equipment', None), 'observer', None) or getattr(peer, 'business', None):
                             result = peer.request(channel, op, data, self.client_address, sequence=seq)
                         else:
                             result = peer.request(channel, op, data, self.client_address)
@@ -394,8 +400,16 @@ class Handler(socketserver.StreamRequestHandler):
                     subscription = False
                 reply_id = special or getattr(peer, 'image_replies', {}).get(op) or REPLIES[op]
                 start_ns = time.perf_counter_ns()
-                self.send(seq, reply_id, result, op, codec)
+                response = self.send(seq, reply_id, result, op, codec)
                 end_ns = time.perf_counter_ns()
+                if (getattr(peer, 'order_log', None) and isinstance(result, dict)
+                        and ((op == 6900 and isinstance(data, dict) and 'business_order_v1' in data)
+                             or (op == 1900 and result.get('business_receipt_v1')))):
+                    peer.order_event('wire', op=op, reply=reply_id, seq=seq, received_ns=received_ns,
+                                     rx=base64.b64encode(self.business_packet).decode('ascii'),
+                                     tx=base64.b64encode(response).decode('ascii'), channel=channel,
+                                     start_ns=start_ns, sent_ns=end_ns, ret_code=result.get('ret_code', 0),
+                                     submitted=data.get('business_order_v1'), receipt=result.get('business_receipt_v1'))
                 if getattr(peer, 'replies', None) and op in (3066, 1110) and isinstance(data, dict):
                     rows = result.get('task_status_package', result).get('task_status_list', [])
                     ids = ([x.get('task_id') for x in data.get('move_task_list', []) if isinstance(x, dict)]
@@ -408,7 +422,7 @@ class Handler(socketserver.StreamRequestHandler):
                         peer.replies.write(json.dumps(proof, separators=(',', ':')) + '\n')
                         peer.replies.flush()
                 # The next read may block indefinitely on an otherwise idle channel.
-                del data, result
+                del data, result, response
         except (EOFError, OSError, ValueError, TypeError, RecursionError, zlib.error):
             pass
         finally:

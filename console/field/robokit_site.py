@@ -57,6 +57,7 @@ def configuration(path):
             'idle_forecast',
             'zoning',
             'append_routes',
+            'business_orders',
             'charging_strategy',
             'yield_stations',
             'holding_stations',
@@ -157,6 +158,9 @@ def configuration(path):
                 and set(policy['homes']) == ids and len(set(policy['homes'].values())) == len(ids)
                 and all(policy['stations'][h][1] == 'home' for h in policy['homes'].values()),
                 '车间分色须使用已登记的隔离车队及独立车位')
+    require(type(cfg.get('business_orders', False)) is bool and (not cfg.get('business_orders')
+            or cfg['mode'] == 'loopback' and cfg.get('zoning') and all('io' in v.get('interfaces', [])
+                for v in cfg['vehicles'])), '业务队列仅限已登记并支持透传的独立车间回环车')
     require(type(cfg.get('append_routes', False)) is bool
             and (not cfg.get('append_routes') or cfg['mode'] == 'loopback'), '续排仅限核准的独立回环控制器')
     return cfg

@@ -1024,7 +1024,162 @@ def verify_pairs(s):
     assert not s.ui.errors, s.ui.errors
 
 
+def waiting_order(s, key, name, condition):
+    from playwright.sync_api import expect
+
+    queued = s.wait(key, lambda j: bool(j.get('onboard', {}).get('receipt')), 10)
+    ticket = queued['onboard']
+    assert queued['state'] == 'queued' and not any(queued.get(k) for k in ('grant', 'wire_sends', 'vehicle'))
+    assert ticket['order']['vehicle'] == name and ticket['order']['condition'] == condition
+    assert ticket['receipt']['state'] == 'waiting' and not ticket.get('grant')
+    assert ticket['receipt']['order'] == ticket['order']
+    row = s.page.locator(f'tr[data-order="{key}"]')
+    expect(row).to_have_attribute('data-received', 'true', timeout=4500)
+    expect(row).to_contain_text('已接单', timeout=4500)
+    expect(row).to_contain_text(name, timeout=4500)
+    record(s, key + '-waiting', queued)
+    s.dump()
+    return ticket
+
+
+def automatic_energy(s):
+    """Exactly the same automatic arrival with the closest truck fit or below the route reserve."""
+    cfg = json.loads((s.t.folder.parent.parent / 'demo.json').read_text(encoding='utf8'))
+    assert cfg.get('soc', []) in ([], ['V10=0.205']) and cfg['speed'] == 1.8
+    assert not s.t.state()['tasks']
+    s.import_orders('automatic', ['automatic,到站,,,BW01,,中,'])
+    selected = s.wait('automatic', lambda j: bool(j.get('wire_sends')), 120)
+    assert not selected['spec'].get('robot') and not selected.get('onboard')
+    assert selected['start_soc'] >= selected['reserve_soc'] >= .20
+    if cfg.get('soc'):
+        assert selected['vehicle'] != 'V10'
+        support = None
+        until = time.monotonic() + 120
+        while time.monotonic() < until:
+            support = next((v for v in s.t.state()['tasks'] if v.get('energy') and v['spec']['robot'] == 'V10'), None)
+            if support:
+                break
+            s.page.wait_for_timeout(400)
+        assert support and support['kind'] == 'charge' and support['energy']['reason'] == 'forecast'
+        assert support['energy']['deferred_for'] == 'automatic'
+        assert support['energy']['soc'] <= .205
+        s.wait(support['id'], lambda j: j['state'] == 'succeeded', 210)
+    else:
+        assert selected['vehicle'] == 'V10'
+    s.drain(['automatic'], 180)
+    record(s, 'automatic-actual', s.job('automatic'))
+    s.page.screenshot(path=s.t.folder / 'selection.png')
+    assert not s.ui.errors, s.ui.errors
+
+
+def designated_queue(s, hold=False):
+    assert not s.t.state()['tasks']
+    s.import_orders('pinned', ['current,到站,V71,,GW05,,中,', 'other,到站,V41,,YW04,,中,'])
+    for key in ('current', 'other'):
+        s.wait(key, lambda j: j.get('state') == 'executing', 20)
+    s.import_orders('later', ['later,返程,V71,,A71,,中,', 'withdraw,返程,V41,,A41,,中,'])
+    receipt = waiting_order(s, 'later', 'V71', 'previous')
+    waiting_order(s, 'withdraw', 'V41', 'previous')
+    s.page.screenshot(path=s.t.folder / 'waiting.png')
+    s.primary('withdraw', 'cancel')
+    child = s.wait('withdraw', lambda j: j.get('state') == 'cancelled', 10)
+    assert child['prior_onboard'][0]['withdrawn_ns'] and not child.get('wire_sends')
+    assert s.job('current')['state'] == 'executing' and not s.job('later').get('grant')
+    s.page.screenshot(path=s.t.folder / 'withdrawn.png')
+    if hold:
+        s.primary('current', 'pause')
+        s.wait('current', lambda j: j.get('state') == 'paused', 15)
+        assert not s.job('later').get('grant')
+        return
+    verify_waiting_release(s, receipt)
+
+
+def verify_waiting_release(s, prior):
+    s.drain(['current', 'other', 'later'], 290)
+    a, b = s.job('current'), s.job('later')
+    assert a['complete_ns'] <= b['onboard']['bound_ns'] <= b['wire_sends'][0]['begin_send_ns']
+    assert prior['receipt'] == b['onboard']['receipt']
+    assert prior['receipt']['task_id'] == b['wire_sends'][0]['task_id']
+    assert not s.job('withdraw').get('wire_sends')
+    record(s, 'later-finished', b)
+    s.page.screenshot(path=s.t.folder / 'released.png')
+    assert not s.ui.errors, s.ui.errors
+
+
+def resume_waiting(s):
+    ticket = waiting_order(s, 'later', 'V71', 'previous')
+    old = json.loads((s.t.folder.parent.parent / 'run-0001/edge/later-waiting.json').read_text(encoding='utf8'))
+    assert ticket['receipt'] == old['onboard']['receipt'] and ticket['session'] != old['onboard']['session']
+    assert s.job('withdraw')['state'] == 'cancelled'
+    s.wait('current', lambda j: j.get('state') == 'paused', 15)
+    s.primary('current', 'resume')
+    other = s.wait('other', lambda j: j.get('state') in ('paused', 'succeeded'), 15)
+    if other['state'] == 'paused':
+        s.primary('other', 'resume')
+    verify_waiting_release(s, ticket)
+
+
+def charge_waiting(s):
+    initial = s.t.state()
+    charge = next(j for j in initial['tasks'] if j.get('energy') and j['spec']['robot'] == 'V49')
+    head = s.wait(charge['id'], lambda j: j.get('state') == 'charging' and j.get('power_rise_ns'), 120)
+    s.import_orders('while-charging', ['while-charging,到站,V49,,YW04,,中,'])
+    ticket = waiting_order(s, 'while-charging', 'V49', 'charge')
+    assert head['power_rise_ns'] < ticket['received_ns'] and ticket['order']['predecessor'] == head['id']
+    s.page.screenshot(path=s.t.folder / 'while-charging.png')
+    s.drain(['while-charging'], 300)
+    before, after = s.job(head['id']), s.job('while-charging')
+    assert ticket['received_ns'] < before['power_off_ns'] < before['charge_exit_ns'] <= before['complete_ns']
+    assert before['complete_ns'] <= after['onboard']['bound_ns'] <= after['wire_sends'][0]['begin_send_ns']
+    assert ticket['receipt']['task_id'] == after['wire_sends'][0]['task_id']
+    assert not s.ui.errors, s.ui.errors
+
+
+def plugged_out(s):
+    """The original designated job is submitted while every same-color charger is unavailable."""
+    def set_plug(name, enabled):
+        snap = s.t.state()
+        assert snap['simulated'] and len(snap['vehicles']) == 100
+        return s.t.api('field/fleet/tasks', dict(operation='set_charger', map_id=snap['active_map_id'],
+                       revision=snap['traffic']['revision'], confirm=True, charger=name, available=enabled,
+                       reason='核实恢复供电' if enabled else '本地隔离试验检修'))
+
+    assert not s.t.state()['tasks']
+    for n in range(1, 7):
+        set_plug('YC%02d'%n, False)
+    s.import_orders('outage', ['outage,到站,V49,,YW04,,中,'])
+    ticket = waiting_order(s, 'outage', 'V49', 'charge')
+    assert ticket['order']['anchor'] is None and not ticket['order']['predecessor']
+    s.page.wait_for_timeout(2000)
+    stalled = s.t.state()
+    assert 'V49' in stalled['energy_wait'] and len(stalled['tasks']) == 1
+    assert len(stalled['traffic']['chargers']) == 6 and not s.job('outage').get('wire_sends')
+    s.page.screenshot(path=s.t.folder / 'waiting-for-plug.png')
+    record(s, 'offline', dict(chargers=stalled['traffic']['chargers'], waiting=stalled['energy_wait']))
+    set_plug('YC01', True)
+    active = s.wait('outage', lambda j: j.get('onboard', {}).get('charging_parent'), 20)
+    assert active['onboard']['receipt'] == ticket['receipt']
+    assert not active.get('grant') and not active.get('wire_sends')
+    s.drain(['outage'], 300)
+    head = s.job(active['onboard']['charging_parent'])
+    actual = s.job('outage')
+    assert head['state'] == 'succeeded' and head['vehicle'] == 'V49'
+    assert head['spec']['target'] == 'YC01' and ticket['received_ns'] < head['received_ns']
+    assert head['complete_ns'] <= actual['wire_sends'][0]['begin_send_ns']
+    assert ticket['receipt']['task_id'] == actual['wire_sends'][0]['task_id']
+    for n in range(2, 7):
+        set_plug('YC%02d'%n, True)
+    record(s, 'outage-cleared', actual)
+    assert not s.t.state()['traffic']['chargers'] and not s.ui.errors
+
+
 SCENARIOS = {
+    'plug-outage': plugged_out,
+    'auto-power': automatic_energy,
+    'designated-queue': designated_queue,
+    'hold-queue': lambda s: designated_queue(s, hold=True),
+    'resume-queue': resume_waiting,
+    'charge-waiting': charge_waiting,
     'timed-energy': timed_energy,
     'working-queue': working_queue,
     'pickup-cas': lambda s: pickup_recovery(s, primary=True),

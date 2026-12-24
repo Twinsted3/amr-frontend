@@ -88,6 +88,12 @@ class Interruptions:
                 '请选择前单之后提交、指定本车且尚未派发的急单',
             )
             self.planned_route(stop['id'], urgent)
+            if urgent.get('onboard'):
+                # The dispatch point is changing. Verify retirement of the
+                # original waiting record before granting any different path.
+                self.withdraw_onboard(urgent, '改为中途插队，撤回原终点等待单')
+                self.save(urgent, 'queued', '已撤回原等待单，等待截停并重新授权')
+                self.order_owners.pop(name, None)
             meta['ticket'] = urgent['id']
         else:
             require(op == 'cancel_at_stop', '未知截停方式')

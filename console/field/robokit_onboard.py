@@ -1,0 +1,376 @@
+"""Delivery of real business orders to a verified waiting queue on a vehicle.
+
+A 16900, a cached copy of a submission and a server reservation are never
+receipts. Only a controller-created, persisted order returned in 11900 can
+bind the first motion ID. The ordinary 3066 grant is still required.
+"""
+import json
+import re
+import time
+import uuid
+
+from field.robokit_evidence import require
+from field.robokit_site import now
+from field.robokit_tcp import Rejected
+from vehicle_orders import FEATURE, RECEIPT, SUBMISSION
+
+
+def capable(info):
+    features = info.get('features') if isinstance(info, dict) else None
+    if not isinstance(features, list):
+        return False
+    matches = [r for r in features if isinstance(r, dict) and r.get('name') == FEATURE]
+    return len(matches) == 1 and matches[0].get('active') is True and len(matches[0]) == 2
+
+
+def checked_receipt(data, ticket, state='waiting'):
+    result = data.get(RECEIPT) if isinstance(data, dict) else None
+    require(
+        isinstance(result, dict)
+        and result.get('state') == state
+        and json.dumps(result.get('order'), sort_keys=True) == json.dumps(ticket['order'], sort_keys=True)
+        and type(result.get('sequence')) is int and 0 <= result['sequence'] <= 65535
+        and type(result.get('stored_ns')) is int and result['stored_ns'] > 0
+        and isinstance(result.get('task_id'), str) and re.fullmatch('q[0-9a-f]{31}', result['task_id'])
+        and (not ticket.get('receipt') or all(result[k] == ticket['receipt'][k]
+                                               for k in ('sequence', 'stored_ns', 'task_id'))),
+        '未读到本车该业务的持久化受理回证，禁止发车或换车',
+    )
+    return result
+
+
+def pending_ticket(j):
+    ticket = j.get('onboard')
+    return ticket if ticket and not ticket.get('grant') else None
+
+
+class OnboardOrders:
+    def check_business_channel(self, u):
+        require(self.lab and self.cfg.get('business_orders') and self.cfg.get('zoning'),
+                '当前部署未核准车端业务队列')
+        self.verify_active(u)
+        p = u.observe()
+        self.verify_map(u, p)
+        require(u.owned(p.get('current_lock')) and capable(u.info) and self.roster[u.name]['enabled'],
+                '未核准该车的接单能力或控制权')
+        return p
+
+    def business_offer(self, j, head, condition):
+        name = head['vehicle'] if head else j['spec']['robot']
+        if (
+            j['map_id'] != self.mid or name in self.busy or not self.roster[name]['enabled']
+            or any(old.get('vehicle') == name for old in j.get('retired', ()))
+            or self.qualified(name, j['spec']) or not self.dock_capable(name, j)
+            or not capable(self.units[name].info)
+        ):
+            return
+        if head:
+            if (
+                head.get('state') not in ('executing', 'checking', 'awaiting_road', 'paused', 'charging')
+                or head.get('map_id') != self.mid or not head.get('grant') or not head.get('wire_sends')
+                or any(head.get(x) for x in ('retired','cut','change','cancel','next_job','dependency','rotation_id'))
+            ):
+                return
+            prior = self.acknowledged_parent(head, name)
+            if not prior:
+                return
+            parking = head['goals'][-1]
+        else:
+            # A pinned low vehicle can be at its home before a plug or
+            # passage becomes available. There is no navigation ID yet.
+            if condition != 'charge' or name not in self.energy_wait or not self.cfg.get('auto_charge'):
+                return
+            parking = self.cfg['zoning']['homes'][name]
+            prior = {}
+        origin = parking
+        if condition == 'delivery':
+            if (
+                not head.get('auto_park') or head.get('bay_pair') or head.get('exchange')
+                or not head.get('dock_steps') or head['dock_steps'][-2].get('motion') != 'egress'
+                or head['leg'] >= len(head['legs']) - 1 or not j.get('auto_park')
+                or not head.get('stock_moves') or len(head['stock_moves']) != 1
+                or j.get('stock_after') != [head['id']]
+            ):
+                return
+            src, dst, tag = head['stock_moves'][0]
+            if j.get('stock_moves') != [[dst, src, tag]]:
+                return
+            origin = head['goals'][-2]
+        if condition == 'previous' and (head.get('gate') or head.get('windows') or head.get('bay_pair')):
+            return
+        bound = self.workshop_job(j, name, parking, previous=head['id'] if head else None)
+        legs, _, distance, plan = self.planned_route(origin, bound)
+        if not legs or not legs[0]:
+            return
+        candidate = dict(bound, **plan) if plan else bound
+        minimum = 0.20 + self.projected(name, candidate, legs, distance)[2]
+        if minimum > 1 or condition == 'delivery' and legs[0][-1][1] != j['spec']['pickup']:
+            return
+        spec = j['spec']
+        u = self.units[name]
+        observed = u.observe()
+        level = observed['battery_level']
+        if not head and (level >= minimum or observed.get('current_station') != origin):
+            return
+        remaining = max(0, head.get('reserve_soc', 0.2) - 0.2) if head else 0
+        if condition != 'charge' and level < minimum + remaining:
+            return
+        if condition == 'charge' and (spec.get('robot') != name or minimum > .90):
+            return
+        order = dict(
+            job=j['id'], request=uuid.uuid4().hex, vehicle=name, map=self.tokens[name], map_id=self.mid,
+            kind=j['kind'], priority=j['priority'], pickup=spec.get('pickup'), target=spec['target'],
+            exit=candidate['spec'].get('exit'), tag=j['stock_moves'][0][2] if j.get('stock_moves') else None,
+            predecessor=head['id'] if head else None, anchor=prior.get('task_id'), condition=condition, origin=origin,
+            first_goal=legs[0][-1][1], soc=minimum, pinned=bool(spec.get('robot')),
+        )
+        return dict(order=order, predecessor_grant=head['grant'] if head else None,
+                    prior_observed_ns=prior.get('reply_ns') or prior.get('feedback_ns'),
+                    level=level, required=minimum+remaining)
+
+    @staticmethod
+    def acknowledged_parent(head, name):
+        return next((w for w in head.get('wire_sends', ()) if w['grant'] == head['grant']
+                     and w['vehicle'] == name and (w.get('reply_ns') or w.get('feedback_ns'))), None)
+
+    def link_charge(self, j, active):
+        ticket = j['onboard']
+        order = ticket['order']
+        name = order['vehicle']
+        head = active.get(name)
+        if (not head or head['kind'] != 'charge' or order['condition'] != 'charge'
+                or head.get('map_id') != order['map_id'] or not head.get('grant')
+                or head['goals'][-1] != order['origin'] or head['start'] != order['origin']
+                or not head.get('energy') or head['received_ns'] < ticket['received_ns']):
+            return
+        prior = self.acknowledged_parent(head, name)
+        if not prior:
+            return
+        ticket.update(charging_parent=head['id'], predecessor_grant=head['grant'], charge_anchor=prior['task_id'],
+                      prior_observed_ns=prior.get('reply_ns') or prior.get('feedback_ns'))
+        self.save(j, 'queued', '等待已核实的补能任务完成并驶离')
+        return head['id']
+
+    def read_onboard(self, j, *, new=False):
+        ticket = j['onboard']
+        order = ticket['order']
+        u = self.units[order['vehicle']]
+        with u.serial:
+            current = self.check_business_channel(u)
+            require(order['map_id'] == self.mid and order['map'] == self.tokens[u.name], '待执行订单图版不符')
+            if new:
+                if order['condition'] != 'charge':
+                    require(min(current['battery_level'], u.wire.call(1007)['battery_level']) >= ticket['required'],
+                            '接续电量不足')
+                # Commit identity before any write. A restart reconciles this
+                # exact request via 1900. It never allocates a second request.
+                ticket['intent_ns'] = time.perf_counter_ns()
+                self.save(j, 'queued', '已准备车端业务单，等待独立接收回证')
+                ticket['send_ns'] = time.perf_counter_ns()
+                try:
+                    u.wire.call(6900, {SUBMISSION: order})
+                except Rejected:
+                    j.pop('onboard')
+                    j['business_refused'] = True
+                    self.save(j, 'queued', '车端未接收，等待原调度路径')
+                    return
+                except (OSError, ValueError) as exc:
+                    # Even a broken socket does not prove that the controller
+                    # missed the order. Only read back this same request.
+                    ticket['write_uncertain'] = str(exc)
+                if u.wire.exchange and u.wire.exchange[:2] == (6900, u.wire.sequence):
+                    _, ticket['sent_sequence'], ticket['output_ns'] = u.wire.exchange
+            data = u.wire.call(1900)
+            receipt = checked_receipt(data, ticket)
+            require('sent_sequence' not in ticket or receipt['sequence'] == ticket['sent_sequence'],
+                    '车端订单请求序号不符')
+            if not ticket.get('receipt'):
+                ticket.update(receipt=receipt, received_ns=time.perf_counter_ns(), reply_sequence=u.wire.sequence)
+            ticket.update(session=self.run_id, verified_ns=time.perf_counter_ns())
+            self.save(j, 'queued', '车辆已接单，等待执行条件')
+
+    def withdraw_onboard(self, j, reason, *, cancel=False):
+        ticket = j['onboard']
+        u = self.units[ticket['order']['vehicle']]
+        with u.serial:
+            self.check_business_channel(u)
+            require(ticket.get('receipt') and not ticket.get('grant'), '未核清原车业务状态，禁止撤回')
+            if not ticket.get('withdrawing'):
+                ticket['withdrawing'] = dict(reason=reason, cancel=cancel, ns=time.perf_counter_ns())
+                self.save(j, 'queued', '等待原车撤单回证，禁止发车')
+            info = u.wire.call(1900)
+            if (info.get(RECEIPT) or {}).get('state') != 'withdrawn':
+                proof = checked_receipt(info, ticket)
+                request = dict(ticket['order'], withdrawn=True, task_id=proof['task_id'])
+                try:
+                    u.wire.call(6900, {SUBMISSION: request})
+                except (OSError, ValueError):
+                    # A positive 11900 for this withdrawal is still required.
+                    pass
+                info = u.wire.call(1900)
+            checked_receipt(info, ticket, 'withdrawn')
+        ticket.update(withdrawn_ns=time.perf_counter_ns(), reason=reason)
+        j.setdefault('prior_onboard', []).append(j.pop('onboard'))
+
+    def reconcile_onboard(self, jobs):
+        """Freeze unknown admissions. Do not move, reselect or infer a lost receipt."""
+        self.order_owners = {}
+        for j in jobs:
+            ticket = pending_ticket(j)
+            if not ticket:
+                continue
+            name = ticket['order']['vehicle']
+            require(name not in self.order_owners, '同车出现多个待核实业务单')
+            self.order_owners[name] = j['id']
+            try:
+                if ticket.get('withdrawing'):
+                    action = ticket['withdrawing']
+                    self.withdraw_onboard(j, action['reason'], cancel=action['cancel'])
+                    self.order_owners.pop(name)
+                    if action['cancel']:
+                        self.save(j, 'cancelled', '原车确认撤回，未发运动许可', end=now())
+                    else:
+                        self.save(j, 'queued', '已核实原车撤单，重新比较可用车辆')
+                elif not ticket.get('receipt') or ticket.get('session') != self.run_id:
+                    self.read_onboard(j)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                # Quarantine only this business and vehicle. Do not let a
+                # broken read stall independent vehicles or roll back power.
+                self.waiting[j['id']] = '等待原车核对 ' + str(exc)
+
+    def deliver_waiting(self, pending, available, jobs):
+        if not self.lab or not self.cfg.get('business_orders'):
+            return available
+        by_id = {x['id']: x for x in jobs}
+        active = {x['vehicle']: x for x in jobs if x.get('vehicle')}
+        ready = {x['id'] for x in available}
+        for j in pending:
+            ticket = pending_ticket(j)
+            if ticket:
+                if ticket.get('withdrawing') or not ticket.get('receipt') or ticket.get('session') != self.run_id:
+                    ready.discard(j['id'])
+                    continue
+                previous = ticket['order']['predecessor'] or ticket.get('charging_parent')
+                if not previous:
+                    previous = self.link_charge(j, active)
+                    if not previous:
+                        ready.discard(j['id'])
+                        continue
+                head = by_id.get(previous)
+                if not head:
+                    with self.dispatch.lock:
+                        result = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (previous,)).fetchone()
+                    head = json.loads(result[0]) if result else None
+                    require(head is not None, '待执行单的原前单缺失')
+                if head['state'] in ('failed','cancelled','rejected','succeeded'):
+                    if head['state'] != 'succeeded' or head.get('grant') != ticket['predecessor_grant'] or (
+                        ticket['order']['condition'] == 'delivery' and head.get('successor') != j['id']
+                    ):
+                        try:
+                            self.withdraw_onboard(j, '前序已终止或直接接续条件变化')
+                        except (OSError, ValueError) as exc:
+                            self.waiting[j['id']] = '等待原车撤单回证 ' + str(exc)
+                            ready.discard(j['id'])
+                            continue
+                        self.save(j, 'queued', '已核实原车撤单，重新比较可用车辆')
+                        self.order_owners.pop(ticket['order']['vehicle'], None)
+                    elif ticket.get('receipt') and ticket.get('session') == self.run_id:
+                        continue
+                ready.discard(j['id'])
+                continue
+            if (
+                j['kind'] not in ('move', 'return', 'transport') or j.get('vehicle') or j.get('wire_sends')
+                or any(j.get(k) for k in ('energy','yield_order','waiting_for','rotation_id','exchange',
+                                          'retired','cycle_pallet','refill_for','business_refused','prior_onboard'))
+                or j['spec'].get('additional') or j['spec'].get('work', {}).get('repeats', 1) != 1
+                or j['id'] in self.material_holds or j.get('urgent')
+            ):
+                continue
+            pinned = j['spec'].get('robot')
+            parents = j.get('stock_after', [])
+            if len(parents) == 1 and j['id'] not in ready:
+                head = by_id.get(parents[0])
+                condition = 'delivery'
+                if not head or not head.get('vehicle') or pinned not in (None, head['vehicle']):
+                    continue
+            elif pinned in active:
+                head = active[pinned]
+                condition = 'charge' if head['kind'] == 'charge' and not head.get('power_off_ns') else 'previous'
+                if head['kind'] not in ('move', 'return', 'transport', 'charge'):
+                    continue
+            elif pinned and pinned in self.energy_wait and j['id'] in ready:
+                head, condition = None, 'charge'
+            else:
+                continue
+            name = head['vehicle'] if head else pinned
+            if name in self.order_owners or (condition != 'charge' and head['received_ns'] > j['received_ns']):
+                continue
+            try:
+                ticket = self.business_offer(j, head, condition)
+                if not ticket:
+                    continue
+                j['onboard'] = ticket
+                self.read_onboard(j, new=True)
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                if j.get('onboard', {}).get('intent_ns'):
+                    self.waiting[j['id']] = '请核对原车接单结果 ' + str(exc)
+                    self.save(j, 'queued', '接单结果未核实，仅按原号查询')
+                else:
+                    j.pop('onboard', None)
+                    continue
+            if j.get('onboard'):
+                self.order_owners[name] = j['id']
+                ready.discard(j['id'])
+        return [j for j in available if j['id'] in ready]
+
+    def bind_business_motion(self, j, segments):
+        ticket = pending_ticket(j)
+        if not ticket:
+            return
+        order = ticket['order']
+        require(
+            ticket.get('receipt') and ticket.get('session') == self.run_id and not ticket.get('withdrawing')
+            and j['id'] == order['job'] and j['vehicle'] == order['vehicle']
+            and j['map_id'] == order['map_id'] == self.mid
+            and j['kind'] == order['kind'] and j['priority'] == order['priority']
+            and order['map'] == self.tokens[j['vehicle']]
+            and j['spec'].get('pickup') == order['pickup'] and j['spec']['target'] == order['target']
+            and j['spec'].get('exit') == order['exit']
+            and (not order['tag'] or j.get('stock_moves') == [[order['pickup'], order['target'], order['tag']]])
+            and j['leg'] == 0 and segments[0]['source_id'] == order['origin']
+            and segments[-1]['id'] == order['first_goal'],
+            '车端接收的业务、起点、首段或当前许可不一致',
+        )
+        predecessor = order['predecessor'] or ticket.get('charging_parent')
+        require(predecessor and ticket.get('predecessor_grant'), '尚未核实本车实际前序任务')
+        before = j.get('_cleared')
+        if before is None:
+            with self.dispatch.lock:
+                row = self.db.execute('SELECT body FROM rk_jobs WHERE id=?', (predecessor,)).fetchone()
+            before = json.loads(row[0]) if row else {}
+        require(before.get('id') == predecessor and before.get('grant') == ticket['predecessor_grant']
+                and before.get('complete_ns') and before.get('vehicle') == j['vehicle']
+                and before.get('map_id') == self.mid and (before.get('state') == 'succeeded' or j.get('_cleared')),
+                '前单未确认完成，禁止发出待执行业务')
+        if before.get('kind') == 'charge':
+            require(before.get('power_rise_ns') and before.get('power_off_ns') and before.get('charge_exit_ns')
+                    and before['charged_soc'] >= .90 and before['power_rise_ns'] < before['power_off_ns']
+                    <= before['charge_exit_ns'] <= before['complete_ns'], '插充尚未完成停供、脱桩和回位')
+        if order['condition'] == 'delivery':
+            require(j.get('from_clearance', {}).get('grant') == before['grant']
+                    and before.get('custody', {}).get('tag') == order['tag']
+                    and before['custody'].get('cleared_ns') and before['custody']['holder'] == order['pickup'],
+                    '未核清原托盘与卸货出口')
+        ticket.update(grant=j['grant'], completed_prior_ns=before['complete_ns'],
+                      bound_ns=time.perf_counter_ns())
+        segments[0]['task_id'] = ticket['receipt']['task_id']
+
+    def check_business_release(self, j, u):
+        ticket = j.get('onboard')
+        if not ticket or ticket.get('grant') != j['grant'] or j['leg'] != 0:
+            return
+        require(self.lab and self.cfg.get('business_orders') and capable(u.info)
+                and ticket['order']['vehicle'] == u.name and ticket['order']['job'] == j['id']
+                and ticket['receipt']['task_id'] == j['segments'][0]['task_id'],
+                '当前车辆的业务受理记录或任务段号不符')
+        checked_receipt(u.wire.call(1900), ticket)

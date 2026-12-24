@@ -9,6 +9,7 @@ from playwright.sync_api import sync_playwright
 from robokit_trial import Trial
 from robokit_coil_scenarios import (
     SCENARIOS,
+    waiting_order,
     finish_variety,
     pickup_recovery,
     peak_power,
@@ -512,6 +513,7 @@ class Session:
         )
         self.page.wait_for_timeout(1500)
         self.page.screenshot(path=self.t.folder / 'dependent.png')
+        waiting_order(self, 'green-back', 'V71', 'delivery')
         self.drain(ids, 840)
         result = {k: self.job(k) for k in ids}
         modes = verify_returns(result)
@@ -588,6 +590,8 @@ class Session:
             dict(id='learn-consumption', robot='V79', target='GW01'),
             dict(id='blue-service', robot='V10', target='BW01'),
         )
+        waiting_order(self, 'before-work', 'V49', 'charge')
+        self.page.screenshot(path=self.t.folder / 'order-before-charge.png')
         self.wait('learn-consumption', lambda j: j.get('state') == 'succeeded', 130)
         self.page.wait_for_timeout(2000)
         self.page.screenshot(path=self.t.folder / 'charge-prior.png')

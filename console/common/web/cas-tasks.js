@@ -46,9 +46,25 @@
   const draftUnavailable = '草稿列表未更新，请刷新后再操作。';
   const readTimeout = '读取超时，请点击刷新。';
   let draftKey, batch = null, batchVersion = 0;
+  function hasReceipt(row) {
+    if(row.archived)return !!row.confirmed;
+    if(row.accepted_by)return true;
+    return !!(row.grant && row.vehicle && row.wire_sends?.some(x=>
+      x.grant===row.grant && x.vehicle===row.vehicle &&
+      (x.reply_ns || x.feedback_ns && x.feedback_states?.length && x.feedback_states.every(k=>[1,2,3,4].includes(k)))));
+  }
+  let submissionVersion = 0;
   const submitted = ids => {
     if (origin==='system') origin='business';
     window.dispatchEvent(new CustomEvent('amr-submit',{detail:ids}));
+    // Two bounded, read-only refreshes bridge the regular 1.8 s polling
+    // interval. Never synthesize a receipt from the submit response.
+    if(sim || live.profile!=='rk')return;
+    const version=++submissionVersion, requested=new Set(ids);
+    for(const ms of [220, 670])window.setTimeout(()=>{
+      if(version!==submissionVersion || busy || document.hidden || refreshPending || el('confirm-dialog').open)return;
+      if(live.tasks.some(j=>requested.has(j.id) && !closed.has(j.state) && !hasReceipt(j)))void refresh();
+    },ms);
   };
   let page = 1, editing = null, editRequest = 0, mapSelection = null, stations = [];
   let filtersApplied = {}, busy = false, refreshPending = false, refreshStored = false, loaded = false;
@@ -189,7 +205,7 @@
         const known=new Map(live.tasks.map(job=>[job.id,job]));
         for(const group of Object.values(records))for(const row of group){
           const job=known.get(row.id);
-          if(job)Object.assign(row,{state:job.state,submitted:true,robot:job.vehicle||job.spec.robot,
+          if(job)Object.assign(row,{state:job.state,submitted:true,robot:job.vehicle||job.accepted_by||job.spec.robot,accepted_by:job.accepted_by,onboard:job.onboard,
             detail:job.detail,receipt:job.receipt,rounds_done:job.rounds_done});
         }
       }
@@ -216,7 +232,7 @@
       const jobs = new Map(archive.jobs.map(j=>[j.id,j]));
       for (const j of live.tasks) jobs.set(j.id,j);
       return [...jobs.values()].filter(j=>j.kind!=='chain').map(j=>({
-        ...j,bucket:'native',token:'native:'+j.id,robot:j.vehicle||j.spec.robot,
+        ...j,bucket:'native',token:'native:'+j.id,robot:j.vehicle||j.accepted_by||j.spec.robot,
         taskName:supportTask(j) ? '自动'+supportTask(j)+' · '+(j.vehicle||j.spec.robot||'待定')+' → '+j.spec.target : j.id,
         waypoint:j.spec.work?.via||[],taskType:j.kind==='charge'?'charging':j.kind,
         startPos:slot(j.spec.pickup||j.start),endPos:slot(j.spec.target),endPoint:j.spec.exit,
@@ -262,6 +278,9 @@
     if (display && !sim && liveError && (row.submitted || row.spec || row.bucket === 'native')) {
       return ['issue', '状态待核'];
     }
+    if (row.state==='queued' && row.onboard) return row.accepted_by
+      ? ['running',row.onboard.order.condition==='charge'?'已接单 · 等补能':'已接单 · 等放行']
+      : ['issue','回证待核'];
     if (row.state==='awaiting_road' && row.bay_stop) return ['running','等待驶离'];
     if (row.material_stage && !row.material_stage.release) {
       if (row.state==='executing') return ['running','空载接近'];
@@ -379,9 +398,7 @@
         '"' + (blocked ? ' disabled title="' + escape(blocked) + '"' : '') + '>' + label + '</button>';
     }).join('');
     const compact = steps ? [3] : [2, 7, 8, 9, 10];
-    const confirmed = row.archived ? row.confirmed : row.grant && row.vehicle && row.wire_sends?.some(x=>
-      x.grant===row.grant && x.vehicle===row.vehicle &&
-      (x.reply_ns || x.feedback_ns && x.feedback_states?.length && x.feedback_states.every(k=>[1,2,3,4].includes(k))));
+    const confirmed = hasReceipt(row);
     return '<tr data-order="'+escape(row.id)+'" data-received="'+!!confirmed+'">' + values.map((value, index) => {
       const classes = index === 0 ? ' class="cas-task-id" title="' + escape(value) + '"'
         : compact.includes(index) ? ' class="cas-task-nowrap"' : '';
@@ -524,7 +541,7 @@
     const queued=row.state==='queued';
     const type=n=>shop.stations[n]?.[1];
     const zone=shop.stations[row.spec.target]?.[0];
-    const restricted=row.energy||row.exchange||row.yield_order||row.rotation_id||row.waiting_for||
+    const restricted=row.onboard&&!row.onboard.grant||row.energy||row.exchange||row.yield_order||row.rotation_id||row.waiting_for||
       row.next_job||row.cut||row.change||(row.dependency&&!row.dependency.released_ns);
     const criteria=(row.segments||[]).slice(0,-1).filter((s,i)=>row.progress?.[i]===1&&
       ['stop','gate','wait'].includes(type(s.id))&&!s.operation);
@@ -638,6 +655,9 @@
         ['是否循环', row.isCycle ? '是' : '否'], ['执行车辆', row.vehicle_id || row.robot || row.next_robot],
         ['最新反馈', row.detail || row.reason]);
     }
+    if(row.onboard?.receipt)labels.push(
+      ['车端接单',row.onboard.order.vehicle+' · '+row.onboard.receipt.task_id],
+      ['依赖任务',row.onboard.order.predecessor||row.onboard.charging_parent||'等待可用充电位'],['运动许可',row.onboard.grant||'尚未发出']);
     if(row.selection?.reason)labels.push(['选车依据',row.selection.reason]);
     if(row.dependency)labels.push(['接续前单',row.dependency.id+' · '+row.dependency.end],
       ['车端队列',row.dependency.released_ns?(row.dependency.cut?'已从前单截停点接续':'前单已结束，已接续'):

@@ -33,6 +33,9 @@ def require_dropoff(j):
 def selected_vehicle(j):
     if j.get('exchange', {}).get('released_ns'):
         return j['exchange']['receiver']
+    receipt = j.get('onboard')
+    if receipt and not receipt.get('grant'):
+        return receipt['order']['vehicle']
     return j['spec'].get('robot')
 
 

@@ -32,6 +32,14 @@ else:
     from robokit_equipment import Equipment, EquipmentObserver, DRAFT, READS, WRITES, check, number, map_token, grayscale_png
 
 
+if __package__ == 'console.sim':
+    from ..vehicle_orders import FEATURE, RECEIPT, SUBMISSION, VehicleOrders
+else:
+    if not __package__:
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from vehicle_orders import FEATURE, RECEIPT, SUBMISSION, VehicleOrders
+
+
 def scan_map():
     points = [{'x': i / 10, 'y': y} for i in range(-20, 201) for y in (-3, 12)]
     points += [{'x': x, 'y': i / 10} for i in range(-30, 121) for x in (-2, 20)]
@@ -146,6 +154,7 @@ class Controller(Motion, Vehicle):
         self.zone = None
         self.append_routes = False
         self.replies = None
+        self.business = self.order_log = None
         self.init_motion()
 
     def note_unlock(self):
@@ -479,6 +488,10 @@ class Controller(Motion, Vehicle):
                     return {'ret_code': 40001}
             start = target
             seen.add(uid)
+        try:
+            consume = self.business and self.business.permit(moves, self)
+        except (ValueError, KeyError, TypeError):
+            return {'ret_code': 40003}
         if not depth:
             self.track.clear()
             self.phase = None
@@ -490,6 +503,8 @@ class Controller(Motion, Vehicle):
             self.commands[m['task_id']] = m.copy()
             self.history[m['task_id']] = 1 if self.queue else 2
             self.queue.append(m)
+        if consume:
+            self.business.finish('released')
         self.trace_motion('accepted', moves[0])
         if self.audit:
             # Acceptance on the controller clock after validation and enqueue, even for a lost reply.
@@ -499,6 +514,7 @@ class Controller(Motion, Vehicle):
                 before_states=[self.history[m['task_id']] for m in self.queue[:depth]],
                 moves=moves, map=self.identity['current_map_md5'],
                 positions=[self.history[m['task_id']] for m in moves],
+                **({'business': self.business.status()} if consume else {}),
                 source=moves[0]['source_id'], target=moves[-1]['id'],
                 vehicle=self.identity['vehicle_id'],
                 ids=[m['task_id'] for m in moves],
@@ -518,7 +534,7 @@ class Controller(Motion, Vehicle):
             return None
         return {'ret_code': 0}
 
-    def request(self, channel, op, data, address, *, sequence=None):
+    def request(self, channel, op, data, address, *, sequence=None, order_frame=None):
         if self.delay:
             time.sleep(self.delay)
         if self.incident:
@@ -531,7 +547,37 @@ class Controller(Motion, Vehicle):
                 return None
             monitor = self.equipment.observer
             target = monitor.target(op, data) if monitor else ''
+            if op == 6900 and isinstance(data, dict) and (SUBMISSION in data or RECEIPT in data):
+                # Only the on-board business application consumes this namespace.
+                # Device writes and manual IO keep their normal stopped-only checks.
+                if not (self.business and self.state_file and channel == 19210 and self.owner
+                        and self.owner[0][0] == address[0] and not self.debug and self.jog_until <= time.monotonic()):
+                    return {'ret_code': 40020}
+                self.calls[op] += 1
+                previous = json.loads(json.dumps(self.business.export()))
+                changed = self.business.receive(data, sequence, self)
+                if changed:
+                    try:
+                        self.checkpoint(True)
+                    except Exception:
+                        self.business.restore(previous, self.identity['vehicle_id'])
+                        raise
+                    self.order_event('stored', seq=sequence, receipt=self.business.status(), rx=order_frame,
+                                     pending=[m['task_id'] for m in self.queue], soc=self.soc,
+                                     station=self.station, charging=self.charging, attached=self.attached)
+                    if 'drop-order-write' in self.faults:
+                        self.faults.remove('drop-order-write')
+                        return None
+                return {'ret_code': 0}
             result = self.dispatch(channel, op, data, address)
+            if op == 1900 and self.business and isinstance(result, dict):
+                result = dict(result)
+                result.pop(RECEIPT, None)
+            if op == 1900 and self.business and isinstance(result, dict) and self.business.current:
+                result[RECEIPT] = self.business.status()
+                if 'drop-order-read' in self.faults:
+                    self.faults.remove('drop-order-read')
+                    return None
             if target and isinstance(result, dict) and not result.get('ret_code') and target not in monitor.stalled:
                 monitor.applied(op, sequence, data)
             if op == 1019 and self.equipment.obstacles and 'shift-obstacle' in self.faults:
@@ -589,6 +635,12 @@ class Controller(Motion, Vehicle):
                     self.trace_motion('scan-reply-lost')
                     return None
             return result
+
+    def order_event(self, event, **payload):
+        if self.order_log:
+            record = dict(event=event, ns=time.perf_counter_ns(), vehicle=self.identity['vehicle_id'],
+                          device=self.identity['id'], map=self.identity['current_map_md5'], **payload)
+            print(json.dumps(record, ensure_ascii=False, separators=(',', ':')), file=self.order_log, flush=True)
 
     def dispatch(self, channel, op, data, address):
         with self.lock:
@@ -809,6 +861,8 @@ class Controller(Motion, Vehicle):
                     type(data['status']) is bool and (not data['status'] or not any(self.emergency.values()))
                 )
                 self.charging = data['status']
+                if self.business:
+                    self.business.power(self.charging, self.soc, self.finished)
             else:
                 return bad
             return {'ret_code': 0}
@@ -961,6 +1015,7 @@ if __name__ == '__main__':
     parser.add_argument('--base', type=int, default=24004)
     parser.add_argument('--zone', choices=('B', 'Y', 'G'), help='独立车队颜色及本组虚拟货架')
     parser.add_argument('--append-routes', action='store_true')
+    parser.add_argument('--business-log', help='仅在分区独立车上启用车端待执行订单和持久化回证')
     parser.add_argument('--reply-log', help='只记录 3066 及可对账的 1110 发送时间')
     parser.add_argument('--first', type=int, default=1)
     parser.add_argument('--count', type=int, default=1)
@@ -977,6 +1032,8 @@ if __name__ == '__main__':
             'fail-first',
             'fail-parent',
             'drop-append',
+            'drop-order-write',
+            'drop-order-read',
             'no-pallet',
             'no-recognition',
             'lost-scan',
@@ -1103,6 +1160,9 @@ if __name__ == '__main__':
         parser.error('车辆数须为 1 至 100')
     if not 0 < args.charge_rate <= 1:
         parser.error('模拟补能速率无效')
+    if args.business_log and not (args.state_dir and args.zone and args.reply_log):
+        parser.error('车端业务队列要求独立分区、持久化与回证日志')
+    business_log = open(args.business_log, 'x', encoding='utf8') if args.business_log else None
     audit = open(args.accept_log, 'x', encoding='utf8') if args.accept_log else None
     trace = open(args.wire_log, 'x', encoding='utf8') if args.wire_log else None
     archive = None
@@ -1127,6 +1187,9 @@ if __name__ == '__main__':
         peer.append_routes = args.append_routes
         if args.append_routes:
             peer.identity.setdefault('features', []).append(dict(name='loopback.append-3066', active=True))
+        if business_log:
+            peer.business, peer.order_log = VehicleOrders(), business_log
+            peer.identity.setdefault('features', []).append(dict(name=FEATURE, active=True))
         peer.replies = replies
         peer.incident = disturbances.get(peer.identity['vehicle_id'])
         if args.count > 1 and (not args.state_dir or args.zone):

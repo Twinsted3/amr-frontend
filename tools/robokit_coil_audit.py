@@ -11,6 +11,11 @@ import statistics
 import struct
 import zlib
 
+if __package__:
+    from .robokit_business_audit import business_receipts
+else:
+    from robokit_business_audit import business_receipts
+
 
 def read(p):
     return json.loads(p.read_text(encoding='utf-8-sig'))
@@ -366,8 +371,11 @@ def audit(root):
         )
     for k in accepted.keys() - by_task.keys():
         errors.append([k, '控制器收到无授权指令'])
+    physical = defaultdict(list)
     for row in records(root.glob('run-*/motion*.jsonl')):
         event = row['event']
+        if event in ('loaded', 'unloaded', 'rpc-6005', 'undocked'):
+            physical[row['vehicle']].append(row)
         key = row['task_id']
         if not key or event in ('sample', 'accepted'):
             continue
@@ -395,6 +403,8 @@ def audit(root):
         ):
             effects.append(dict(job=job, **row))
         motions[key].setdefault(event, row['ns'])
+    business = business_receipts(records(root.glob('run-*/business-*.jsonl')),
+                                 by_id, batches, accepted, motions, physical, errors)
     dispatch, loads, done = [], Counter(), Counter()
     seen = set()
     for j in jobs:
@@ -404,6 +414,12 @@ def audit(root):
         a = next((r for r in records_for_job if r['ack']), {})
         if not a and records_for_job:
             a = records_for_job[0]
+        # Preserve every motion timestamp. Only independent on-vehicle proof
+        # can establish receipt before the first motion authorization.
+        nav = a
+        early = business.get(k)
+        if early and (not nav.get('ack') or early['ack'] < nav['ack']):
+            a = early
         ts = duration(a.get('ack'), start)
         arrival = duration(j['received_ns'], start)
         if arrival is not None and arrival < -error / 1e6:
@@ -506,6 +522,11 @@ def audit(root):
                 uncertainty_ms=error / 1e6 if error else None,
                 received_ns=j['received_ns'],
                 server_ms=arrival,
+                onboard_proof=early,
+                acknowledgement_ns=a.get('ack'),
+                navigation_ack_ms=duration(nav.get('ack'), start),
+                navigation_sent_ms=duration(nav.get('issued'), start),
+                navigation_enter_ms=duration(nav.get('enter'), start),
                 confirmed_vehicle=a.get('vehicle'),
                 confirmed_segment=(a.get('ids') or [None])[0],
                 assigned_ms=duration(j.get('planned_ns'), start),
@@ -799,6 +820,15 @@ def audit(root):
     )
     stock = {}
     vehicle_stock = {}
+    closed_orders = {k: v['ids'][0] for k, v in business.items()
+                     if v['withdrawn'] or v.get('bound_ns')}
+    if closed_orders and all((d/'stopped.json').is_file() for d in root.glob('run-*') if d.is_dir()):
+        for key, token in closed_orders.items():
+            receipt = business[key]
+            path = root/'appliances'/(receipt['vehicle']+'.json')
+            if (not path.is_file()
+                    or read(path).get('business_orders', {}).get('closed', {}).get(receipt['request']) != token):
+                errors.append([key, '车端重启存档缺少原受理号的终结标记'])
     for path in sorted((root / 'appliances').glob('V*.json')):
         s = read(path)
         group = s.get('zone') or 'shared'
@@ -848,6 +878,7 @@ def audit(root):
         unaccepted=len(outstanding),
         accepted_batches=len(accepted),
         confirmed_by_13066=len(ack),
+        confirmed_by_11900=sum(r['confirmation'] == '11900' for r in tests),
         wire_rx=len(request),
         segments=len(seen),
         effect_counts=operations,

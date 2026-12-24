@@ -103,6 +103,8 @@ class Motion:
             containers=self.equipment.containers,
             recorded_ns=time.time_ns(),
         )
+        if self.business:
+            record['business_orders'] = self.business.export()
         if self.equipment.observer:
             record['optional_devices'] = self.equipment.save_optional(self.shape_target)
         temp = self.state_file.with_suffix('.tmp')
@@ -191,6 +193,10 @@ class Motion:
             'scanning',
         ):
             setattr(self, key, state['state'][key])
+        if 'business_orders' in state:
+            if not self.business:
+                raise ValueError('原控制器有待执行订单记录，不得移除车端模块')
+            self.business.restore(state['business_orders'], self.identity['vehicle_id'])
         # A reboot never resumes a motion or control connection by itself.
         self.owner = None
         self.height_target = None

@@ -16,6 +16,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     const cars=Object.values(getState().vehicles).filter(c=>!assigned||c.id===assigned);
     const allows=f=>cars.some(c=>c.features?.includes(f));
     if(j.rotation_id)return j.state==='executing'?['pause']:j.state==='paused'?['resume']:[];
+    if(j.onboard && !j.onboard.grant)return j.accepted_by?['cancel']:[];
     if(j.waiting_for)return ['cancel'];
     if(j.dependency&&!j.dependency.released_ns)return [];
     const canChange=!j.cut&&!j.gate&&!j.clearance&&!j.energy&&!j.exchange&&!j.yield_order;
@@ -100,18 +101,18 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     if(!summary&&!j.selection?.reason&&j.selection?.chosen?.finish_s!=null)list.push('预计 '+j.selection.chosen.finish_s+' s');
     return list.filter(Boolean).join(' · ')||'—';
   }
-  const stateName=j=>j.state==='awaiting_road'&&j.bay_stop?'等待驶离':labels[j.state]||j.state;
+  const stateName=j=>j.state==='queued'&&j.accepted_by?'已接单，等待执行':j.state==='awaiting_road'&&j.bay_stop?'等待驶离':labels[j.state]||j.state;
   function jobTable(rows,active) {
     return table(['订单 / 类型','车辆','途经站点','状态','详情','操作'],rows.map(j=>{
       const buttons=active?acts(j).map(op=>'<button data-job="'+escape(j.id)+'" data-act="'+op+'">'+titles[op]+'</button>').join(''):'';
       const route=j.gate&&j.leg===0?[j.gate,j.spec.target]:[...j.goals];
       if (j.auto_park && !j.vehicle && route.at(-1)===j.spec.exit) route[route.length-1]='自动停靠';
-      const received=!!(j.grant && j.vehicle && j.wire_sends?.some(x=>
+      const received=!!(j.accepted_by || j.grant && j.vehicle && j.wire_sends?.some(x=>
         x.grant===j.grant && x.vehicle===j.vehicle &&
         (x.reply_ns || x.feedback_ns && x.feedback_states?.length && x.feedback_states.every(k=>[1,2,3,4].includes(k)))));
       return '<tr data-order="'+escape(j.id)+'" data-received="'+received+'"><td>'+escape(j.id)+'<small>'+escape(names[j.kind]||j.kind)+
         ' · '+(j.urgent?'插队':j.priority===100?'紧急':j.priority===-100?'低':'普通')+'</small></td>'+
-        [j.vehicle||j.spec.robot||'自动',route.join(' → '),stateName(j)+(received?' · 已回证':'')+
+        [j.vehicle||j.accepted_by||j.spec.robot||'自动',route.join(' → '),stateName(j)+(received?' · 已回证':'')+
           (j.spec.work?.repeats>1?' · '+(j.rounds_done||0)+'/'+j.spec.work.repeats:''),detail(j)]
         .map(v=>'<td>'+escape(v)+'</td>').join('')+'<td>'+buttons+traceButton(j)+'</td></tr>';
     }));
@@ -341,8 +342,14 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
   $('rk-close-detail').onclick=()=>$('rk-detail').close();
   function receiptTrace(j) {
     const batches = j.wire_sends || [];
-    if (!batches.length && !j.dependency && !j.material_stage) return '';
+    if (!batches.length && !j.dependency && !j.material_stage && !j.onboard) return '';
     let html='<h3>车辆受理与接续</h3>';
+    if(j.onboard) {
+      const ticket=j.onboard;
+      html+='<p>'+escape(ticket.order.vehicle)+' · 前单 '+escape(ticket.order.predecessor)+
+        ' · 车端接单号 '+escape(ticket.receipt?.task_id||'待核实')+
+        ' · '+(ticket.grant?'已生成运动许可':'尚未授权行驶')+'</p>';
+    }
     if (j.dependency) {
       const dep = j.dependency;
       const state = dep.released_ns ? dep.cut?'已从前单截停点接续':'已从前单接续' :

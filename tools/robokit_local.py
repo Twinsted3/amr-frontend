@@ -80,7 +80,7 @@ def configuration(scenario, base, root=None):
         if policy.get('kinematics'):
             for row in cfg['vehicles']:
                 row['performance'].update(loaded_soc_per_m=.0006,empty_soc_per_m=.0005)
-        cfg.update(zoning=policy, warehouse='COIL', idle_forecast=True,
+        cfg.update(zoning=policy, warehouse='COIL', idle_forecast=True, business_orders=True,
                    yield_stations=[k for k, (_, r) in policy['stations'].items() if r == 'wait'],
                    holding_stations=[k for k, (_, r) in policy['stations'].items() if r == 'stop'])
     for v in cfg['vehicles']:
@@ -95,9 +95,11 @@ def configuration(scenario, base, root=None):
 def check_settings(s):
     if (
         not isinstance(s, dict)
-        or set(s) - {'equipment', 'source', 'pair_fault', 'pair_distance', 'corrections', 'disturb', 'soc', 'charging_strategy', 'charge_rate', 'navigation_error_mm', 'alignment_error_mm'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
+        or set(s) - {'equipment', 'source', 'order_faults', 'pair_fault', 'pair_distance', 'corrections', 'disturb', 'soc', 'charging_strategy', 'charge_rate', 'navigation_error_mm', 'alignment_error_mm'} != {'version', 'scenario', 'base', 'http', 'speed', 'exercise_faults'}
         or ('equipment' in s and s['equipment'] not in ('goods', 'shelf'))
         or ('pair_distance' in s and (s['scenario']!='pair' or s['pair_distance'] not in (3.,6.6)))
+        or ('order_faults' in s and (s['scenario'] != 'coil' or not isinstance(s['order_faults'], list)
+                or any(k not in ('drop-order-write','drop-order-read') for k in s['order_faults'])))
         or ('pair_fault' in s and (s['scenario'] != 'pair' or s['pair_fault'] not in ('drop-append', 'fail-parent')))
         or any(k in s and (s['scenario'] not in ('pair','coil') or not isinstance(s[k],list)
                 or any(not isinstance(x,str) or not x.startswith('V') or len(x)>40 or '=' not in x for x in s[k]))
@@ -191,7 +193,8 @@ class Deployment(Trial):
         if self.scenario == 'coil':
             self.motion_audit = True
             self.controller_groups = [
-                (i, n, ['--zone', z, '--reply-log', self.folder / f'replies-{i}.jsonl'])
+                (i, n, ['--zone', z, '--reply-log', self.folder / f'replies-{i}.jsonl',
+                        '--business-log', self.folder / f'business-{i}.jsonl'])
                 for i, n, z in [(0, 40, 'B'), (40, 30, 'Y'), (70, 30, 'G')]
             ]
             if settings['speed'] <= 1.8:
@@ -208,6 +211,9 @@ class Deployment(Trial):
                     if entry.split('=',1)[0] not in {r['id'] for r in cfg['vehicles']}:
                         raise ValueError('未登记的模拟设备')
                     self.controller_args += [option,entry]
+        if not resume:
+            for fault in settings.get('order_faults', []):
+                self.controller_args += ['--fault', fault]
         if settings.get('pair_fault') and not resume:
             self.controller_args += ['--fault', settings['pair_fault']]
         if cfg.get('append_routes'):
@@ -368,6 +374,8 @@ def main():
     parser.add_argument('--source', type=Path, help='首次建立车间图时使用本地 CAD 提取文件')
     parser.add_argument('--corrections', type=Path, help='工作站编号到入口距离（米）的 JSON 校正表')
     parser.add_argument('--pair-distance',type=float,choices=[3.0,6.6],help='双车比较，距接续点米数，另一台始终距 36 m')
+    parser.add_argument('--order-fault', action='append', choices=('drop-order-write', 'drop-order-read'),
+                        help='仅车间回环，每辆车首次受理后丢一次写应答或持久化回证')
     parser.add_argument('--pair-fault', choices=('drop-append','fail-parent'))
     parser.add_argument('--equipment', choices=('shelf', 'goods'), help='启用本机独立设备回读并限定 4356 清除对象')
     parser.add_argument('--base', type=int)
@@ -380,7 +388,7 @@ def main():
         parser.error('--reacquire 仅与 --resume 同时使用')
     if args.resume or args.stop:
         if (
-            any(v is not None for v in (args.http, args.scenario, args.base, args.speed, args.equipment, args.source, args.pair_fault, args.pair_distance,args.corrections, args.disturb, args.soc, args.charging_strategy, args.charge_rate, args.navigation_error_mm, args.alignment_error_mm))
+            any(v is not None for v in (args.http, args.scenario, args.base, args.speed, args.equipment, args.source, args.order_fault, args.pair_fault, args.pair_distance,args.corrections, args.disturb, args.soc, args.charging_strategy, args.charge_rate, args.navigation_error_mm, args.alignment_error_mm))
             or args.exercise_faults
         ):
             parser.error('重启和停止只接受原目录')
@@ -397,6 +405,8 @@ def main():
             http=args.http if args.http is not None else 18461,
             speed=args.speed if args.speed is not None else (1.8 if args.scenario in ('coil', 'pair') else 1.5),
         )
+        if args.order_fault:
+            settings['order_faults'] = args.order_fault
         if args.charging_strategy:
             settings['charging_strategy']=args.charging_strategy
         if args.charge_rate is not None:
