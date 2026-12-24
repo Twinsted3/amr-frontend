@@ -50,6 +50,8 @@ python -B tools/robokit_coil_review.py runtime/coil-01 runtime/coil-01/review-01
 | `changes` | 前车暂停，3 张指定后单待放行。调整优先级、插队、替换、转派、撤回并继续前单，核对旧受理号、原车撤回时间及后来实际执行的车辆 |
 | `auto-power` | 两个空白目录均加 `--charge-rate 0.02`，第二个另加 `--soc V10=0.205`。比较 BW01 自动订单的担当车、补能和两者的结束时间 |
 | `charge-waiting` | `--soc V49=0.18 --charge-rate 0.02`。等 V49 已接桩并开始增电，再从任务管理指定该车下单 |
+| `busy-low` | `--soc V10=0.215 --charge-rate 0.02`。原车在去 BW01 时再指定去 BW02。核对前单结束前已回证，随后从 BW01 出发补能，离桩后回到 A10，再按车端受理号执行第二单。 |
+| `busy-low-hold`、`busy-low-resume` | 使用与 `busy-low` 一致的初值。另可同时加 `--order-fault drop-order-write --order-fault drop-order-read` 核实写入与读取均丢答后只查原号。第一段核实真实增电后停止原库，第二段在同目录以 `--resume --reacquire` 恢复。核实先后两次控制会话的受理号、前单许可和补能许可相同，后单只执行一次。 |
 | `plug-outage` | `--soc V49=0.215 --charge-rate 0.02`。隔离全部同色桩，确认原位收单不行驶，恢复一桩后核实补能和放行 |
 | `designated-queue`、`hold-queue` → `resume-queue` | 指定 V71 和 V41 执行中各自接一笔独立返程，撤销 V41 的后单。复启试验首次启动加 `--order-fault drop-order-write --order-fault drop-order-read`。后两步分别以 `--name edge` 运行，暂停后停止，原库 `--resume --reacquire` 后继续。核实同一受理号、原车与首段号，确认撤回单无动作 |
 | `cycle`、`variety` | 分别验证同标签循环和回补、车队页多工位与交接待命。 |
