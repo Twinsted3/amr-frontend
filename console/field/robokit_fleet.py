@@ -102,6 +102,14 @@ def sweep(edges):
     return zone((x * 0.5, y * 0.5) for x, y in centres)
 
 
+class BayDepartures(list):
+    """Independent idle departures from one pass over freshly confirmed stops."""
+
+    def __init__(self):
+        super().__init__()
+        self.senders = []
+
+
 class FirstMoves(list):
     """Order initial empty departures within one submitted request, after the usual commit."""
 
@@ -345,7 +353,9 @@ class RoboKitFleet(
             if isinstance(batch, FirstMoves):
                 entries.append((j, u, claim))
             else:
-                self.start_committed(j, u, claim)
+                worker = self.start_committed(j, u, claim)
+                if isinstance(batch, BayDepartures):
+                    batch.senders.append(worker)
         batch.clear()
         if entries:
             batch.submit(entries, stamp)
@@ -358,6 +368,7 @@ class RoboKitFleet(
             # preflight before the next CPU-heavy offer comparison. A timeout
             # releases only this scheduling turn, never a permit or the vehicle.
             wait_for_workers((worker,), timeout=.015)
+        return worker
 
     def can_acquire(self, u, data):
         live = [j for j in self.open_jobs() if j.get('vehicle') == u.name]
@@ -1069,7 +1080,11 @@ class RoboKitFleet(
         if not initial:
             batch = []
         batch.append((j, u, dict(segments=segments, progress=[], intent_ns=time.perf_counter_ns())))
-        if not isinstance(batch,ConcurrentFirstLegs) and (not initial or j.get('conflict') or len(batch) >= 6):
+        # All return paths have already been mutually excluded. Commit up
+        # to one sender pool together so the second half does not have to
+        # contend with the first half's TCP preflights during the next commit.
+        limit = 16 if isinstance(batch, BayDepartures) else 6
+        if not isinstance(batch,ConcurrentFirstLegs) and (not initial or j.get('conflict') or len(batch) >= limit):
             self.flush_grants(batch)
 
     def verify_fleet_control(self, vehicle, claim):
@@ -2215,9 +2230,9 @@ class RoboKitFleet(
             self.flush_conflicts()
             self.energy_booking, self.material_holds, self.latest_obstructions = {}, {}, {}
             self.busy_heads = {}
-            self.admit_new_yields(departures, set(), [], initialize=True)
+            senders = self.admit_new_yields(departures, set(), [], initialize=True)
             self.arrival.set()
-            return
+            return senders
         self.admit_gates(jobs, areas, waits, idle)
         moving = {
             j['vehicle']
@@ -2293,10 +2308,18 @@ class RoboKitFleet(
                 self.prepare_quotes(ready,idle)
             else:
                 self.rank_pending(ready, idle)
-            self.grant_pending(ready, idle, areas, moving, stops, {})
+            departures = initialize and self.lab and self.cfg.get('zoning') and all(
+                self.cases[j['yield_order']].get('kind') == 'idle_release' for j in ready
+            )
+            senders = self.grant_pending(ready, idle, areas, moving, stops, {}, departures=departures)
             self.flush_conflicts()
+            return senders
 
-    def grant_pending(self, pending, idle, areas, moving, stops, waits):
+    def grant_pending(self, pending, idle, areas, moving, stops, waits, *, departures=False):
+        if departures and not self.barrier_cells:
+            batch = BayDepartures()
+            self.select_pending(pending, idle, areas, moving, stops, waits, batch)
+            return batch.senders
         if not self.barrier_cells:
             return self.select_pending(pending, idle, areas, moving, stops, waits, [])
         batch = FirstMoves(self.start_committed, self.barrier_label)
@@ -2691,9 +2714,19 @@ class RoboKitFleet(
                     if not self.can_run():
                         continue
                     try:
-                        self.arbitrate(self.open_jobs())
+                        senders = self.arbitrate(self.open_jobs())
                     except (ValueError, OSError) as exc:
                         self.hold = str(exc)
+                        continue
+                if senders and not self.stop.is_set():
+                    # These occupied bays already have durable grants. Give
+                    # their senders the CPU before rebuilding the entire fleet.
+                    # No coordinator lock is held. A timeout cannot grant,
+                    # cancel or confirm a movement. Every RPC remains serial
+                    # on its own vehicle and gets the complete preflight.
+                    # One arbitration tick is 70 ms. Finish earlier as
+                    # soon as the last worker returns, even for a single car.
+                    wait_for_workers(senders, timeout=.060)
             except Exception as exc:
                 self.error = '调度已冻结 ' + str(exc)
                 logging.exception('RoboKit coordinator failed')

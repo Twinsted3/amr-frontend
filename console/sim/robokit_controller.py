@@ -571,6 +571,12 @@ class Controller(Motion, Vehicle):
                         return None
                 return {'ret_code': 0}
             result = self.dispatch(channel, op, data, address)
+            if op == 3059 and data == ['getDisablePath']:
+                # The road status query shares a command number with both
+                # switches. Keep its trace and normal ticking, but never
+                # reset speed or force an unchanged full vehicle snapshot.
+                self.trace_motion('rpc-3059')
+                return result
             if op == 1900 and self.business and isinstance(result, dict):
                 result = dict(result)
                 result.pop(RECEIPT, None)

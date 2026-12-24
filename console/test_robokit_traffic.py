@@ -83,6 +83,131 @@ class EvidenceTests(unittest.TestCase):
             RoboKitFleet.grant_pending(obj, [], {}, {}, set(), [], {})
         self.assertEqual(started, ['detour', 'valid'])
 
+    def test_idle_releases_commit_together_and_yield_only_to_their_own_senders(self):
+        from concurrent.futures import Future
+        from contextlib import contextmanager, nullcontext
+        from types import SimpleNamespace
+        from field.robokit_fleet import RoboKitFleet
+
+        site = RoboKitFleet.__new__(RoboKitFleet)
+        site.barrier_cells, site.busy = set(), set()
+        site.dispatch = SimpleNamespace(lock=nullcontext())
+        site.check_workshop_grant = lambda *args: None
+        site.projected = lambda *args: (4, 0, .01)
+        site.roads = lambda: SimpleNamespace(edges={('start','home'): {'length': 4.}})
+        site.combined_hold = lambda job: {job['vehicle']}
+        transactions, launches, pending = [], [], []
+
+        def submit(job, unit, claim):
+            self.assertIn(unit.name,site.busy)
+            self.assertIn(unit.name,claim)
+            self.assertIn(unit.name,transactions[-1])
+            self.assertIn('leg_commit_ns',job)
+            future = Future()
+            launches.append((job['id'],future))
+            return future
+
+        def persist(job, state, **changes):
+            self.assertEqual(state, 'sending')
+            self.assertEqual(len(changes['segments']), 1)
+            pending.append(job['vehicle'])
+            job.update(changes)
+
+        class RecordingStore:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                if exc_type is None:
+                    transactions.append(tuple(pending))
+                    pending.clear()
+
+        def select(rows, idle, areas, moving, stops, waits, batch):
+            for j in rows:
+                site.dispatch_leg(j,SimpleNamespace(name=j['vehicle']),batch)
+            site.flush_grants(batch)
+
+        site.start_committed, site.write_job, site.select_pending = submit, persist, select
+        def orders(count):
+            return [dict(id=str(i), vehicle='V'+str(i), kind='move', yield_order='case'+str(i),
+                         legs=[[('start','home')]], leg=0, grant='g'+str(i), spec=dict(target='home'))
+                    for i in range(count)]
+
+        site.db = RecordingStore()
+        senders = site.grant_pending(orders(10), {}, {}, set(), [], {}, departures=True)
+        self.assertEqual(list(map(len, transactions)), [10])
+        self.assertEqual(list(senders),[f for _,f in launches])
+        self.assertEqual(len({id(f) for f in senders}),10)
+        # Bound one group to the pool. Unrelated admissions keep their
+        # original six-job commit window and do not request this handoff.
+        launches.clear()
+        transactions.clear()
+        site.busy.clear()
+        wave = site.grant_pending(orders(18), {}, {}, set(), [], {}, departures=True)
+        self.assertEqual(list(map(len, transactions)), [16, 2])
+        self.assertEqual(len(wave),18)
+        launches.clear()
+        transactions.clear()
+        site.busy.clear()
+        ordinary = orders(10)
+        for job in ordinary:
+            job.pop('yield_order')
+        self.assertIsNone(site.grant_pending(ordinary, {}, {}, set(), [], {}))
+        self.assertEqual(list(map(len, transactions)), [6, 4])
+        self.assertEqual(len(launches),10)
+
+        # A failed commit can never reveal an uncommitted motion to a worker.
+        @contextmanager
+        def broken():
+            yield
+            raise OSError('commit failed')
+
+        launches.clear()
+        site.busy.clear()
+        site.db = broken()
+        with self.assertRaises(OSError):
+            site.grant_pending(orders(10), {}, {}, set(), [], {}, departures=True)
+        self.assertFalse(launches)
+        self.assertFalse(site.busy)
+        self.assertEqual(len(pending),10)
+
+    def test_coordinator_keeps_controls_unlocked_during_the_bounded_handoff(self):
+        import threading
+        from unittest.mock import patch
+        from concurrent.futures import Future
+        from field.robokit_fleet import RoboKitFleet
+
+        q = RoboKitFleet.__new__(RoboKitFleet)
+        q.stop, q.arrival = threading.Event(), threading.Event()
+        q.lock = threading.Lock()
+        q.arrival.set()
+        q.error, q.fork_request = '', False
+        q.feedback_change = threading.Condition(q.lock)
+        q.can_run = lambda: True
+        q.record_sends = lambda: None
+        q.check_jobs = lambda jobs: {}
+        q.open_jobs = lambda: []
+        active = [Future(), Future()]
+        def arbitrate(jobs):
+            if seen:
+                q.stop.set()
+                return
+            q.arrival.set()
+            return active
+
+        q.arbitrate = arbitrate
+        seen = []
+        def handoff(futures, timeout):
+            seen.append((futures, q.lock.locked(), timeout))
+
+        with patch('field.robokit_fleet.wait_for_workers', side_effect=handoff):
+            q.run()
+        self.assertEqual(len(seen),1)
+        self.assertEqual(seen[0][:2],(active,False))
+        self.assertGreater(seen[0][2],0)
+        self.assertLess(seen[0][2],.07)
+        self.assertFalse(any(f.done() or f.cancelled() for f in active))
+
     def test_stop_prefix_uses_exact_immutable_mask_only_to_the_last_safe_stop(self):
         from field.robokit_roads import CellMask, Roads
 

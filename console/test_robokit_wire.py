@@ -113,6 +113,37 @@ class WireRig(unittest.TestCase):
 
 
 class ChannelTests(WireRig):
+    def test_route_query_does_not_rewrite_a_snapshot_but_both_switches_are_durable(self):
+        import tempfile
+        from unittest.mock import patch
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        call = self.connect()
+        with self.peer.lock:
+            self.peer.restore(tmp.name, False)
+            self.peer.edge_names[('a', 'b')] = 'a-b'
+        call(4005, dict(nick_name='verified-owner'))
+        path = self.peer.state_file
+        expected = path.read_bytes()
+        with patch.object(self.peer, 'checkpoint', wraps=self.peer.checkpoint) as save:
+            self.assertEqual(call(3059, ['getDisablePath']), 'No disabled path.')
+            self.assertEqual(path.read_bytes(), expected)
+            save.assert_not_called()
+            self.assertEqual(call(3059, {'disablePath': {'id':'a-b'}}), 'True')
+            save.assert_called_once_with(True)
+            closed = path.read_bytes()
+            self.assertEqual(json.loads(closed)['disabled'], ['a-b'])
+            save.reset_mock()
+            self.assertEqual(call(3059, ['getDisablePath']), ['a-b'])
+            self.assertEqual(path.read_bytes(), closed)
+            save.assert_not_called()
+            self.assertEqual(call(3059, {'enablePath': {'id':'a-b'}}), 'True')
+            self.assertEqual(json.loads(path.read_bytes())['disabled'], [])
+            save.assert_called_once_with(True)
+            self.assertEqual(call(3059, ['getDisablePath']), 'No disabled path.')
+            save.assert_called_once_with(True)
+
     def test_camera_and_sensor_inventory_are_explicit_read_only_features(self):
         call = self.connect(write=False, groups={'calibration_inventory', 'camera_images'})
         self.assertRaises(ValueError, call, 1510)
