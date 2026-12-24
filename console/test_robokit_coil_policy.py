@@ -459,6 +459,53 @@ class WorkshopStrategy(unittest.TestCase):
         with patch('field.robokit_quotes.time.perf_counter_ns', return_value=200 * 10**9):
             self.assertEqual(q.conflict_delay(['B']), 0.0)
 
+    def test_shared_garage_release_keeps_precision_until_after_overlap(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from field.robokit_quotes import FinishQuotes
+
+        q = FinishQuotes()
+        q.cfg = dict(zoning=dict(
+            stations={n: ('blue', 'gate') for n in 'ABCD'},
+            directions={'A-B': False, 'B-C': False, 'C-D': False},
+            kinematics=dict(empty=1.8, reverse=0.35),
+        ))
+        q.policy = dict(mode='adaptive')
+        q.weights = dict(travel=1., congestion=1., energy=1.)
+        q.roads = lambda: SimpleNamespace(
+            stations={n: (i, 0) for i, n in enumerate('ABCD')},
+            edges={tuple(edge): dict(length=1.) for edge in ('AB', 'BC', 'CD')},
+        )
+        q.garage_prefix = lambda path: 1
+        job = dict(
+            kind='transport', approach_stop='B', material_stage=dict(forecast=dict(joint_exit=True)),
+            dock_steps=[dict(motion='staging'), dict(motion='approach')],
+        )
+        legs = [[('A', 'B')], [('B', 'C'), ('C', 'D')]]
+        q.units = {n: SimpleNamespace(observe=lambda: dict(current_station='A', angle=0)) for n in ('near', 'far')}
+
+        def quote(name, approach, advance, meters, extra=0.):
+            bid = dict(robot=name, empty_m=meters, predicted_soc=.80, cost_s=dict(energy=0, congestion=0))
+            spans = (approach, advance, 181.1822 + extra)
+            with patch('field.robokit_quotes.duration', side_effect=[(dict(travel=s - .22), 0.) for s in spans]):
+                q.price_quote(job, legs, (3., 0.), bid, delay=186.0742,
+                              backlog=dict(same_zone_s=186.0742, serial_s=364.2524))
+            return bid
+
+        # All travel up to C is absorbed by the same intersecting work.
+        # Rounding the two pieces early used to push these equal bids to
+        # opposite sides of the 456.3455 second millisecond boundary.
+        near = quote('near', 13.0464, 13.69013, 141.817)
+        far = quote('far', 23.4768, 10.83418, 155.817)
+        self.assertEqual(near['score'], far['score'])
+        self.assertEqual(near['garage_advance_s'], 13.6901)
+        self.assertEqual(far['garage_advance_s'], 10.8342)
+        self.assertEqual(near['finish_s'], 456.3455)
+        for bids in itertools.permutations([near, far]):
+            self.assertIs(min(bids, key=q.bid_order), near)
+        faster = quote('far', 23.4768, 10.83418, 155.817, extra=-.002)
+        self.assertIs(min((near, faster), key=q.bid_order), faster)
+
     def test_shared_release_uses_one_clock_and_never_rewards_extra_travel(self):
         from unittest.mock import patch
         from field.robokit_quotes import FinishQuotes

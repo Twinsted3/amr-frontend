@@ -287,9 +287,11 @@ class FinishQuotes:
                 yaw = pose[0]
             result['settle'] += 0.22
             if i == 0 and j.get('approach_stop') == goal and step.get('motion') == 'staging':
-                proposal['approach_s'] = round(sum(result.values()), 4)
+                # Price overlap at full precision. Rounding a shared prefix here
+                # can reward a longer drive at a millisecond tie boundary.
+                proposal['approach_s'] = sum(result.values())
             if advance and i == 1 and 'approach_s' in proposal:
-                proposal['garage_advance_s'] = round(sum(result.values()) - proposal['approach_s'], 4)
+                proposal['garage_advance_s'] = sum(result.values()) - proposal['approach_s']
                 proposal['garage_advance_to'] = goal
             if i + 2 == len(legs) and step.get('stage') == 'exit' and step.get('motion') == 'egress':
                 proposal['unloaded_clear_s'] = round(sum(result.values()), 4)
@@ -425,6 +427,9 @@ class FinishQuotes:
             + overlap * max(0.0, self.weights['congestion'] - self.weights['travel'])
             + detail['energy'] * self.weights['energy']
         )
+        for key in ('approach_s', 'garage_advance_s'):
+            if key in proposal:
+                proposal[key] = round(proposal[key], 4)
         detail.update(travel=round(eta, 4), congestion=round(wait, 4))
         proposal.update(score=round(score, 5), finish_s=round(eta + wait, 4), remaining_s=round(remaining, 4))
 
