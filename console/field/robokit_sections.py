@@ -15,11 +15,17 @@ class CandidateAreas:
     intersection once. Never cache release state, a winning offer or a grant.
     """
 
-    def __init__(self, areas):
+    def __init__(self, areas, *, single=False):
+        self.single = single
         self.areas = tuple(areas.items())
         self.hits = {}
 
     def blocked(self, name, parts):
+        if self.single:
+            # No other candidate will reuse individual edge intersections.
+            # A body intersects the union exactly when it intersects any part.
+            full = CellMask.combine(parts)
+            return sorted(n for n, area in self.areas if n != name and not full.isdisjoint(area))
         owners = set()
         for part in parts:
             if part not in self.hits:
@@ -40,7 +46,7 @@ class ApproachGrants:
             and not self.barrier_cells
             and not self.reservations
         ):
-            return CandidateAreas(areas)
+            return CandidateAreas(areas, single=bool(j['spec'].get('robot')))
         return None
 
     def work_prefix(self, job, legs, plan, name, areas, checks=None):

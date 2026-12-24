@@ -12,6 +12,8 @@ import time
 import uuid
 from collections import Counter, deque
 from concurrent.futures import wait as wait_for_workers
+from contextlib import contextmanager
+from functools import lru_cache
 
 from field.operations import TASK_ID
 from field.task_records import TABLES as CAS_TABLES, UUID as CAS_UUID
@@ -68,6 +70,12 @@ def uid():
 
 def zone(points):
     return occupied_cells(points, radius=2.4)
+
+
+@lru_cache(maxsize=1024)
+def stopped_body(x, y):
+    """Only the immutable geometry is shared. Use the freshly verified pose on every read."""
+    return CellMask(zone([(x, y)]))
 
 
 BODY = CellMask(zone([(0.0, 0.0)]))
@@ -161,6 +169,10 @@ class FirstMoves(list):
 class RoboKitFleet(
     OnboardOrders, GarageRotations, Following, BayInterlock, DirectDispatch, Interruptions, FinishQuotes, ApproachGrants, OrderIntake, Continuations, WorkshopAccess, Commissioning, RoadOperations, Recovery, CargoOperations, OrderOperations, Selection, Traffic
 ):
+    # These transient hints are never read by motion authorization or recovery.
+    cycle_senders = ()
+    cycle_read_until = 0.0
+
     def __init__(self, dispatch, cfg, enable=False):
         self.load_policy(cfg, dispatch)
         super().__init__(dispatch, cfg, enable)
@@ -325,9 +337,11 @@ class RoboKitFleet(
         # No sender may see a job before SQLite has durably committed every intent.
         if not batch:
             return
+        joint = isinstance(batch, ConcurrentFirstLegs)
         with self.dispatch.lock, self.db:
-            if isinstance(batch,ConcurrentFirstLegs):
+            if joint:
                 self.write_case(batch.case)
+                self.write_pending_conflicts()
             for j, _, changes in batch:
                 gate_case=j.pop('_gate_case',None)
                 if gate_case:
@@ -342,8 +356,14 @@ class RoboKitFleet(
                 if head:
                     self.write_job(head, head['state'], '已为后单保留连续路权', next_job=j['id'])
                 self.write_job(j, 'sending', **changes)
+        if joint:
+            self.deferred_conflicts.clear()
         stamp = time.perf_counter_ns()
         entries = []
+        priority_starts = isinstance(batch, (ConcurrentFirstLegs, BayDepartures))
+        if priority_starts:
+            self.cycle_senders = tuple(f for f in self.cycle_senders if not f.done())
+            self.cycle_read_until = time.monotonic() + .070
         for j, u, _ in batch:
             j['leg_commit_ns'] = stamp
             if not j['leg'] and not j.get('commit_ns'):
@@ -356,6 +376,8 @@ class RoboKitFleet(
                 worker = self.start_committed(j, u, claim)
                 if isinstance(batch, BayDepartures):
                     batch.senders.append(worker)
+                if priority_starts and worker is not None:
+                    self.cycle_senders += (worker,)
         batch.clear()
         if entries:
             batch.submit(entries, stamp)
@@ -1782,7 +1804,7 @@ class RoboKitFleet(
                     name + ' 未在已核实停车点清场',
                 )
                 forks.verify_reach(u.caps, p.get('fork'))
-                cells = CellMask(zone([(p['x'], p['y'])]))
+                cells = stopped_body(p['x'], p['y'])
                 try:
                     check_permits(p)
                     require(scan_state(p) == 0 and load_matches(p.get('fork')), '未核实空载')
@@ -2280,6 +2302,10 @@ class RoboKitFleet(
         created.update(self.vacate_idle(jobs,idle,areas,waits))
         if created and self.can_run() and not self.deferred_path:
             self.admit_new_yields(created, moving, stops)
+        # A new order can wake the loop while a joint departure is still
+        # in flight. Yield outside both locks, just as for idle departures.
+        if self.cycle_senders and time.monotonic() < self.cycle_read_until:
+            return tuple(f for f in self.cycle_senders if not f.done())
 
     def admit_new_yields(self, created, moving, stops, *, initialize=False):
         # The first parking order is already durable. Do not make it wait for unrelated
@@ -2731,8 +2757,27 @@ class RoboKitFleet(
                 self.error = '调度已冻结 ' + str(exc)
                 logging.exception('RoboKit coordinator failed')
 
-    def snapshot(self):
+    @contextmanager
+    def status_view(self):
+        # Reading the fleet builds the full occupancy and vehicle projections.
+        # Let the committed first moves out of contested bays finish
+        # their serial safety reads first. No site or dispatch lock is held
+        # during this wait. A reader can defer at most one coordinator tick
+        # from the grant, even when a vehicle stops responding.
+        with self.lock:
+            remaining = self.cycle_read_until - time.monotonic()
+            pending = tuple(f for f in self.cycle_senders if not f.done()) if remaining > 0 else ()
+            self.cycle_senders = pending
+            if not pending:
+                with self.dispatch.lock:
+                    yield
+                return
+        wait_for_workers(pending, timeout=remaining)
         with self.lock, self.dispatch.lock:
+            yield
+
+    def snapshot(self):
+        with self.status_view():
             jobs = self.open_jobs()
             for j in jobs:
                 if j['state'] == 'paused' or (j['state'] == 'unknown' and j.get('legacy_stopped')):
@@ -2876,7 +2921,7 @@ class RoboKitFleet(
             )
 
     def health(self):
-        with self.lock, self.dispatch.lock:
+        with self.status_view():
             try:
                 self.db.execute("SELECT 1 FROM rk_jobs WHERE state='sending' LIMIT 1").fetchone()
             except sqlite3.Error:

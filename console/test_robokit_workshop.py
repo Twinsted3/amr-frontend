@@ -2643,6 +2643,7 @@ class WorkshopTests(unittest.TestCase):
             for n in ('V3', 'V23', 'V48', 'V50', 'V87', 'V93'):
                 areas[n] = CellMask.combine(roads.cells(*e) for e in rng.sample(edges, 6))
             check = CandidateAreas(areas)
+            single = CandidateAreas(areas, single=True)
             for i in range(80):
                 parts = [roads.cells(*e) for e in rng.sample(edges, rng.randrange(1, 13))]
                 parts.append(roads.stop_cells(rng.choice(sorted(roads.transit))))
@@ -2650,6 +2651,7 @@ class WorkshopTests(unittest.TestCase):
                 full = CellMask.combine(parts)
                 expected = sorted(k for k, v in areas.items() if k != name and not full.isdisjoint(v))
                 self.assertEqual(check.blocked(name, parts), expected)
+                self.assertEqual(single.blocked(name, parts), expected)
 
     def test_staged_same_batch_preserves_an_independent_line_for_the_fourth_return(self):
         import copy

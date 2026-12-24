@@ -21,7 +21,10 @@ class GarageRotations:
     def dispatch_plan_after_staging(self, job, name, prefix, idle, case_id):
         """Empty, on-route departure only. Keep every later dock operation unissued."""
         stop = prefix[-1][1]
-        legs, mask, distance, plan = self.planned_route(stop, job)
+        # Build the complete footprint once. The per-leg masks from path()
+        # would be immediately discarded when testing a staging alternative.
+        legs, parts, distance, plan = self.planned_route(stop, job, pieces=True)
+        mask = CellMask.combine(parts)
         steps = plan['dock_steps']
         require(
             steps[0].get('motion') == 'approach'

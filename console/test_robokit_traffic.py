@@ -83,6 +83,175 @@ class EvidenceTests(unittest.TestCase):
             RoboKitFleet.grant_pending(obj, [], {}, {}, set(), [], {})
         self.assertEqual(started, ['detour', 'valid'])
 
+    def test_committed_cycle_workers_get_a_short_read_window(self):
+        import threading
+        from concurrent.futures import Future
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from field.robokit_circular import ConcurrentFirstLegs
+        from field.robokit_fleet import RoboKitFleet
+
+        site = RoboKitFleet.__new__(RoboKitFleet)
+        site.lock, site.dispatch = threading.Lock(), SimpleNamespace(lock=threading.Lock())
+        site.db = nullcontext()
+        site.deferred_conflicts = {}
+        site.busy = set()
+        site.combined_hold = lambda j: {j['vehicle']}
+        stored, sent = [], []
+        site.write_case = lambda case: stored.append(case['id'])
+        site.write_job = lambda j, status, **data: stored.append((j['id'],status))
+
+        def launch(j,u,cells):
+            self.assertFalse(site.dispatch.lock.locked())
+            self.assertIn((j['id'],'sending'),stored)
+            self.assertIn(u.name,site.busy)
+            f = Future()
+            sent.append(f)
+            return f
+        site.start_committed = launch
+
+        def commit(group, delivery, ids):
+            batch = ConcurrentFirstLegs(dict(workcells=delivery,id=group))
+            for i in ids:
+                job = dict(id=i,vehicle=i,leg=0,segments=[dict(task_id='motion-'+i)])
+                batch.append((job,SimpleNamespace(name=i),{}))
+            site.flush_grants(batch)
+            self.assertFalse(batch)
+
+        with patch('field.robokit_fleet.time.monotonic',return_value=10):
+            commit('vacancy',False,['V20','V10'])
+            self.assertEqual(site.cycle_senders, tuple(sent))
+            for f in sent:
+                f.set_result(None)
+            commit('blue',True,['V1','V11'])
+            commit('green',True,['V71','V81','V91'])
+        self.assertEqual(site.cycle_senders, tuple(sent[2:]))
+        sent[2].set_result(None)
+        sent[4].set_exception(OSError('车辆未应答'))
+        before = set(site.busy)
+
+        def check_pending(fs, timeout):
+            self.assertFalse(site.lock.locked())
+            self.assertFalse(site.dispatch.lock.locked())
+            self.assertEqual(tuple(fs),(sent[3],sent[5],sent[6]))
+            self.assertAlmostEqual(timeout,.025)
+
+        with patch('field.robokit_fleet.time.monotonic', return_value=10.045), patch(
+            'field.robokit_fleet.wait_for_workers',side_effect=check_pending
+        ) as wait:
+            with site.status_view():
+                self.assertTrue(site.lock.locked())
+                self.assertTrue(site.dispatch.lock.locked())
+            wait.assert_called_once()
+        # Even if none of the remaining workers finished, a later reader
+        # receives the current evidence without extending the same deadline.
+        with patch('field.robokit_fleet.time.monotonic',return_value=10.10), patch(
+            'field.robokit_fleet.wait_for_workers'
+        ) as wait:
+            with site.status_view():
+                self.assertTrue(site.lock.locked())
+            wait.assert_not_called()
+        self.assertEqual(before,site.busy)
+        self.assertEqual(len(sent), 7)
+        self.assertFalse(any(f.cancelled() for f in sent))
+
+    def test_health_and_snapshot_take_fresh_state_after_read_window(self):
+        from contextlib import nullcontext
+        from concurrent.futures import Future
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from field.robokit_fleet import RoboKitFleet
+
+        site = RoboKitFleet.__new__(RoboKitFleet)
+        site.lock, site.dispatch = nullcontext(), SimpleNamespace(lock=nullcontext())
+        site.db = SimpleNamespace(execute=lambda sql: SimpleNamespace(fetchone=lambda:None))
+        site.worker = SimpleNamespace(is_alive=lambda:True)
+        site.units, site.roster, site.error, site.motion = {}, {}, '', False
+
+        class DataRead(Exception):
+            pass
+
+        def enter():
+            raise DataRead
+
+        site.open_jobs = enter
+        site.cycle_read_until = 100.07
+        with patch('field.robokit_fleet.time.monotonic',return_value=100), patch(
+            'field.robokit_fleet.wait_for_workers'
+        ) as pause:
+            site.cycle_senders = (Future(),)
+            pause.side_effect = lambda *a, **k: setattr(site, 'error', '现场状态已变')
+            status = site.health()
+            self.assertFalse(status['ready'])
+            self.assertEqual(status['error'], '现场状态已变')
+            pause.assert_called_once()
+            pause.reset_mock()
+            with self.assertRaises(DataRead):
+                site.snapshot()
+            pause.assert_called_once()
+            site.cycle_senders[0].set_result(None)
+            pause.reset_mock()
+            with self.assertRaises(DataRead):
+                site.snapshot()
+            pause.assert_not_called()
+
+    def test_cycle_rollback_keeps_pending_conflicts_and_sends_nothing(self):
+        import sqlite3
+        import threading
+        from contextlib import closing
+        from types import SimpleNamespace
+        from field.robokit_circular import ConcurrentFirstLegs
+        from field.robokit_fleet import RoboKitFleet
+
+        site = RoboKitFleet.__new__(RoboKitFleet)
+        site.dispatch = SimpleNamespace(lock=threading.RLock())
+        incident = dict(id='risk', job='carry', detected_ns=123, action='clear_gate')
+        site.deferred_conflicts = {'risk': incident}
+        case = dict(id='two', workcells=True, phase='rotating')
+        site.start_committed = lambda *args: self.fail('回滚不得启动发令')
+        with closing(sqlite3.connect(':memory:')) as db:
+            site.db = db
+            db.executescript(
+                'CREATE TABLE rk_conflicts(id TEXT PRIMARY KEY,job TEXT,first_seen INTEGER,body TEXT);'
+                'CREATE TABLE witness(k TEXT);'
+                'INSERT INTO rk_conflicts VALUES("risk","carry",123,"old");'
+            )
+            site.write_case = lambda value: db.execute('INSERT INTO witness VALUES(?)', (value['id'],))
+
+            def fail(job, state):
+                self.assertTrue(db.in_transaction)
+                self.assertIn('clear_gate', db.execute('SELECT body FROM rk_conflicts').fetchone()[0])
+                raise sqlite3.IntegrityError('模拟授权写入失败')
+
+            site.write_job = fail
+            batch = ConcurrentFirstLegs(case)
+            batch.append((dict(id='carry'), None, {}))
+            with self.assertRaises(sqlite3.IntegrityError):
+                site.flush_grants(batch)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM witness').fetchone(), (0,))
+            self.assertEqual(db.execute('SELECT body FROM rk_conflicts').fetchone(), ('old',))
+            self.assertEqual(site.deferred_conflicts, {'risk': incident})
+            self.assertFalse(site.cycle_senders)
+            site.flush_conflicts()
+            self.assertFalse(site.deferred_conflicts)
+            self.assertIn('clear_gate', db.execute('SELECT body FROM rk_conflicts').fetchone()[0])
+
+    def test_parked_mask_retains_half_metre_boundaries_and_exact_coverage(self):
+        from field.robokit_fleet import stopped_body, zone
+        from field.robokit_roads import CellMask
+
+        rng = random.Random(516)
+        points = [(x,y) for x in (-.251,-.25,-.249,.249,.25,.251) for y in (-.75,.75)]
+        points += [(rng.uniform(-150,150),rng.uniform(-110,110)) for _ in range(1100)]
+        for x,y in points:
+            body = stopped_body(x,y)
+            expected = CellMask(zone([(x,y)]))
+            self.assertEqual(body,expected)
+            self.assertEqual(body.bounds,expected.bounds)
+            self.assertIs(body,stopped_body(x,y))
+        self.assertLessEqual(stopped_body.cache_info().currsize,1024)
+
     def test_idle_releases_commit_together_and_yield_only_to_their_own_senders(self):
         from concurrent.futures import Future
         from contextlib import contextmanager, nullcontext

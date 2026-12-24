@@ -207,18 +207,25 @@ class Traffic:
             self.conflicts[j['id']] = item
             self.deferred_conflicts[item['id']] = item
 
+    def write_pending_conflicts(self):
+        # The caller owns the transaction. For joint departures, the chosen
+        # action, case and movement intents must either all commit or all roll back.
+        if not self.deferred_conflicts:
+            return
+        self.db.executemany(
+            'INSERT INTO rk_conflicts(id,job,first_seen,body) VALUES(?,?,?,?) '
+            'ON CONFLICT(id) DO UPDATE SET body=excluded.body',
+            [
+                (c['id'], c['job'], c['detected_ns'], json.dumps(c))
+                for c in self.deferred_conflicts.values()
+            ],
+        )
+
     def flush_conflicts(self):
         if not self.deferred_conflicts:
             return
         with self.dispatch.lock, self.db:
-            self.db.executemany(
-                'INSERT INTO rk_conflicts(id,job,first_seen,body) VALUES(?,?,?,?) '
-                'ON CONFLICT(id) DO UPDATE SET body=excluded.body',
-                [
-                    (c['id'], c['job'], c['detected_ns'], json.dumps(c))
-                    for c in self.deferred_conflicts.values()
-                ],
-            )
+            self.write_pending_conflicts()
         self.deferred_conflicts.clear()
 
     def save_case(self, c, phase, reason):
