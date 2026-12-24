@@ -19,7 +19,7 @@ from field.robokit_capabilities import OPTION_KEYS, capabilities, validate_devic
 from field.robokit_devices import DeviceOperations, extension_names
 from field.robokit_registry import Registry
 from field.robokit_startup import FleetStartup
-from field.robokit_deployment import SiteConfig, canonical, workshop_enabled
+from field.robokit_deployment import SiteConfig, soc_limits, workshop_enabled
 from field.robokit_spatial import SpatialMaps
 from field.site_operations import finite, valid_pose
 
@@ -70,6 +70,7 @@ def validate_config(cfg, acceptance=None):
             'allow_motion',
             'auto_charge',
             'idle_forecast',
+            'energy_limits',
             'zoning',
             'append_routes',
             'business_orders',
@@ -97,6 +98,7 @@ def validate_config(cfg, acceptance=None):
     )
     site = SiteConfig(cfg, read_config(acceptance)) if acceptance else None
     workshop = site.scope == 'workshop' if site else cfg['mode'] == 'loopback'
+    require('energy_limits' not in cfg or site and site.scope == 'workshop', '电量参数仅限已核准车队')
     require(
         type(cfg.get('idle_forecast', False)) is bool
         and (not cfg.get('idle_forecast') or cfg.get('auto_charge') and workshop),
@@ -445,6 +447,7 @@ class Commissioning(FleetStartup, Registry, DeviceOperations, SpatialMaps):
         self.dispatch, self.db, self.cfg = dispatch, dispatch.db, cfg
         self.site = cfg if isinstance(cfg, SiteConfig) else None
         self.scope = self.site.scope if self.site else None
+        self.energy_limits = soc_limits(self.site)
         if self.site:
             self.site.check(cfg)
         self.simulated = cfg['mode'] == 'loopback'

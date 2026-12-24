@@ -57,6 +57,11 @@
       observe?'仅查询':survey?'二维扫描':view.orders?'车端等待队列':'仅空闲车辆即时接单'].join(' · ');
     $('rk-guidance').textContent=observe?'仅读取设备、固件、控制权和停车状态，不发送控制指令。请按铭牌核对车辆，在调试页查看每台设备的回读。':survey?'请在单车隔离区进入调试，取权后可空载点动、升降叉和扫图。扫描完成后到地图管理下载草稿。':
       '先核对全队并申请控制权，再到地图管理应用核准图，逐车确认实际位置。核对不会开车或更改定位。核准图名有 '+view.maps.join('、')+'。';
+    if(view.energy){
+      const pct=v=>Number((100*v).toFixed(3))+'%';
+      $('rk-scope').textContent+=' · 业务余量 '+pct(view.energy.work_reserve)+' · 去桩余量 '+
+        pct(view.energy.charge_reserve)+' · 充电目标 '+pct(view.energy.target);
+    }
     info.textContent='核对时请确保车辆停稳、空载，无在途任务。';
     table.parentElement.parentElement.hidden=true;
     table.replaceChildren();

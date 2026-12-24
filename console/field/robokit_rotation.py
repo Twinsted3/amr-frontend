@@ -3,7 +3,7 @@ from heapq import heappop, heappush
 from itertools import count
 import time
 
-from field.robokit_deployment import workshop_enabled
+from field.robokit_deployment import soc_limits, workshop_enabled
 from field.robokit_orders import EMPTY
 
 
@@ -170,7 +170,7 @@ def vacancy_search(site, case, by_id, idle, areas, budget=0.048):
                 except ValueError:
                     continue
                 charge = spent[i] + debit
-                if idle[n]['battery_level'] < 0.2 + charge:
+                if idle[n]['battery_level'] < soc_limits(site).work_reserve + charge:
                     continue
                 following = positions[:i] + (target,) + positions[i + 1 :]
                 cost = elapsed + seconds

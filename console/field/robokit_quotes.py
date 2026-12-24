@@ -6,7 +6,7 @@ from heapq import heappop, heappush
 
 from dispatch_core.finish_time import assign_finish
 from dispatch_core.travel_time import duration
-from field.robokit_deployment import workshop_enabled
+from field.robokit_deployment import soc_limits, workshop_enabled
 from field.robokit_cargo import selected_vehicle
 from field.robokit_policy import business_rank
 
@@ -79,7 +79,7 @@ class FinishQuotes:
         # turn-aware cost is less than the other truck's avoided delay.
         a, b, d = route
         detour = self.projected(name, j, a, d)
-        if idle[name]['battery_level'] < 0.2 + detour[2]:
+        if idle[name]['battery_level'] < soc_limits(self).work_reserve + detour[2]:
             return
         baseline = self.projected(name, j, legs, distance)
 
@@ -167,8 +167,8 @@ class FinishQuotes:
                 ):
                     continue
                 profile = self.performance[n]
-                energy = p['battery_level'] - 0.0005 * quotes[station]
-                if energy < 0.2:
+                energy = p['battery_level'] - max(0.0005, profile.get('empty_soc_per_m', 0.0005)) * quotes[station]
+                if energy < soc_limits(self).work_reserve:
                     continue
                 base = quotes[station] / profile['empty_speed_mps'] + rest
                 price = (

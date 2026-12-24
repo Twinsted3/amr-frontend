@@ -1,7 +1,7 @@
 """Release only certified traversed prefixes and advance ordinary waiting lines."""
 import math
 import time
-from field.robokit_deployment import workshop_enabled
+from field.robokit_deployment import soc_limits, workshop_enabled
 from field.robokit_evidence import measured_position, require, load_matches
 from field.robokit_policy import business_rank
 from field.robokit_orders import EMPTY
@@ -362,7 +362,7 @@ class Following:
         soc = leader.get('selection', {}).get('chosen', {}).get('predicted_soc')
         if (
             not soc
-            or soc < 0.2 + max(0.0005, self.performance[owner].get('empty_soc_per_m', 0.0005)) * distance
+            or soc < soc_limits(self).work_reserve + max(0.0005, self.performance[owner].get('empty_soc_per_m', 0.0005)) * distance
             or self.blocking(owner, claim, pending)
             or not all(self.workshop_match(owner, b) for a, b in route[0])
         ):
@@ -473,7 +473,7 @@ class Following:
         if (
             self.blocking(owner, road, after)
             or idle[owner]['battery_level']
-            < 0.2 + max(0.0005, self.performance[owner].get('empty_soc_per_m', 0.0005)) * meters
+            < soc_limits(self).work_reserve + max(0.0005, self.performance[owner].get('empty_soc_per_m', 0.0005)) * meters
         ):
             return
         after[owner] = roads.stop_cells(home)
@@ -504,7 +504,7 @@ class Following:
         except ValueError:
             return
         soc = j.get('selection', {}).get('chosen', {}).get('predicted_soc', 0.0)
-        if soc >= 0.2 + meters * max(0.0005, self.performance[name].get('empty_soc_per_m', 0.0005)):
+        if soc >= soc_limits(self).work_reserve + meters * max(0.0005, self.performance[name].get('empty_soc_per_m', 0.0005)):
             return mask
 
     def inbound_bay_leg(self, j):

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tools'))
 from field.robokit_alignment import fit, overlay
 from field.robokit_capabilities import capabilities
-from field.robokit_deployment import SiteConfig, draft, workshop_enabled, SURVEY, WORKSHOP
+from field.robokit_deployment import SiteConfig, SocLimits, draft, workshop_enabled, SURVEY, WORKSHOP
 from field.robokit_site import configuration, read_config
 from robokit_coil import Workshop, SOURCE
 from robokit_commission import form, observation, prepare, revise
@@ -80,6 +80,16 @@ class CommissioningTests(unittest.TestCase):
             bad['checks']['emergency_stop'] = value
             with self.assertRaises(ValueError):
                 self.check(cfg, bad)
+
+    def test_calibrated_energy_must_preserve_existing_safety_margins(self):
+        ok = dict(work_reserve=0.27, charge_reserve=0.04, target=0.95)
+        self.assertEqual(SocLimits.read(ok), SocLimits(0.27, 0.04, 0.95))
+        for patch in [dict(work_reserve=.19),dict(work_reserve=1),dict(target=.89),
+                      dict(target=1.1),dict(target=True),dict(charge_reserve=.27),
+                      dict(charge_reserve=.019),dict(work_reserve=None),dict(extra=1)]:
+            self.assertRaises(ValueError, SocLimits.read, {**ok, **patch})
+        cfg, _ = self.survey()
+        self.assertRaises(ValueError, configuration, write(self.root/'cfg',dict(cfg,energy_limits=ok)))
 
     def test_first_connection_profile_strips_write_permissions_and_extensions(self):
         cfg, _ = self.survey()
@@ -173,6 +183,7 @@ class WorkshopInstallationTests(unittest.TestCase):
         # Unroutable documentation addresses and a synthetic 2D test input only.
         req = form('workshop')
         req.update(warehouse='A01', business_orders=True, auto_charge=True, idle_forecast=True,
+                   energy_limits=dict(work_reserve=0.25, charge_reserve=0.04, target=0.93),
                    initial_stock=self.authority['initial_stock'],kinematics=self.authority['kinematics'])
         req['vehicles'] = [dict(r, id='fork-'+str(i), device='serial-'+str(i),
                                 host=f'192.0.2.{i}', home=self.authority['homes'][r['id']])
@@ -187,6 +198,7 @@ class WorkshopInstallationTests(unittest.TestCase):
         self.assertFalse(any(record['checks'].values()))
         site = configuration(write(self.root/'cfg',cfg), write(self.root/'test',complete(record)))
         self.assertEqual(site.purpose, 'field')
+        self.assertEqual(site.energy_limits, SocLimits(0.25, 0.04, 0.93))
         self.assertEqual(len(site['vehicles']), 100)
         self.assertEqual(set(site['zoning']['homes']), {r['id'] for r in req['vehicles']})
         self.assertFalse(site['write'] or site['allow_motion'])

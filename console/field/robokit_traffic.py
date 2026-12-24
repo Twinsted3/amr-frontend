@@ -5,7 +5,7 @@ import uuid
 
 from warehouse_sim.traffic_policy import capacity_blockers, passage_blockers, wait_cycles
 from warehouse_sim.cycle_recovery import CycleVehicle, ring_order
-from field.robokit_deployment import workshop_enabled
+from field.robokit_deployment import soc_limits, workshop_enabled
 from field.robokit_orders import EMPTY, timestamp
 from field.robokit_cargo import selected_vehicle
 from field.robokit_evidence import require
@@ -374,7 +374,7 @@ class Traffic:
                     except ValueError:
                         break
                     costs[n] += meters * max(0.0005, self.performance[n].get('empty_soc_per_m', 0.0005))
-                    if self.blocking(n, cells, footprints) or idle[n]['battery_level'] < 0.2 + costs[n]:
+                    if self.blocking(n, cells, footprints) or idle[n]['battery_level'] < soc_limits(self).work_reserve + costs[n]:
                         break
                     plan.append(
                         dict(
@@ -408,7 +408,7 @@ class Traffic:
         # The caller has verified that the idle owner is not assigned,
         # booked or waiting on a grant. Never clear a car for a stale quote.
         return (
-            idle[actor]['battery_level']>=.2+projected[2]
+            idle[actor]['battery_level']>=soc_limits(self).work_reserve+projected[2]
             and not mask.isdisjoint(areas[name])
             and self.blocking(actor,mask,areas)==[name]
         )
@@ -638,7 +638,7 @@ class Traffic:
                     if not alternative:
                         continue
                     legs,mask,distance=alternative
-                if self.blocking(name,mask,areas) or idle[name]['battery_level']<.2+distance*max(
+                if self.blocking(name,mask,areas) or idle[name]['battery_level']<soc_limits(self).work_reserve+distance*max(
                         .0005,self.performance[name].get('empty_soc_per_m',.0005)):
                     continue
                 order='vacate-'+key()

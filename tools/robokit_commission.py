@@ -33,6 +33,7 @@ def form(scope):
                                                   'empty_soc_per_m', 'loaded_soc_per_m', 'handling_s')),
                        interfaces=['diagnostics', 'sensors', 'bin', 'resources', 'routes', 'io'])
         request.update(business_orders=False, auto_charge=False, idle_forecast=False,
+                       energy_limits=dict.fromkeys(('work_reserve', 'charge_reserve', 'target')),
                        initial_stock={}, kinematics=dict.fromkeys((
                            'empty', 'loaded', 'reverse', 'dock', 'acceleration', 'braking',
                            'pivot', 'bend', 'radius', 'empty_soc_per_m', 'loaded_soc_per_m')))
@@ -85,6 +86,8 @@ def prepare(request, route=None, zoning=None):
         policy = reviewed_policy(route, zoning, homes, spec.pop('initial_stock'), spec.pop('kinematics'))
         spec.update(zoning=policy, yield_stations=[k for k, (_, r) in policy['stations'].items() if r == 'wait'],
                     holding_stations=[k for k, (_, r) in policy['stations'].items() if r == 'stop'])
+        from field.robokit_deployment import SocLimits
+        SocLimits.read(spec['energy_limits'])
         validate_installation(route, spec, 'field')
     else:
         require(not route and not zoning, '单车建图不载入分色车队路网')

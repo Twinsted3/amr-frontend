@@ -9,7 +9,7 @@ import re
 import time
 import uuid
 
-from field.robokit_deployment import workshop_enabled
+from field.robokit_deployment import soc_limits, workshop_enabled
 from field.robokit_evidence import require
 from field.robokit_site import now
 from field.robokit_tcp import Rejected
@@ -147,7 +147,8 @@ class OnboardOrders:
         if not legs or not legs[0]:
             return
         candidate = dict(bound, **plan) if plan else bound
-        minimum = 0.20 + self.projected(name, candidate, legs, distance)[2]
+        floor = soc_limits(self).work_reserve
+        minimum = floor + self.projected(name, candidate, legs, distance)[2]
         if minimum > 1 or condition == 'delivery' and legs[0][-1][1] != j['spec']['pickup']:
             return
         spec = j['spec']
@@ -156,11 +157,12 @@ class OnboardOrders:
         level = observed['battery_level']
         if not head and (level >= minimum or observed.get('current_station') != origin):
             return
-        remaining = max(0, head.get('reserve_soc', 0.2) - 0.2) if head else 0
+        remaining = max(0, head.get('reserve_soc', floor) - floor) if head else 0
         if condition not in POWER_CONDITIONS and level < minimum + remaining:
             if condition == 'previous' and spec.get('robot') == name:
                 return self.business_offer(j, head, 'previous_charge')
             return
+        # A stricter site target does not raise the v1 waiting-order ceiling.
         if condition in POWER_CONDITIONS and (spec.get('robot') != name or minimum > .90):
             return
         order = dict(
@@ -273,14 +275,15 @@ class OnboardOrders:
         if not legs or not legs[0] or legs[0][-1][1] != spec['target']:
             return
         cost = self.projected(name, dict(j, **plan) if plan else j, legs, distance)[2]
-        required = prior['required'] + cost
+        # The independent v1 controller subtracts its own 20% floor only once.
+        required = prior['required'] + cost + (soc_limits(self).work_reserve - 0.20)
         level = self.units[name].observe()['battery_level']
         if level < required:
             return
         order = dict(job=j['id'], request=uuid.uuid4().hex, vehicle=name, map=first['map'], map_id=self.mid,
                      kind=j['kind'], priority=j['priority'], pickup=None, target=spec['target'], exit=None,
                      tag=None, predecessor=tail['id'], anchor=prior['receipt']['task_id'], condition='previous',
-                     origin=origin, first_goal=spec['target'], soc=.20+cost, pinned=True)
+                     origin=origin, first_goal=spec['target'], soc=soc_limits(self).work_reserve+cost, pinned=True)
         return dict(order=order, predecessor_grant=None, queued_after=first['request'],
                     chain_index=prior.get('chain_index', 0) + 1, prior_observed_ns=prior['received_ns'],
                     level=level, required=required)
@@ -574,7 +577,7 @@ class OnboardOrders:
             before = charge
         if before.get('kind') == 'charge':
             require(before.get('power_rise_ns') and before.get('power_off_ns') and before.get('charge_exit_ns')
-                    and before['charged_soc'] >= .90 and before['power_rise_ns'] < before['power_off_ns']
+                    and before['charged_soc'] >= soc_limits(self).target and before['power_rise_ns'] < before['power_off_ns']
                     <= before['charge_exit_ns'] <= before['complete_ns'], '插充尚未完成停供、脱桩和回位')
         if order['condition'] == 'delivery':
             require(j.get('from_clearance', {}).get('grant') == before['grant']

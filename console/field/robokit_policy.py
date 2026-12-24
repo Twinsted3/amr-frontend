@@ -19,6 +19,7 @@ from dispatch_core.scheduling_policy import (
     validate_policy,
     validate_vehicle_performance,
 )
+from field.robokit_deployment import soc_limits
 from field.robokit_cargo import phases, selected_vehicle
 from field.robokit_evidence import require
 from field.robokit_orders import timestamp
@@ -251,7 +252,7 @@ class Selection:
             return None
         base = self.projected(other, second, later, distance)
         soc = idle[other]['battery_level']
-        if soc < 0.2 + base[2]:
+        if soc < soc_limits(self).work_reserve + base[2]:
             return None
         # The first choice already failed to leave a parallel path. Price one queue wait
         # plus the shortest route after clearance. Energy is charged to each vehicle once.
@@ -316,7 +317,7 @@ class Selection:
                         continue
                     legs, cells, cost = route
                     metrics = self.projected(name, second, legs, cost)
-                    if self.blocking(name, cells, trial) or idle[name]['battery_level'] < 0.2 + metrics[2]:
+                    if self.blocking(name, cells, trial) or idle[name]['battery_level'] < soc_limits(self).work_reserve + metrics[2]:
                         continue
                     comparison = {}
                     if extended:

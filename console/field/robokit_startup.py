@@ -1,4 +1,5 @@
 """Operator-triggered, stationary fleet commissioning. Never steer or set poses here."""
+from dataclasses import asdict
 import math
 import time
 from field.robokit_evidence import matching_position, require
@@ -9,6 +10,7 @@ class FleetStartup:
         if self.site:
             return dict(scope=self.scope, purpose=self.site.purpose, reference=self.site.reference,
                         maps=list(self.site.maps), orders=bool(self.cfg.get('business_orders')),
+                        energy=asdict(self.energy_limits) if self.scope == 'workshop' else None,
                         warehouse=self.cfg['warehouse'], map_id=self.mid, pending=self.pending,
                         motion=self.motion, revision=self.revision)
         if not self.writable:

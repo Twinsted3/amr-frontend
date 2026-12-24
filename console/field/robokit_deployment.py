@@ -1,4 +1,5 @@
 """Installation records, read only at server startup. Never accept these via HTTP."""
+from dataclasses import dataclass
 import json
 import math
 import re
@@ -27,6 +28,34 @@ INTERFACES = {
 # This policy cannot authorize arbitrary writes, test reply variants, maintenance
 # commands, a 3D archive, a raw 3066 append or a browser-supplied controller.
 LIMITS = {'min_height', 'max_height', 'capacity_kg', 'firmware', 'interfaces', 'features'}
+
+
+@dataclass(frozen=True)
+class SocLimits:
+    work_reserve: float = 0.20
+    charge_reserve: float = 0.02
+    target: float = 0.90
+
+    def reserve(self, kind):
+        return self.charge_reserve if kind == 'charge' else self.work_reserve
+
+    @classmethod
+    def read(cls, data):
+        require(isinstance(data, dict) and set(data) == {'work_reserve', 'charge_reserve', 'target'}
+                and all(type(v) in (float, int) and math.isfinite(v) for v in data.values()),
+                '请核对业务余量、去桩余量和充电目标')
+        result = cls(**data)
+        require(0.20 <= result.work_reserve < result.target <= 1.0
+                and 0.02 <= result.charge_reserve < result.work_reserve and 0.90 <= result.target,
+                '电量范围不符，业务余量不低于 20%，去桩余量不低于 2%，充电目标不低于 90%')
+        return result
+
+
+DEFAULT_SOC = SocLimits()
+
+
+def soc_limits(site):
+    return getattr(site, 'energy_limits', DEFAULT_SOC)
 
 
 def workshop_enabled(site):
@@ -132,6 +161,8 @@ class SiteConfig(dict):
                     and set(cfg) <= {'vehicles', 'warehouse', 'write', 'allow_motion', 'mode', 'scan_preview'},
                     '调试建图须单车隔离，不能启用业务调度')
         else:
+            require(self.purpose != 'field' or 'energy_limits' in cfg, '请按现场电池和桩位配置电量参数')
+            self.energy_limits = SocLimits.read(cfg['energy_limits']) if 'energy_limits' in cfg else DEFAULT_SOC
             check_zones(cfg)
             require(maps, '须提供完整的已核准分色地图')
             for doc in maps:

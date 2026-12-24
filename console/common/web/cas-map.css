@@ -9,6 +9,8 @@
 .rk-map-fields button { min-height: 33px; padding: 5px 12px; }
 .rk-map-feedback { margin-top: 7px; color: #4e617a; font-size: 12px; }
 .rk-map-feedback a { color: #1467b8; overflow-wrap: anywhere; }
+/* Keep the station hover text clear of the colour key at the top left. */
+.rk-map-form + .overview-map-canvas #map-tip { inset: auto auto 12px 12px; }
 .overview-map-head {
   display: flex; align-items: center; justify-content: space-between;
   flex-wrap: wrap; gap: 12px 24px; padding: 12px 16px;
