@@ -191,6 +191,21 @@ class WorkshopStrategy(unittest.TestCase):
         self.assertEqual(out['summary']['wall_ms']['maximum'], 60)
         self.assertEqual(out['summary']['invalid_wall'], 1)
 
+    def test_verified_charge_ends_uncertainty_before_normal_charging_dwell(self):
+        from robokit_coil_timeline import alignment
+
+        rows = [
+            (349, '2026-12-24T20:20:10.560+00:00', 'plug', 'V10', 'unknown', '桩位反馈未同步'),
+            (352, '2026-12-24T20:20:10.653+00:00', 'plug', 'V10', 'charging', ''),
+            (386, '2026-12-24T20:20:47.074+00:00', 'plug', 'V10', 'checking', ''),
+            (387, '2026-12-24T20:20:47.153+00:00', 'plug', 'V10', 'unknown', '待核实停供'),
+        ]
+        timeline = alignment(rows)
+        self.assertEqual(timeline['intervals'][0]['next_state'], 'charging')
+        self.assertEqual(timeline['summary']['wall_ms']['maximum'], 93)
+        self.assertEqual(timeline['summary']['pending'], ['plug'])
+        self.assertEqual(timeline['summary']['total'], 2)
+
     def test_timeline_uses_real_parking_occurrence_and_matched_release_only(self):
         from robokit_coil_timeline import control_timeline
 
