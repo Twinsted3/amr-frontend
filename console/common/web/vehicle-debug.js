@@ -17,6 +17,13 @@ function debugMetric(id, value, suffix = '', precision = 3) {
 function renderVehicleDebug(profile) {
   const feed = profile?.telemetry;
   const vehicle = feed?.vehicle;
+  if (window.rkDebug) {
+    debugWorkspace.hidden = false;
+    $('debug-status').hidden = true;
+    window.rkDebug.refresh(profile);
+    refreshDebugPosition();
+    return;
+  }
   debugConnected = Boolean(recordId && feed?.online && (
     isSimulation ? feed.mode === 'ros2' && feed.simulated === true : !feed.simulated
   ));
@@ -74,6 +81,11 @@ function renderVehicleDebug(profile) {
 }
 
 function handleDebugServiceOffline() {
+  if (window.rkDebug) {
+    window.rkDebug.offline();
+    showDebugPositionOffline();
+    return;
+  }
   debugConnected = false;
   debugHealth = null;
   debugOfflineReason = '服务连接中断，无法确认当前车辆状态。';
@@ -197,7 +209,7 @@ function startDebugHold(button, input) {
 debugWorkspace.addEventListener('submit', event => event.preventDefault());
 debugWorkspace.addEventListener('pointerdown', event => {
   const button = event.target.closest('[data-debug-action]');
-  if (!button || !event.isPrimary || event.button !== 0) return;
+  if (window.rkDebug || !button || !event.isPrimary || event.button !== 0) return;
   event.preventDefault();
   startDebugHold(button, event.pointerId);
 });
@@ -215,7 +227,7 @@ debugWorkspace.addEventListener('pointermove', event => {
 });
 debugWorkspace.addEventListener('keydown', event => {
   const button = event.target.closest('[data-debug-action]');
-  if (!button || ![' ', 'Enter'].includes(event.key)) return;
+  if (window.rkDebug || !button || ![' ', 'Enter'].includes(event.key)) return;
   event.preventDefault();
   if (!event.repeat) startDebugHold(button, event.key);
 });
@@ -233,7 +245,7 @@ window.addEventListener('pagehide', releaseDebugHold);
 document.addEventListener('visibilitychange', () => { if (document.hidden) releaseDebugHold(); });
 $('debug-exit').addEventListener('click', releaseDebugHold);
 debugHalt.addEventListener('click', async () => {
-  if (!debugSawGateway) return;
+  if (window.rkDebug || !debugSawGateway) return;
   releaseDebugHold();
   try {
     await debugRequest({operation: 'halt'});

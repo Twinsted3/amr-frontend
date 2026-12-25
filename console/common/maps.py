@@ -85,16 +85,21 @@ def parse_map(document, *, allow_empty=False):
             RouteGraph(document=document, clearance=lambda x, y: True)
         except (KeyError, TypeError, ValueError, ArithmeticError) as error:
             raise ValueError(f'工位或有向轨迹校验失败 {error}') from error
-    return {'name': name.strip(), 'stations': stations, 'background': background, 'edges': edges}
+    result = {'name': name.strip(), 'stations': stations, 'background': background, 'edges': edges}
+    if document.get('coil'):
+        result['workshop'] = {p['instanceName']:[p.get('zone'),p.get('role')]
+                              for p in document.get('advancedPointList', [])}
+    return result
 
 
-def shortest_edges(geometry, start, end):
+def shortest_edges(geometry, start, end, *, outgoing=None, transit=None):
     stations = geometry['stations']
     if start not in stations or end not in stations:
         raise ValueError('任务引用了未知站点')
-    outgoing = {}
-    for edge in geometry['edges']:
-        outgoing.setdefault(edge['from'], []).append(edge)
+    if outgoing is None:
+        outgoing = {}
+        for edge in geometry['edges']:
+            outgoing.setdefault(edge['from'], []).append(edge)
     distance = {start: 0.0}
     previous = {}
     queue = [(0.0, start)]
@@ -111,6 +116,8 @@ def shortest_edges(geometry, start, end):
             return edges[::-1]
         for edge in outgoing.get(node, []):
             target = edge['to']
+            if transit is not None and target != end and target not in transit:
+                continue
             candidate = cost + edge['length']
             if candidate < distance.get(target, math.inf):
                 distance[target] = candidate

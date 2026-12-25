@@ -13,6 +13,36 @@ SAMPLE = (Path(__file__).resolve().parent.parent / 'warehouse_dispatch_ws_202611
           / 'src/warehouse_sim/maps/warehouse.smap')
 
 
+class TaskPageTests(unittest.TestCase):
+    def render(self, mode, **flags):
+        from common.views import find_page, render_page
+
+        page, record = find_page('/tasks', mode)
+        self.assertEqual(page[0], 'cas-tasks')
+        return render_page(page, record, mode, **flags).decode()
+
+    def test_configured_fleet_link_is_available_before_any_poll(self):
+        for field in (True, False):
+            with self.subTest(field=field):
+                page = self.render('field', rk_config=True, robokit=not field, rk_field=field)
+                self.assertEqual(page.count('href="/tasks/fleet"'), 1)
+                self.assertEqual(page.count('id="cas-task-fleet-link"'), 1)
+                self.assertIn('>到站与车队调度</a>', page)
+                self.assertLess(page.index('id="cas-task-fleet-link"'), page.index('id="cas-task-new"'))
+                self.assertIn('id="cas-task-refresh"', page)
+                self.assertIn('src="/cas-tasks.js"', page)
+
+    def test_fleet_link_is_limited_to_configured_field_tasks(self):
+        for mode, settings in [('field', {}), ('field', dict(robokit=True)), ('sim', {}),
+                               ('sim', dict(lightweight=True)), ('sim', dict(rk_config=True))]:
+            with self.subTest(mode=mode, settings=settings):
+                page = self.render(mode, **settings)
+                self.assertNotIn('href="/tasks/fleet"', page)
+                self.assertNotIn('cas-task-fleet-link', page)
+                self.assertIn('id="cas-task-new"', page)
+                self.assertIn('id="cas-task-refresh"', page)
+
+
 class TaskRecordsTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

@@ -3,13 +3,13 @@
 import json
 import math
 import time
-import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from sensor_msgs.msg import BatteryState
 from std_msgs.msg import String
+from warehouse_sim.ros_process import run_node
 from warehouse_sim.layout import CHARGER_X, CHARGER_Y
 from warehouse_sim.pose_tracker import PoseTracker
 from warehouse_sim.execution_store import ExecutionStore
@@ -113,17 +113,10 @@ class ChargeManager(Node):
         self.station_publisher.publish(message)
         if self.store:self.store.save_metadata(dict(levels=self.levels))
 
+    def stop(self):
+        if self.store:
+            self.store.close()
+
 
 def main():
-    rclpy.init()
-    node = ChargeManager()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        if node.store:node.store.close()
-        if node.owner:node.owner.close()
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+    run_node(ChargeManager)

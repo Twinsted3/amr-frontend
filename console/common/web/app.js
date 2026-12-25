@@ -372,8 +372,14 @@ function drawMap(paintOverlay) {
     context.lineWidth = thickness;
     context.stroke();
   }
+  const workshop=geometry.workshop;
+  const ink=paintOverlay ? {B:'#1672ad',Y:'#9e6801',G:'#027454'} : {B:'#40a6ff',Y:'#ffd049',G:'#39d99b'};
   for (const edge of geometry.edges) {
-    line(edge.points, palette.path, 1.7);
+    const [zone,role]=workshop?.[edge.from]||[];
+    const shared=role==='shared'&&workshop?.[edge.to]?.[1]==='shared';
+    const pathInk=shared?'#fb6968':ink[zone]||palette.path;
+    line(edge.points, pathInk, workshop?(shared?3.4:1.65):1.7);
+    if(workshop && (view.zoom<2.5 || edge.length*scale<27))continue;
     const middle = Math.floor((edge.points.length - 1) / 2);
     const [x, y] = project(edge.points[middle]);
     const [nextX, nextY] = project(edge.points[middle + 1]);
@@ -381,7 +387,7 @@ function drawMap(paintOverlay) {
     context.save();
     context.translate(x + (nextX-x)*.57, y + (nextY-y)*.57);
     context.rotate(direction);
-    context.fillStyle = palette.arrow;
+    context.fillStyle = workshop?pathInk:palette.arrow;
     context.beginPath();
     context.moveTo(4, 0);
     context.lineTo(-4, -3);
@@ -393,11 +399,23 @@ function drawMap(paintOverlay) {
   const labelsDrawn = [];
   for (const [name, position] of stations) {
     const [x, y] = project(position);
-    context.fillStyle = palette.station;
+    const [group,role]=workshop?.[name]||[];
+    context.fillStyle = ink[group] || palette.station;
     context.beginPath();
-    context.arc(x, y, 4, 0, Math.PI*2);
-    context.fill();
-    if (stations.length <= 18 || view.zoom >= 2) {
+    if(role==='work'){
+      context.fillRect(x-3.4,y-3.4,6.8,6.8);
+      context.strokeStyle=paintOverlay?'#303133':'#e4edf7';
+      context.lineWidth=1;context.strokeRect(x-3.4,y-3.4,6.8,6.8);
+    }else if(role==='plug'||role==='wait'||role==='store'){
+      context.arc(x,y,4,0,Math.PI*2);context.fill();
+      context.fillStyle='#0c243f';context.fillRect(x-2,y-2,4,4);
+      if(role==='plug'){context.fillStyle='#fff';context.fillRect(x-1,y-2,2,4);}
+    }else{
+      context.arc(x,y,workshop?(role==='turn'?2.7:role==='home'?2:1.2):4,0,Math.PI*2);
+      context.fill();
+    }
+    if (stations.length <= 18 || (workshop?view.zoom>=4||
+        (view.zoom>=1.4&&['work','plug','wait','store'].includes(role)):view.zoom>=2)) {
       const w = context.measureText(name).width + 4;
       for (const [left, bottom] of [[x+7, y-6], [x+7, y+14], [x-w-5, y-6]]) {
         if (left < 4 || left+w > width-4 || bottom < 14 || bottom > height-4) continue;
@@ -409,6 +427,20 @@ function drawMap(paintOverlay) {
       }
     }
   }
+  if(workshop && width>350){
+    context.save();
+    const keys=[['蓝区',ink.B],['黄区',ink.Y],['绿区',ink.G],['限行共用段','#fb6968']];
+    context.fillStyle=paintOverlay?'#f8fafcee':'#0c2238ec';
+    context.fillRect(12,10,320,49);
+    context.font='12px "Microsoft YaHei",sans-serif';
+    keys.forEach(([label,tone],i)=>{
+      context.fillStyle=tone;context.fillRect(24+i*69,23,14,3);
+      context.fillStyle=palette.label;context.fillText(label,43+i*69,29);
+    });
+    context.fillStyle=palette.label;
+    context.fillText('方块  作业位     实心点  转向     空心点  暂停     竖线  充电',23,49);
+    context.restore();
+  }
   const scaleText = Math.round(view.zoom * 100) + '%';
   $('map-scale').textContent = paintOverlay ? scaleText : scaleText + ' · 悬停查看站点';
   if (paintOverlay) {
@@ -416,7 +448,7 @@ function drawMap(paintOverlay) {
     return;
   }
   if (activePage === 'map-detail') return;
-  const feeds = [snapshot.telemetry, ...(snapshot.vehicles ?? []).map(item => item.telemetry)];
+  const feeds = snapshot.rk ? [] : [snapshot.telemetry, ...(snapshot.vehicles ?? []).map(item => item.telemetry)];
   const positions = new Map();
   for (const feed of feeds) {
     const reported = feed?.vehicle;
@@ -435,17 +467,18 @@ function drawMap(paintOverlay) {
   }
   if (!isSimulation && activePage === 'overview') {
     document.dispatchEvent(new CustomEvent('field-overview-draw', {
-      detail: {canvas, context, project},
+      detail: {canvas, context, project, scale, zoom:view.zoom},
     }));
   }
 }
 
-function drawMapVehicle({canvas, context, project}, pose, label, color = '#43ebd9', textColor = '#9df8ef') {
+function drawMapVehicle({canvas, context, project, scale}, pose, label, color = '#43ebd9', textColor = '#9df8ef', compact=false) {
   const [x, y] = project([pose.x, pose.y]);
   if (x < 0 || x > canvas.clientWidth || y < 0 || y > canvas.clientHeight) return false;
   context.save();
   context.translate(x, y);
   context.rotate(-pose.yaw);
+  if(compact){ const s=Math.max(.42,Math.min(1,(scale||5)/10));context.scale(s,s); }
   context.beginPath();
   context.moveTo(13, 0);
   context.lineTo(-8, -8);
@@ -458,12 +491,13 @@ function drawMapVehicle({canvas, context, project}, pose, label, color = '#43ebd
   context.fill();
   context.stroke();
   context.restore();
+  if(!label)return true;
   context.save();
   context.fillStyle = textColor;
   context.font = '600 13px Segoe UI, sans-serif';
   const labelOffset = x > canvas.clientWidth / 2 ? -14 : 14;
   context.textAlign = labelOffset < 0 ? 'right' : 'left';
-  context.fillText(label, x + labelOffset, y - 7);
+  context.fillText(label, x + labelOffset, snapshot?.rk ? y+20 : y - 7);
   context.restore();
   return true;
 }
@@ -478,6 +512,15 @@ document.addEventListener('click', event => {
   const button = event.target.closest('button');
   if (!button) return;
   const {map} = button.dataset;
+  if (button.dataset.renameMap && snapshot?.rk) {
+    const item = snapshot.maps.find(m => String(m.id) === button.dataset.renameMap);
+    if (!item) return;
+    const name = window.prompt('为地图「' + item.name + '」另存新名称。原版本、预览和调度生效图保持不变。', item.name + '-copy');
+    if (name == null) return;
+    if (!/^[A-Za-z0-9_-]{1,120}$/.test(name.trim())) return notify('图名限 1 至 120 位英文字母、数字、下划线与短横线',true);
+    perform(() => request('/api/maps/'+item.id+'/rename', {name:name.trim()}), '已另存新版本，原图与调度生效版不变');
+    return;
+  }
   if (button.dataset.deleteMap) {
     if (snapshot?.map_capabilities?.archive !== true) return;
     const target = snapshot.maps.find(item => String(item.id) === button.dataset.deleteMap);
@@ -525,6 +568,7 @@ function renderMaps() {
       applied ? `<span class="map-tag map-tag-active">${isSimulation ? '运行中' : '调度生效'}</span>` : '',
       selectedForPreview ? '<span class="map-tag map-tag-preview">浏览器预览</span>' : '',
       map.scan_draft ? '<span class="map-tag map-tag-draft">待布站或连线</span>' : '',
+      map.spatial ? '<span class="map-tag">3D 地图</span>' : '',
     ].filter(Boolean).join('');
     const action = isSimulation ? (snapshot.map_application ? '应用' : '使用') : '设为预览';
     const apply = isSimulation || map.scan_draft ? '' :
@@ -539,6 +583,7 @@ function renderMaps() {
         <button type="button" class="map-button-success" data-map="${map.id}" ${map.id === selected && (!snapshot.map_application || running) ? 'disabled' : ''}>${action}</button>${apply}
         <a class="button" href="/api/maps/${map.id}/file" download>下载</a>
         <a class="button map-button-warning" href="/map-editor?id=${map.id}">编辑</a>
+        ${snapshot.rk ? `<button type="button" data-rename-map="${map.id}" title="按新名称另存版本，保留原图">重命名</button>` : ''}
         <button type="button" class="map-button-danger" data-delete-map="${map.id}" ${preserve ? 'disabled' : ''}>删除</button>
       </div></td></tr>`;
   });
@@ -591,8 +636,18 @@ if (mapImportDialog) {
       formButtons.forEach(button => { button.disabled = true; });
       feedback.hidden = true;
       try {
-        if (!file || !file.name.toLowerCase().endsWith('.smap') || file.size > 11_000_000) {
-          throw new Error('请选择小于 11 MB 的 .smap 文件');
+        const signature=file ? new Uint8Array(await file.slice(0,4).arrayBuffer()) : [];
+        const spatial=signature.join(',')==='80,75,3,4';
+        if (!file || !file.name.toLowerCase().endsWith('.smap') || file.size > (spatial?16_000_000:11_000_000)) {
+          throw new Error('请选择 .smap 文件。JSON 最大 11 MB，3D 压缩地图最大 16 MB');
+        }
+        if(spatial){
+          if(!snapshot?.rk)throw new Error('3D 地图需要已配置的 RoboKit 车队');
+          const response=await fetch('/api/field/maps/spatial',{method:'POST',body:file,headers:{'Content-Type':'application/octet-stream'}});
+          const reply=await response.json();
+          if(!response.ok)throw new Error(reply.error||'3D 地图导入失败');
+          mapImportDialog.close();
+          return;
         }
         let document;
         try {

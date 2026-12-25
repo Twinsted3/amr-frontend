@@ -10,6 +10,7 @@
   let activeRobot = isSimulation ? new URLSearchParams(location.search).get('robot') : null;
   let editId = null;
   let page = 1;
+  let locateSelected = !!activeId;
   let lastRows = [];
 
   function runtimeRows() {
@@ -50,6 +51,7 @@
 
   function render() {
     if (!snapshot) return;
+    if (snapshot.rk) window.rkProfiles.controls(snapshot);
     const registered = snapshot.vehicles.map(profile => ({
       key: `r:${profile.id}`, href: `/vehicles/${profile.id}`, name: profile.name, profile,
       online: profile.telemetry?.online === true || (isSimulation && profile.telemetry?.stream_active === true),
@@ -61,6 +63,10 @@
     const selected = lastRows.find(row => row.key === (activeRobot ? `s:${activeRobot}` : `r:${activeId}`)) ?? lastRows[0];
     const size = Number($('managed-page-size').value);
     const pages = Math.max(1, Math.ceil(lastRows.length / size));
+    if (snapshot.rk && locateSelected && selected) {
+      page = 1 + Math.floor(lastRows.indexOf(selected)/size);
+      locateSelected = false;
+    }
     page = Math.min(page, pages);
     $('managed-vehicle-count').textContent = `（共 ${lastRows.length} 辆）`;
     $('managed-pagination-count').textContent = `共 ${lastRows.length} 条`;
@@ -118,6 +124,7 @@
     </dl>`);
     $('managed-vehicle-edit').dataset.record = profile?.id ?? '';
     $('managed-vehicle-remove').dataset.record = profile?.id ?? '';
+    if (snapshot.rk) window.rkProfiles.selection(snapshot,profile);
     if (robot && activeRobot && typeof renderSimulationRecord === 'function') renderSimulationRecord();
   }
 
@@ -143,6 +150,7 @@
     const legacyEndpoint = profile && (!profile.host || !profile.port);
     fieldsByName.host.required = !legacyEndpoint;
     fieldsByName.port.required = !legacyEndpoint;
+    if (snapshot.rk) window.rkProfiles.prepare(snapshot,profile);
     dialog.showModal();
   }
 
@@ -187,12 +195,14 @@
   $('managed-vehicle-remove').addEventListener('click', () => {
     const profile = snapshot?.vehicles.find(item => item.id === Number($('managed-vehicle-remove').dataset.record));
     if (!profile) return;
+    const revision = snapshot.rk_roster?.revision;
     removeDialog.returnValue = '';
     $('managed-remove-message').textContent = `确认删除车辆「${profile.name}」？`;
     removeDialog.addEventListener('close', () => {
       if (removeDialog.returnValue !== 'confirm') return;
       perform(async () => {
-        await request(`/api/vehicles/${profile.id}/remove`, {});
+        if (snapshot.rk) await window.rkProfiles.remove(profile,revision);
+        else await request(`/api/vehicles/${profile.id}/remove`, {});
         activeId = null;
         history.replaceState(null, '', '/vehicles');
       }, '已删除车辆');
@@ -215,12 +225,14 @@
     error.hidden = true;
     submit.disabled = true;
     try {
-      const profile = await request(editId == null ? '/api/vehicles' : `/api/vehicles/${editId}/edit`, body);
+      const profile = snapshot.rk ? await window.rkProfiles.save(body)
+        : await request(editId == null ? '/api/vehicles' : `/api/vehicles/${editId}/edit`, body);
       if (activeRobot) {
         location.assign(`/vehicles/${profile.id}`);
         return;
       }
       activeId = profile.id;
+      locateSelected = true;
       history.replaceState(null, '', `/vehicles/${profile.id}`);
       dialog.close();
       await poll();

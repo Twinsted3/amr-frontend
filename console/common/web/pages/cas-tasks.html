@@ -1,40 +1,50 @@
 <section class="cas-workspace" aria-label="任务管理">
   <div class="cas-task-toolbar">
-    <div class="cas-task-tabs" role="group" aria-label="任务分组">
+    <div class="cas-task-tabs" role="group" aria-label="任务分组" inert data-cas-init>
       <button type="button" data-cas-kind="path" aria-pressed="true">路径任务</button>
       <button type="button" data-cas-kind="chain" aria-pressed="false">自定义任务</button>
     </div>
-    <div class="actions" id="cas-task-heading-actions"><button type="button" id="cas-task-new" class="primary">新建任务</button>
-      <button type="button" id="cas-task-refresh">刷新</button></div>
+    <div class="actions" id="cas-task-heading-actions">
+      <!-- RK_FLEET_LINK -->
+      <button type="button" id="cas-task-import" hidden>批量导入</button>
+      <button type="button" id="cas-task-new" class="primary" disabled>新建任务</button>
+      <button type="button" id="cas-task-refresh" disabled>刷新</button></div>
   </div>
-  <div class="cas-task-stats" id="cas-task-stats" aria-label="路径任务统计">
-    <div>
+  <div id="cas-task-origin" class="cas-task-origin" role="group" aria-label="任务来源" hidden>
+    <button type="button" data-cas-origin="business" aria-pressed="true">业务单 <strong>—</strong></button>
+    <button type="button" data-cas-origin="system" aria-pressed="false">系统任务 <strong>—</strong></button>
+    <button type="button" data-cas-origin="all" aria-pressed="false">全部 <strong>—</strong></button>
+    <span id="cas-task-extra"></span>
+  </div>
+  <div class="cas-task-stats" id="cas-task-stats" aria-label="路径任务统计" inert data-cas-init>
+    <button type="button" data-cas-filter="total" aria-pressed="false">
       <span class="cas-task-stat-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/></svg>
       </span>
       <span class="cas-task-stat-value"><strong data-cas-stat="total">—</strong>总任务数</span>
-    </div>
-    <div>
+    </button>
+    <button type="button" data-cas-filter="running" aria-pressed="false">
       <span class="cas-task-stat-icon" data-tone="running" aria-hidden="true">
         <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 1-9 9"/><path d="M7 4.5 6 5.2m-1.9 2.3-.5 1.1"/></svg>
       </span>
       <span class="cas-task-stat-value"><strong data-cas-stat="running">—</strong>进行中</span>
-    </div>
-    <div>
+    </button>
+    <button type="button" data-cas-filter="completed" aria-pressed="false">
       <span class="cas-task-stat-icon" data-tone="completed" aria-hidden="true">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/></svg>
       </span>
       <span class="cas-task-stat-value"><strong data-cas-stat="completed">—</strong>已完成</span>
-    </div>
-    <div>
+    </button>
+    <button type="button" data-cas-filter="pending" aria-pressed="false">
       <span class="cas-task-stat-icon" data-tone="pending" aria-hidden="true">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
       </span>
       <span class="cas-task-stat-value"><strong data-cas-stat="pending">—</strong>待分配</span>
-    </div>
+    </button>
   </div>
-  <form class="cas-task-filters" id="cas-task-filters" aria-label="筛选任务">
-    <label><span class="cas-task-visually-hidden">任务搜索</span><input name="search" type="search" maxlength="100" placeholder="搜索任务编号、名称或类型"></label>
+  <p id="cas-task-archive" hidden>当前统计含草稿、在办和近期已结任务。更早的订单请在<a href="/tasks/fleet#rk-history">车队历史</a>按单号查询。</p>
+  <form class="cas-task-filters" id="cas-task-filters" aria-label="筛选任务" inert data-cas-init>
+    <label><span class="cas-task-visually-hidden">任务搜索</span><input name="search" type="search" maxlength="100" placeholder="搜索编号、名称、车号或站点"></label>
     <label><span class="cas-task-visually-hidden">任务状态</span><select name="state">
       <option value="">全部状态</option><option value="pending">待执行</option><option value="running">进行中</option>
       <option value="paused">已暂停</option><option value="completed">已完成</option>
@@ -50,11 +60,11 @@
     <div class="actions"><button type="submit" class="primary">查询</button><button type="reset">重置</button></div>
   </form>
   <p class="cas-task-notice" id="cas-task-notice" role="status" aria-live="polite"></p>
-  <div class="cas-task-table" id="cas-task-table" aria-label="任务列表" role="region" tabindex="0" aria-busy="true"><p>正在读取任务。</p></div>
-  <div class="cas-task-pagination">
+  <div class="cas-task-table" id="cas-task-table" aria-label="任务列表" role="region" tabindex="0" aria-busy="true"><p class="cas-task-empty">正在读取任务。若操作按钮一直不可用，请按 F5 重新加载本页。</p></div>
+  <div class="cas-task-pagination" inert data-cas-init>
     <span id="cas-task-count" role="status"></span>
     <label><span class="cas-task-visually-hidden">每页条数</span><select id="cas-task-size">
-      <option value="10">10 条 / 页</option><option value="20">20 条 / 页</option><option value="50">50 条 / 页</option>
+      <option value="10">10 条 / 页</option><option value="20">20 条 / 页</option><option value="50">50 条 / 页</option><option value="100">100 条 / 页</option>
     </select></label>
     <div class="cas-task-pages">
       <button type="button" id="cas-task-previous" aria-label="上一页" disabled>‹</button>
@@ -64,6 +74,20 @@
     <label class="cas-task-jump">前往 <input id="cas-task-jump" type="number" aria-label="页码" min="1" max="1" step="1" value="1"> 页</label>
   </div>
 
+  <dialog class="cas-task-dialog" id="cas-task-batch-dialog" aria-labelledby="cas-task-batch-title">
+    <div class="cas-task-dialog-head"><h2 id="cas-task-batch-title">批量导入任务</h2><button type="button" data-cas-close aria-label="关闭">×</button></div>
+    <p>请选择 UTF-8 CSV，每批最多 100 单。车辆留空自动选车，车间图可留空停靠点。</p>
+    <div class="cas-task-batch-tools">
+      <button type="button" id="cas-task-template">下载模板</button>
+      <input id="cas-task-file" type="file" accept=".csv,text/csv" aria-label="任务 CSV">
+    </div>
+    <p class="cas-task-notice" id="cas-task-preview-status" role="status"></p>
+    <div id="cas-task-preview" class="cas-task-preview"></div>
+    <div class="cas-task-dialog-actions">
+      <button type="button" data-cas-close>关闭</button>
+      <button class="primary" type="button" id="cas-task-submit-batch" disabled>提交有效行</button>
+    </div>
+  </dialog>
   <dialog class="cas-task-dialog" id="cas-task-form-dialog" aria-labelledby="cas-task-modal-title">
     <form id="cas-task-form">
       <div class="cas-task-dialog-head"><h2 id="cas-task-modal-title">新建任务</h2><button type="button" data-cas-close aria-label="关闭">×</button></div>
@@ -74,6 +98,7 @@
             <option value="inspection">安全检查</option><option value="charging">充电任务</option>
           </select></label>
           <label><span><span class="cas-task-required" aria-hidden="true">*</span>任务名称</span><input name="pathName" maxlength="100" placeholder="请输入任务名称" required></label>
+          <label class="cas-task-full" id="cas-task-robot-row" hidden>执行车辆<select name="assigned"><option value="">自动选车</option></select></label>
           <fieldset><legend>起始位置</legend>
             <label>站点<select name="startStation"><option value="">暂不指定</option></select></label>
             <label>动作<select name="startOperation"><option value="none">无</option><option value="pickup">取货</option><option value="dropoff">卸货</option></select></label>
@@ -98,12 +123,13 @@
           <label><span><span class="cas-task-required" aria-hidden="true">*</span>名称</span><input name="chainName" maxlength="100" required></label>
           <label>备注<textarea name="chainDesc" rows="2" maxlength="2000"></textarea></label>
           <label><span><span class="cas-task-required" aria-hidden="true">*</span>任务链 JSON</span><textarea name="chainJson" rows="9" spellcheck="false" maxlength="65536" required aria-describedby="cas-task-chain-help"></textarea></label>
-          <p id="cas-task-chain-help">子任务填写起点 source_id 和目标 id。可填写 operation、fork_mid_height、method、maxSpeed。</p>
+          <p id="cas-task-chain-help">子任务填写起点 source_id 和目标 id。可填 method、maxSpeed 和 operation。ForkHeight 用 fork_mid_height 指定途中高度或 end_height 指定到站高度（米）。前移叉另需核准，前移后必须原地收回。</p>
         </div>
         <p id="cas-task-form-status" class="cas-task-notice" role="status"></p>
       </div>
       <div class="cas-task-dialog-actions"><button type="button" data-cas-close>取消</button>
-        <button type="submit" class="primary" id="cas-task-save">创建任务</button></div>
+        <button type="submit" class="primary" id="cas-task-save">创建任务</button>
+        <button type="submit" class="primary" id="cas-task-save-run" hidden disabled>保存并执行</button></div>
     </form>
   </dialog>
   <dialog class="cas-task-dialog" id="cas-task-charge-dialog" aria-labelledby="cas-task-charge-title">

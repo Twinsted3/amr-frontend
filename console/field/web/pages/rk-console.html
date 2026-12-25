@@ -1,0 +1,187 @@
+<div class="rk">
+  <div class="panel rk-head">
+    <label>当前车辆 <select id="rk-vehicle" aria-label="当前车辆"></select></label>
+    <span id="rk-lock" class="badge">读取中</span>
+    <span id="rk-map">未载图</span>
+    <a class="button" href="/maps">地图库与编辑</a>
+    <a class="button" href="/tasks/fleet">车队调度</a>
+    <a class="button" id="rk-link" href="/tasks">任务管理</a>
+  </div>
+  <p id="rk-hold" role="status"></p>
+  <div class="rk-feedback"><pre id="rk-result" role="status" aria-live="polite">等待操作</pre></div>
+  <section class="panel rk-section" id="rk-roster">
+    <div class="rk-row"><h2>车辆档案</h2>
+      <button id="rk-add" class="primary">新增车辆</button>
+      <button id="rk-edit">编辑</button><button id="rk-remove">删除</button>
+      <button id="rk-connect">连接</button><button id="rk-disconnect">断开</button>
+      <button id="rk-include">纳入调度</button><button id="rk-exclude">退出调度</button>
+      <button id="rk-refresh">刷新</button></div>
+    <p id="rk-profile"></p>
+    <dialog id="rk-dialog"><form id="rk-entry">
+      <h2 id="rk-form-title">新增车辆</h2>
+      <label>受信设备 <select id="rk-device" required></select></label>
+      <p id="rk-host"></p>
+      <label>显示名称 <input id="rk-alias" required maxlength="48" autocomplete="off"></label>
+      <div class="rk-row"><button type="button" id="rk-back">取消</button><button class="primary">保存</button></div>
+    </form></dialog>
+  </section>
+  <div class="panel rk-section" id="rk-cars"></div>
+  <div id="rk-controls">
+    <section class="panel rk-section"><h2>控制权与诊断</h2>
+      <div class="rk-row"><button data-op="acquire" class="primary">申请控制权</button><button data-op="release">释放控制权</button>
+      <button data-op="status">查询控制器</button><button data-op="verify">复核车况</button><button data-op="soft_stop" class="rk-stop">软急停</button>
+      <button data-op="soft_reset">取消软急停</button></div>
+    </section>
+    <div id="rk-tabs" class="panel rk-tabs" role="group" aria-label="调试功能">
+      <button data-tab="scan" aria-pressed="true">扫图与地图库</button>
+      <button data-tab="motion">车辆控制</button>
+      <button data-tab="position">车辆位置调整</button>
+      <button data-tab="charge">自动充电</button>
+    </div>
+    <section class="panel rk-section" data-pane="scan">
+      <div class="rk-row"><button data-op="scan" class="primary">开始扫图</button><button data-op="finish">结束扫图</button>
+      <button data-op="scan_sync" hidden>核对扫图状态</button><button data-op="result">建图结果</button><button data-op="maps">地图列表</button>
+      <select id="rk-source" aria-label="控制器地图"></select><button data-op="download">下载至地图库</button></div>
+      <p id="rk-scan"></p>
+      <div id="rk-scan-jog" class="rk-row" hidden>扫图点动
+        <button data-dir="forward">前进</button><button data-dir="reverse">后退</button>
+        <button data-dir="left">左转</button><button data-dir="right">右转</button><button data-op="stop">停止点动</button>
+      </div>
+      <div id="rk-preview" hidden><img id="rk-image" alt="当前控制器扫图过程"><p id="rk-image-time"></p></div>
+    </section>
+    <section class="panel rk-section" data-pane="position" hidden>
+      <div class="rk-row"><label>站点 <select id="rk-location"></select></label>
+      <label>朝向（rad） <input id="rk-angle" type="number" step=".01" value="0"></label>
+      <button data-op="locate" class="primary">重定位</button><button data-op="cancel_loc">取消重定位</button></div>
+    </section>
+    <section class="panel rk-section" id="rk-position" data-pane="position" hidden>
+      <div class="rk-row"><h2>车辆位置调整</h2>
+        <label>X（m）<input id="rk-x" type="number" step=".001"></label>
+        <label>Y（m）<input id="rk-y" type="number" step=".001"></label>
+        <button data-op="locate_xy">手动重定位</button>
+        <button id="rk-in">＋</button><button id="rk-out">−</button><button id="rk-fit">复位 1:1</button>
+      </div>
+      <p id="rk-pose">请先应用地图。拖动地图或点击选择坐标，确认后才发送，朝向沿用上方输入。</p>
+      <canvas id="rk-canvas" width="1024" height="300" aria-label="当前地图和车辆位置" hidden></canvas>
+    </section>
+    <section class="panel rk-section" data-pane="motion" hidden>
+      <div class="rk-row"><button data-dir="forward">前进</button><button data-dir="reverse">后退</button>
+      <button data-dir="left">左转</button><button data-dir="right">右转</button><button data-op="stop">停止点动</button>
+      <button data-op="raise">货叉提升</button><button data-op="lower">货叉下降</button>
+      <label>叉高（m） <input id="rk-height" type="number" value="0.22" step=".005"></label>
+      <button data-op="fork">设定叉高</button><button data-op="fork_stop">停止货叉</button></div>
+      <div class="rk-row" id="rk-debug-motion">
+        <label>距离（m）<input id="rk-distance" type="number" value="0.2" step=".1"></label><button data-op="translate">平动</button>
+        <label>角度（°）<input id="rk-degrees" type="number" value="10"></label><button data-op="rotate">转动</button>
+        <label>半径（m）<input id="rk-radius" type="number" value="2" step=".1"></label><button data-op="arc">圆弧运动</button>
+        <button data-op="cancel_debug">停止导航调试</button><span id="rk-nav"></span>
+      </div>
+      <p>单次点动最长 250 ms。调试与自动任务互斥。货叉定高、复位仅在隔离模拟开放。</p>
+    </section>
+    <section class="panel rk-section" data-pane="charge" hidden><div class="rk-row"><h2>自动充电</h2>
+        <label>充电点 <select id="rk-cp"></select></label><label>驶离 <select id="rk-leave"></select></label>
+        <button class="primary" id="rk-charge">开始充电</button><button id="rk-unplug">停止充电</button>
+      </div><p id="rk-power"></p></section>
+  </div>
+  <div id="rk-tasks" hidden>
+    <section class="panel rk-section"><h2>新建任务</h2>
+      <form class="rk-row" id="rk-order">
+        <label>单号 <input id="rk-id" required maxlength="64"></label>
+        <label>类型 <select id="rk-kind"><option value="move">空载到站</option><option value="transport">物料搬运</option><option value="charge">充电并驶离</option><option value="return">返程</option><option value="standby">待命</option></select></label>
+        <label>指派 <select id="rk-robot"></select></label>
+        <label id="rk-pick-label">取货 <select id="rk-pick"></select></label>
+        <label>目标 <select id="rk-target"></select></label>
+        <label id="rk-exit-label">驶离 <select id="rk-exit"></select></label>
+        <label id="rk-wait-label" hidden>待命时长（秒） <input id="rk-wait" type="number" value="0" min="0" max="86400" step="1" title="0 表示等待人工结束"></label>
+        <select aria-label="优先级" id="rk-priority"><option value="0">普通</option><option value="100">紧急</option><option value="-100">低</option></select>
+        <label>车型 <select id="rk-model"></select></label>
+        <div id="rk-cargo" class="rk-row" hidden>
+          <label>预计载荷（kg） <input id="rk-mass" type="number" min="0.01" step="0.01" max="2000" placeholder="选填"></label>
+          <label>托盘（mm） <select id="rk-pallet"><option value="">按工位配置</option><option value="800x1200">800 × 1200</option><option value="1000x1200">1000 × 1200</option><option value="1000x1000">1000 × 1000</option></select></label>
+          <label id="rk-recfile-label" hidden>取货识别文件 <input id="rk-recfile" maxlength="76" placeholder="例 shelf/standard.shelf"></label>
+          <label>搬运方式 <select id="rk-transfer"><option value="">直接搬运</option><option value="more">多工位</option><option value="handover">双车交接</option></select></label>
+          <div id="rk-transfer-point" class="rk-row" hidden>
+            <label>交接工位 <select id="rk-handover"></select></label>
+            <label>首车驶离 <select id="rk-first-exit"></select></label>
+            <label>接续车 <select id="rk-second"></select></label>
+            <label>货物 RFID <input id="rk-tag" type="number" min="1" max="2147483647" step="1"></label>
+          </div>
+          <label id="rk-pairs" hidden>附加取卸组 <input id="rk-extra" placeholder="Q,D 或 Q,D / R,E" maxlength="2000"></label>
+        </div>
+        <button class="primary" id="rk-submit">下发任务</button>
+        <button type="button" id="rk-basket">加入批次</button>
+      </form>
+      <p id="rk-hint"></p>
+      <div id="rk-batch" hidden><div id="rk-batch-list"></div><div class="rk-row">
+        <button class="primary" id="rk-submit-batch">提交整批</button><button id="rk-clear-batch">清空批次</button>
+        <span>仅暂存在当前页，整批校验通过后入库。</span>
+      </div></div>
+    </section>
+    <section class="panel rk-section"><h2>执行记录</h2><p>显示全部未结任务和最近结束的 30 笔。更早的记录可在下方按单号或状态查询。</p><div id="rk-jobs"></div></section>
+    <details class="panel rk-section" id="rk-policy-view"><summary>派单策略与权重</summary>
+      <form class="rk-row" id="rk-policy">
+        <label>选车策略 <select id="rk-algorithm"><option value="adaptive">动态权重</option><option value="balanced">固定权重</option><option value="distance">最短距离</option><option value="classic">原距离与电量</option></select></label>
+        <label>等待提级（秒） <input id="rk-age" type="number" min="30" max="3600" required></label>
+        <label>行驶 <input id="rk-travel" type="number" min="0" max="10" step="any" required></label>
+        <label>拥堵 <input id="rk-congestion" type="number" min="0" max="10" step="any" required></label>
+        <label>电量 <input id="rk-energy" type="number" min="0" max="10" step="any" required></label>
+        <button class="primary" id="rk-save-policy">应用于待派单</button>
+        <button type="button" id="rk-load-policy">读取当前策略</button>
+      </form>
+      <p id="rk-effective"></p><p>动态权重以输入值为基础，随拥堵和低电比例变化。更改策略不撤回车端既有授权。</p>
+    </details>
+    <details class="panel rk-section" id="rk-traffic"><summary>道路管制</summary>
+      <div class="rk-row">
+        <label>有向路线 <select id="rk-road"></select></label>
+        <button id="rk-close-road">关闭路线</button><button id="rk-open-road">恢复通行</button>
+        <button id="rk-withdraw" hidden>撤回待清场请求</button>
+      </div>
+      <p id="rk-road-hint"></p>
+      <h3>区域限流</h3>
+      <form id="rk-zone-form" class="rk-row">
+        <label>区域名 <input id="rk-zone-name" maxlength="64" required></label>
+        <label>站点 <input id="rk-zone-nodes" placeholder="站名用逗号分隔" required></label>
+        <label>容量（台） <input id="rk-capacity" type="number" min="1" value="1" required></label>
+        <button id="rk-zone-save">保存限流</button>
+      </form><div id="rk-zones"></div>
+      <h3>充电桩检修</h3>
+      <form class="rk-row" id="rk-charger-form">
+        <label>充电桩 <select id="rk-charger"></select></label>
+        <label>核实情况 <input id="rk-service-note" maxlength="160" required></label>
+        <button id="rk-service"></button>
+      </form><p id="rk-charger-hint"></p>
+      <h3>互等处理</h3>
+      <div id="rk-active-cases"></div>
+      <button id="rk-case-log">查看最近互等记录</button><div id="rk-cases" hidden></div>
+    </details>
+    <details class="panel rk-section" id="rk-history"><summary>任务历史与授权追溯</summary>
+      <form class="rk-row" id="rk-search">
+        <label>精确单号 <input id="rk-history-id" maxlength="64" placeholder="留空查询全部"></label>
+        <label>状态 <select id="rk-state-filter"></select></label>
+        <button class="primary">查询</button><button type="button" id="rk-older">更早记录</button>
+      </form><div id="rk-records"></div><p id="rk-history-count"></p>
+    </details>
+    <dialog id="rk-action">
+      <form id="rk-change">
+        <h2 id="rk-action-title"></h2>
+        <p id="rk-change-caption"></p>
+        <label id="rk-change-cut">截停点 <select id="rk-cut"></select></label>
+        <label id="rk-change-target">新目标 <select id="rk-new-target"></select></label>
+        <label id="rk-change-robot">接续车 <select id="rk-new-robot"></select></label>
+        <label id="rk-change-id">新单号 <input id="rk-new-id" maxlength="64"></label>
+        <label id="rk-change-note">确认记录 <input id="rk-note" maxlength="256" autocomplete="off"></label>
+        <p id="rk-change-status"></p>
+        <div class="rk-row"><button type="button" id="rk-dismiss">返回</button><button class="primary" id="rk-apply">确认操作</button></div>
+      </form>
+    </dialog>
+    <dialog id="rk-detail">
+      <div class="rk-row"><h2 id="rk-trace-title"></h2><button id="rk-close-detail">关闭</button></div>
+      <div id="rk-trace"></div>
+      <details><summary>查看完整记录</summary><pre id="rk-raw"></pre></details>
+    </dialog>
+  </div>
+  <details class="panel rk-section" id="rk-audit">
+    <summary>联调日志 · 最近 100 条</summary><div id="rk-events"></div>
+  </details>
+
+</div>

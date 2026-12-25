@@ -24,4 +24,6 @@ PAGE_SCRIPTS = dict.fromkeys(
     'field.js',
 )
 PAGE_SCRIPTS['candidate-fleet'] = 'candidate-fleet.js'
+PAGE_SCRIPTS['rk-console'] = 'rk-orders.js rk-console.js'
+PAGE_SCRIPTS['robokit-pair'] = 'robokit-pair.js'
 PAGE_SCRIPTS['cas-tasks'] = 'cas-tasks.js'

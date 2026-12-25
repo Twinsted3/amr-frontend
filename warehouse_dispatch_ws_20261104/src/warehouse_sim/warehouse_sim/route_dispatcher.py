@@ -18,9 +18,9 @@ from nav_msgs.msg import Path as NavPath
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
-from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import String
 
+from warehouse_sim.ros_process import run_node
 from warehouse_sim.pose_tracker import PoseTracker
 from warehouse_sim.route_graph import RouteError, RouteGraph, occupied_cells
 from warehouse_sim.execution_store import ExecutionStore
@@ -58,6 +58,7 @@ class RouteDispatcher(Node):
         self.pending = []
         self.task_ids = {}
         self.active = {}
+        self._stopping_motion = False
         self.failed = {}
         self.workcell_holds = {}
         self.waits = {}
@@ -186,6 +187,8 @@ class RouteDispatcher(Node):
         self.get_logger().info(message.data)
 
     def on_task(self, msg):
+        if self._stopping_motion:
+            return
         task = {}
         accepted_here=False
         try:
@@ -339,6 +342,8 @@ class RouteDispatcher(Node):
                          command_id=task.get('command_id') if isinstance(task,dict) else None, reason=str(error))
 
     def publish_executor(self):
+        if self._stopping_motion:
+            return
         # Only this process renews motion permission. A crash removes permission
         # within the independent guard's .8-second wall-clock deadline.
         allowed=[n for n,t in self.active.items() if not self.map_change_requires_restart
@@ -682,6 +687,8 @@ class RouteDispatcher(Node):
         return True
 
     def process(self):
+        if self._stopping_motion:
+            return
         peer = getattr(self, 'map_peer', None)
         if peer and peer.update(self.map_switch_idle, self.install_map):
             self.traffic_snapshot()
@@ -967,6 +974,11 @@ class RouteDispatcher(Node):
         future.add_done_callback(lambda finished,robot=robot:self.goal_response(robot,finished))
 
     def goal_response(self, robot, future):
+        if self._stopping_motion:
+            handle = future.result()
+            if handle is not None and handle.accepted:
+                handle.cancel_goal_async()
+            return
         try:
             handle = future.result()
             if handle is None or not handle.accepted:
@@ -986,6 +998,8 @@ class RouteDispatcher(Node):
             self.publish('failed', robot=robot, reason=str(error))
 
     def result(self, robot, future):
+        if self._stopping_motion:
+            return
         task = self.active.pop(robot, None)
         if task is None:
             return
@@ -1034,29 +1048,28 @@ class RouteDispatcher(Node):
             self.publish('failed', robot=robot, reason=str(error))
 
     def stop(self):
-        for task in self.active.values():
-            if task.get('handle'):
-                task['handle'].cancel_goal_async()
-        deadline = time.monotonic() + 1.0
-        while rclpy.ok() and time.monotonic() < deadline:
+        # Keep the original claims in the journal. Receive outstanding action
+        # responses during the stop window without dispatching any new work.
+        self._stopping_motion = True
+        try:
+            self.lease_pub.publish(String(data=json.dumps(dict(robots=[]))))
             for publisher in self.stop_publishers.values():
                 publisher.publish(Twist())
-            rclpy.spin_once(self, timeout_sec=0.05)
+            for task in self.active.values():
+                if task.get('handle'):
+                    task['handle'].cancel_goal_async()
+            deadline = time.monotonic() + 1.0
+            while rclpy.ok() and time.monotonic() < deadline:
+                rclpy.spin_once(self, timeout_sec=0.05)
+                for publisher in self.stop_publishers.values():
+                    publisher.publish(Twist())
+        finally:
+            if self.store:
+                self.store.close()
 
 
 def main():
-    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    node = RouteDispatcher()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        node.stop()
-    finally:
-        if node.store:node.store.close()
-        if node.owner:node.owner.close()
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+    run_node(RouteDispatcher)
 
 
 if __name__ == '__main__':

@@ -33,6 +33,7 @@
 .cas-map-library .map-col-version { width: 100px; }
 .cas-map-library .map-col-time { width: 180px; }
 .cas-map-library .map-col-actions { width: 394px; }
+.cas-map-library:has([data-rename-map]) .map-col-actions { width: 460px; }
 .cas-map-library th, .cas-map-library td, .cas-map-library tr:last-child td {
   padding: 10px 12px;
   border: 1px solid #ebeef5;

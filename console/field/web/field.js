@@ -1,10 +1,27 @@
 (() => {
+  const lab = document.body.dataset.runtime === 'RoboKit 隔离模拟';
+  const segmentLabels = ['未知', '等待', '运行', '挂起', '完成', '失败', '取消', '超时'];
+  if (lab) {
+    const drafts = $('field-draft-tab');
+    if (drafts) drafts.hidden = true;
+    const group = $('field-task-type')?.querySelector('optgroup');
+    if (group) group.disabled = group.hidden = true;
+    const back = document.querySelector('.vehicle-console-head a');
+    if (back) {
+      back.href = '/tasks/navigation';
+      back.textContent = '返回单车任务';
+    }
+    const note = document.querySelector('.vehicle-safety-note');
+    if (note) note.hidden = true;
+  }
   const profiles = {
     offline: 'ROS 未连接',
     fixture: 'ROS2 接口联调模拟',
     gazebo: 'ROS2 / Gazebo 仿真',
     shadow: 'ROS2 只读联调',
     site: '配置车端联调',
+    robokit: 'RoboKit TCP 模拟车',
+    'robokit-pair': 'RoboKit TCP 双车',
   };
   const types = {
     standby: '到站待命',
@@ -18,6 +35,7 @@
     accepting: ['等待车端受理', 'accepted'],
     accepted: ['车端已接受', 'accepted'],
     executing: ['执行中', 'running'],
+    paused: ['已暂停', 'paused'],
     cancelling: ['取消中', 'paused'],
     cancelled: ['已取消', ''],
     succeeded: ['已完成', 'done'],
@@ -38,7 +56,7 @@
     uncertain: ['版本待确认', 'paused'],
   };
 
-  const inProgress = new Set(['queued', 'accepting', 'accepted', 'executing', 'cancelling', 'unknown', 'timed_out']);
+  const inProgress = new Set(['queued', 'accepting', 'accepted', 'executing', 'paused', 'cancelling', 'unknown', 'timed_out']);
 
   let state = null;
   let stateRequest = 0;
@@ -70,9 +88,11 @@
 
   function renderContext() {
     const vehicle = state?.vehicle;
-    const source = state ? profiles[state.profile] ?? 'ROS 适配器' : '联调状态暂不可用';
+    const source = state?.profile==='rk' ? (state.simulated?'RoboKit TCP 模拟车':'RoboKit TCP') : state ? profiles[state.profile] ?? 'ROS 适配器' : '联调状态暂不可用';
     write('field-source', source);
-    write('field-vehicle-id', vehicle?.id ?? ($('vehicle-position-state') || $('field-vehicle-pose') ? '尚未配置' : '—'));
+    write('field-vehicle-id', state?.profile==='rk' && Object.keys(state.vehicles).length>1 ?
+      Object.keys(state.vehicles).length+' 台' : state?.profile === 'robokit-pair' ? 'LAB-TCP-A / B' :
+      vehicle?.id ?? ($('vehicle-position-state') || $('field-vehicle-pose') ? '尚未配置' : '—'));
     write('field-active-map', state ? namedMap(state.active_map_id, state.active_map_name) : '暂不可读');
     write('field-vehicle-online', !state ? '状态待确认' : vehicle?.online ? '在线' :
       vehicle ? (Number.isFinite(vehicle.odom_age_s ?? vehicle.age_s) ? '反馈过期或不可用' : '等待车况') : '未接入');
@@ -99,6 +119,7 @@
 
   function operationMode(vehicle) {
     if (!state) return '待确认';
+    if (lab) return vehicle?.accepts_commands ? '模拟执行' : '只读或暂不可控';
     if (state.profile === 'shadow' || vehicle?.accepts_commands === false) return '只读联调';
     if (!vehicle) return '未接入';
     if (['fixture', 'gazebo'].includes(state.profile)) return '隔离仿真执行';
@@ -178,6 +199,20 @@
 
     const container = $('field-vehicle-pose');
     if (!container) return;
+    if (lab) {
+      write('field-vehicle-localization', positionState);
+      write('field-vehicle-motion', vehicle?.online ? flag(vehicle.stopped, '停稳', '运动中') : '待确认');
+      write('field-vehicle-navigation', navigation);
+      setMarkup(container, fields([['站点', vehicle?.station], ['X（m）', fixed(pose?.x)],
+        ['Y（m）', fixed(pose?.y)], ['朝向（rad）', fixed(pose?.yaw)], ['推送年龄', odomAge]]));
+      setMarkup($('field-ros-capabilities'), fields([['模式', mode], ['当前任务', task],
+        ['控制权', flag(vehicle?.control_owned, '已核实', '未持有')], ['到站待命', navigation]]));
+      setMarkup($('field-driver-state'), fields([['电量（%）', vehicle?.battery_percent],
+        ['已收推送', vehicle?.push_count], ['异常', vehicle?.fault || '无']]));
+      setMarkup($('field-vehicle-binding'), fields([['协议版本', vehicle?.protocol],
+        ['地址', '127.0.0.1'], ['站场', vehicle?.site_warehouse], ['图版', state?.active_map_name]]));
+      return;
+    }
     write('field-vehicle-localization', positionState);
     write('field-vehicle-motion', vehicle?.online ? flag(vehicle.stopped, '停稳', '未确认停稳') : '待确认');
     write('field-vehicle-navigation', flag(vehicle?.navigation_ready, '服务可发现', '等待连接'));
@@ -217,7 +252,7 @@
     const vehicle = state?.vehicle;
     const activeMap = state?.active_map_id;
     const previewMap = snapshot?.preview_map_id;
-    let title = 'ROS 车辆当前不可见';
+    let title = lab ? '模拟车当前不可见' : 'ROS 车辆当前不可见';
     let detail;
     if (!state || !snapshot) detail = '暂时无法读取联调状态。';
     else if (previewMap == null) detail = '先导入并预览地图。';
@@ -227,8 +262,33 @@
     } else if (!activeOverviewMap()) detail = '正在等待两处地图状态更新。';
     else if (!reportedPose(vehicle)) detail = vehicle?.online ? '等待有效的地图定位。' : '等待在线车况。';
     else {
-      title = `ROS 车辆 ${vehicle.id}`;
+      title = lab ? `TCP 模拟车 ${vehicle.id}` : `ROS 车辆 ${vehicle.id}`;
       detail = `${flag(vehicle.stopped, '停稳', '未确认停稳')} · ${currentTaskText(vehicle)}`;
+    }
+    if(state?.profile==='rk'){
+      const fleet=Object.values(state.vehicles);
+      const offline=fleet.filter(v=>!v.online);
+      const unlocated=fleet.filter(v=>v.online&&(!v.map_verified||!reportedPose(v)));
+      const names=rows=>rows.slice(0,4).map(v=>v.id).join('、')+(rows.length>4?' 等 '+rows.length+' 台':'');
+      title = activeOverviewMap() ? 'RoboKit 车队' : '等待车队图版确认';
+      if(offline.length)detail='离线 '+names(offline)+'，暂不显示车队位置';
+      else if(activeOverviewMap())detail=unlocated.length?'尚未确认定位或图版 '+names(unlocated):
+        '已定位 '+fleet.length+' 台';
+      else if(state.map_status?.state==='uncertain')detail='车队图版尚未全部核实，暂不显示车辆位置';
+      detail=[detail,state.error||state.hold].filter(Boolean).join(' · ');
+      if(state.workshop&&activeOverviewMap()){
+        const rows=Object.entries(state.workshop.cars);
+        detail+=' · '+Object.entries({B:'蓝',Y:'黄',G:'绿'}).map(([z,label])=>
+          label+' '+rows.filter(([n,c])=>c===z&&state.vehicles[n]?.online).length).join(' / ');
+      }
+      const legend=document.querySelector('.field-map-symbol.ros')?.parentNode;
+      if(legend) legend.lastChild.textContent='RoboKit 车辆及朝向';
+      const tcp=document.querySelector('.field-map-symbol.tcp')?.parentNode;
+      if(tcp)tcp.hidden=true;
+    }
+    if (state?.profile === 'robokit-pair') {
+      title = activeOverviewMap() ? '双车共享路网' : '等待两车图版确认';
+      detail = state.hold || state.tasks.find(t => t.grant && inProgress.has(t.state))?.id || '无活动授权';
     }
     write('field-map-overlay-state', title);
     write('field-map-overlay-detail', detail);
@@ -236,6 +296,19 @@
 
   document.addEventListener('field-overview-draw', event => {
     renderOverview();
+    if (['robokit-pair','rk'].includes(state?.profile) && activeOverviewMap()) {
+      Object.values(state.vehicles).forEach((car, i) => {
+        if(state.profile==='rk' && (!car.map_verified || car.map!==state.active_map_name))return;
+        const pose = reportedPose(car);
+        if(pose&&state.workshop){
+          const z=state.workshop.cars[car.id],color={B:'#40a6ff',Y:'#ffd049',G:'#39d99b'}[z];
+          const moving=state.tasks.some(j=>j.vehicle===car.id&&
+            ['executing','paused','charging','awaiting_road','holding','standby'].includes(j.state));
+          drawMapVehicle(event.detail,pose,moving||event.detail.zoom>=2?car.id:'',color,'#eff7ff',true);
+        }else if (pose) drawMapVehicle(event.detail, pose, car.id, i ? '#e6a847' : '#43ebd9');
+      });
+      return;
+    }
     const vehicle = state?.vehicle;
     const pose = reportedPose(vehicle);
     if (pose && activeOverviewMap()) drawMapVehicle(event.detail, pose, vehicle.id);
@@ -264,15 +337,24 @@
     const distance = feedback?.distance_remaining ?? feedback?.distance_remaining_m ?? feedback?.distance;
     const finalPose = Array.isArray(task.final_pose) ? task.final_pose.map(value => value.toFixed(3)).join(', ') : null;
     const cancel = task.allowed_cancel && state && !taskBusy;
+    const toggle = task.state === 'paused' ? 'resume' : task.state === 'executing' ? 'pause' : null;
+    const enabled = !lab || (state?.vehicle?.accepts_commands && !task.cancel_requested);
     setMarkup(detail, '<div class="card-heading"><h3>任务详情</h3>' +
+      (lab && task.allowed_cancel && toggle ? '<button type="button" data-lab-action="' + toggle + '"' +
+        (cancel && enabled ? '' : ' disabled') + '>' + (toggle === 'pause' ? '暂停' : '继续') + '</button>' : '') +
       (task.allowed_cancel ? '<button type="button" data-field-task-cancel' +
-        (cancel ? '' : ' disabled') + '>取消任务</button>' : '') + '</div>' +
+        (cancel && enabled ? '' : ' disabled') + '>取消任务</button>' : '') + '</div>' +
       fields([
+        ...(lab ? [['已授权路线', task.segments?.map(s => s.source_id).concat(task.authorized_to).join(' → ')],
+          ['逐段状态（1110）', task.segment_states?.map(code => segmentLabels[code] + ' (' + code + ')').join(' → ') ?? '待查询'],
+          ['3066 应答', {prepared: '尚未发送', not_sent: '未发送', sending: '发送状态待核对',
+            unconfirmed: '应答未确认，按段查询', acknowledged: '已收到 13066'}[task.send_phase]]] : []),
         ['任务编号', task.id], ['任务名称', task.name], ['任务类型', types[task.type] ?? task.type],
         ['当前状态', status], ['车辆编号', task.vehicle_id ?? task.vehicle], ['目标站点', task.target],
         ['下发地图版本', task.map_id == null ? null : '#' + task.map_id],
         ['创建时间', formatTime(task.created_at)], ['更新时间', formatTime(task.updated_at)],
-        ['距目标（m）', Number.isFinite(distance) ? distance.toFixed(2) : null],
+        ...(lab ? task.segments.map((s, i) => ['第 ' + (i + 1) + ' 段 ID', s.task_id]) :
+          [['距目标（m）', Number.isFinite(distance) ? distance.toFixed(2) : null]]),
         ['终态位姿（x, y, rad）', finalPose],
       ]) + (task.detail ? '<p><strong>处理回执</strong> ' + escape(task.detail) + '</p>' : '') +
       (feedback && Object.keys(feedback).length ? '<details class="subnote"><summary>ROS 导航反馈</summary>' +
@@ -286,7 +368,7 @@
       (Date.parse(right.updated_at) || 0) - (Date.parse(left.updated_at) || 0));
     const text = $('field-task-search').value.trim().toLowerCase();
     const filter = $('field-task-filter').value;
-    const open = ['queued', 'accepting', 'accepted', 'executing', 'cancelling'];
+    const open = ['queued', 'accepting', 'accepted', 'executing', 'paused', 'cancelling'];
     const problems = ['rejected', 'failed', 'timed_out', 'unknown'];
     const visible = tasks.filter(task => {
       const matchesText = [task.id, task.name, task.target, task.vehicle_id, types[task.type]]
@@ -298,7 +380,7 @@
     write('field-task-count', state ? '显示 ' + visible.length + ' / ' + tasks.length : '暂不可读');
     const focused = document.activeElement?.dataset.fieldTask;
     setMarkup(container, table(['任务名称 / 类型', '目标站点', '车辆', '状态', '更新时间'], taskRows(visible),
-      !state ? '暂时无法读取任务，请确认服务连接。' : tasks.length ? '没有符合条件的任务。' : '暂无 ROS 调度任务。'));
+      !state ? '暂时无法读取任务，请确认服务连接。' : tasks.length ? '没有符合条件的任务。' : '暂无到站任务。'));
     if (focused && !container.contains(document.activeElement)) {
       [...container.querySelectorAll('[data-field-task]')].find(button => button.dataset.fieldTask === focused)?.focus();
     }
@@ -346,11 +428,12 @@
     const canApply = Boolean(state?.capabilities?.apply_map);
     renderBadge('field-map-status', mapBusy ? ['等待应用回执', 'accepted'] :
       mapStates[current?.state] ?? (state?.active_map_id != null ? mapStates.active : ['尚未确认', 'paused']));
-    const readiness = mapBusy ? '正在等待调度端和 ROS 导航端确认版本。' : canApply ?
+    const readiness = mapBusy ? '正在等待调度端和车端确认版本。' : canApply ?
       '车辆满足申请条件。请核对版本后选择应用到导航。' :
       state?.capabilities?.apply_map_reason || '等待 ROS 车辆与地图服务。';
     write('field-map-readiness', readiness);
     write('field-map-detail', current?.detail === readiness ? '' : current?.detail ?? '');
+    if($('reference-choice'))$('reference-choice').hidden=!(state?.profile==='rk'&&state.simulated);
     for (const button of document.querySelectorAll('[data-field-map-apply]')) {
       button.disabled = mapBusy || !canApply || Number(button.dataset.fieldMapApply) === state?.active_map_id;
     }
@@ -392,7 +475,7 @@
 
   async function followField() {
     await refreshField();
-    setTimeout(followField, 1200);
+    setTimeout(followField, lab ? 450 : 1200);
   }
 
   function newRequestId() {
@@ -450,15 +533,16 @@
   });
 
   $('field-task-detail')?.addEventListener('click', async event => {
-    if (!event.target.closest('[data-field-task-cancel]')) return;
+    const action = event.target.closest('[data-lab-action]')?.dataset.labAction ?? 'cancel';
+    if (action === 'cancel' && !event.target.closest('[data-field-task-cancel]')) return;
     const task = state?.tasks?.find(item => item.id === selectedTask);
-    if (taskBusy || !task?.allowed_cancel || !window.confirm('取消任务「' + task.name + '」？')) return;
+    if (taskBusy || !task?.allowed_cancel || (action === 'cancel' && !window.confirm('取消任务「' + task.name + '」？'))) return;
     taskBusy = true;
     renderTasks();
     renderTaskForm();
     try {
-      const result = await request('/api/field/tasks/' + encodeURIComponent(task.id) + '/cancel', {});
-      notify('取消回执 · ' + taskState(result.task ?? result)[0]);
+      const result = await request('/api/field/tasks/' + encodeURIComponent(task.id) + '/' + action, {});
+      notify('操作回执 · ' + taskState(result.task ?? result)[0]);
     } catch (error) {
       notify(error.message, true);
     } finally {
@@ -473,11 +557,13 @@
     if (!button || button.disabled || mapBusy || !state?.capabilities?.apply_map) return;
     const id = Number(button.dataset.fieldMapApply);
     const name = button.closest('tr')?.querySelector('.record-link')?.textContent;
-    if (!window.confirm('应用地图「' + namedMap(id, name) + '」到车端导航？')) return;
+    const reference=!!(state?.profile==='rk'&&state.simulated&&$('map-reference')?.checked);
+    if (!window.confirm('应用地图「' + namedMap(id, name) + '」到车端导航？'+(reference?'仅限普通站点空载通行。':''))) return;
     mapBusy = true;
     renderMap();
     try {
-      await request('/api/field/map-application', {id});
+      await request('/api/field/map-application', reference?{id,reference}:{id});
+      if($('map-reference'))$('map-reference').checked=false;
       await refreshField();
       if (state?.active_map_id === id) notify('调度端和车端已确认地图 #' + id);
       else notify('已提交地图应用请求，请核对版本确认回执。');

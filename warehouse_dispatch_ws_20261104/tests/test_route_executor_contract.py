@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 import sys
@@ -35,6 +36,7 @@ class CallbackTests(unittest.TestCase):
     def setUp(self):
         self.node = RouteDispatcher.__new__(RouteDispatcher)
         n = self.node
+        n._stopping_motion = False
         n.workcell_holds = {}
         n.graph = RouteGraph(ROOT/'src/warehouse_sim/maps/warehouse.smap')
         n.traffic_stops = TrafficStops.load(n.graph.stations)
@@ -53,6 +55,47 @@ class CallbackTests(unittest.TestCase):
                  nodes=['CP_06', 'AP_PICK_01'], cells={(1, 1)})
         self.node.active['agv01'] = t
         return t
+
+    def test_shutdown_revokes_lease_and_late_goal_cannot_restart(self):
+        n = self.node
+        calls = []
+        current = self.current()
+        current['handle'] = NS(cancel_goal_async=lambda: calls.append('cancel'))
+        n.store = NS(close=lambda: calls.append('store closed'))
+        n.lease_pub = NS(publish=lambda msg: calls.append(json.loads(msg.data)))
+        n.stop_publishers = {'agv01': NS(publish=calls.append)}
+        late = NS(accepted=True, cancel_goal_async=lambda: calls.append('late cancel'))
+
+        def once(node, timeout_sec):
+            self.assertTrue(node._stopping_motion)
+            node.process()
+            node.publish_executor()
+            node.on_task(NS(data='{}'))
+            node.goal_response('agv01', NS(result=lambda: late))
+            node.result('agv01', NS(result=lambda: NS(status=4)))
+
+        with patch.dict(namespace, Twist=lambda: 'zero',
+                        rclpy=NS(ok=Mock(side_effect=[True, False]), spin_once=once)):
+            n.stop()
+        self.assertEqual(calls, [{'robots': []}, 'zero', 'cancel', 'late cancel', 'zero', 'store closed'])
+        self.assertIs(n.active['agv01'], current)
+        self.assertEqual(n.pending, [])
+        self.assertEqual(self.events, [])
+
+    def test_stop_failure_does_not_release_an_unconfirmed_claim(self):
+        n = self.node
+        current = self.current()
+        current['handle'] = NS(cancel_goal_async=Mock(side_effect=RuntimeError('lost cancellation')))
+        n.store = NS(close=Mock())
+        n.lease_pub = NS(publish=Mock())
+        n.stop_publishers = {'agv01': NS(publish=Mock())}
+        with patch.dict(namespace, Twist=lambda: 'zero'):
+            with self.assertRaisesRegex(RuntimeError, 'lost cancellation'):
+                n.stop()
+        n.store.close.assert_called_once_with()
+        n.stop_publishers['agv01'].publish.assert_called_once_with('zero')
+        self.assertIs(n.active['agv01'], current)
+        self.assertEqual(self.events, [])
 
     def test_cancel_before_goal_acceptance_cancels_late_handle(self):
         self.current()

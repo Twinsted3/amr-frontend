@@ -216,9 +216,11 @@ function draw() {
     const c = group.curve;
     const active = selection?.type === "path" && (selection.key === curveKey(c) || (group.reverse && selection.key === curveKey(group.reverse)));
     ctx.lineWidth = active ? 5 : 3;
-    ctx.strokeStyle = active ? "#fbbf24" : "#f97360";
+    const zone = map.coil && station(c.startPos.instanceName)?.zone;
+    ctx.strokeStyle = active ? "#fff" : ({B:"#40a6ff",Y:"#ffd049",G:"#39d99b"})[zone] || "#f97360";
     ctx.shadowColor = active ? "rgba(251,191,36,.35)" : "transparent"; ctx.shadowBlur = active ? 8 : 0;
     canvasBezier(c); ctx.stroke(); ctx.shadowBlur = 0;
+    if(map.coil&&!active&&view.scale<10)continue;
     if (group.reverse) {
       arrow(c, .42, active ? "#fff3b0" : "#ffd0c7", 4);
       arrow(group.reverse, .42, active ? "#fff3b0" : "#ffd0c7", 4);
@@ -228,7 +230,13 @@ function draw() {
   const gateways=gatewayNames();
   for (const p of points()) {
     const q = screen(p.pos), selected = selection?.type === "station" && selection.name === p.instanceName;
-    const color = p.className === "ChargePoint" ? "#fb923c" : p.className === "ActionPoint" ? "#4ade80" : "#38bdf8";
+    const color = (map.coil&&({B:'#40a6ff',Y:'#ffd049',G:'#39d99b'})[p.zone])||
+      (p.className === "ChargePoint" ? "#fb923c" : p.className === "ActionPoint" ? "#4ade80" : "#38bdf8");
+    if(map.coil && !selected && (view.scale<9 || view.scale<14&&!['work','wait','plug','store'].includes(p.role))){
+      const radius=p.role==='work'?4:2;
+      ctx.fillStyle=color;ctx.fillRect(q.x-radius,q.y-radius,2*radius,2*radius);
+      continue;
+    }
     ctx.beginPath(); ctx.arc(q.x, q.y, selected ? 8 : 6, 0, Math.PI * 2);
     ctx.fillStyle = color; ctx.fill(); ctx.lineWidth = selected ? 3 : 1.5; ctx.strokeStyle = selected ? "#fff" : "#0b1119"; ctx.stroke();
     if(gateways.has(p.instanceName)){ctx.beginPath();ctx.arc(q.x,q.y,11,0,Math.PI*2);ctx.strokeStyle="#fbbf24";ctx.lineWidth=2;ctx.stroke();}
@@ -392,7 +400,15 @@ function updateProperties() {
   $("#selectionType").textContent=p?"站点":c?"路径":"未选择";
   if (p) loadWorkcell(p);
   if (p) { $("#stationName").value=p.instanceName; $("#stationClass").value=p.className; $("#stationX").value=p.pos.x; $("#stationY").value=p.pos.y; $("#stationHeading").value=((p.dir||0)*180/Math.PI).toFixed(1); $("#stationIgnoreDir").checked=!!p.ignoreDir; }
-  if (c) { const reverse=pathPair(c); $("#pathStart").value=c.startPos.instanceName; $("#pathEnd").value=c.endPos.instanceName; $("#pathDirection").value=reverse?"both":"forward"; $("#pathClass").value=c.className||"DegenerateBezier"; }
+  if (c) { const reverse=pathPair(c);
+    if (window.parent.document.body.dataset.runtime?.startsWith("RoboKit")) {
+      $("#driveLabel").hidden=false;
+      $("#backLabel").hidden=!reverse;
+      const drive=e=>String(e?.property?.find(item=>item.key==="direction")?.int32Value??0);
+      $("#driveGear").value=drive(c);
+      $("#backGear").value=drive(reverse);
+    }
+    $("#pathStart").value=c.startPos.instanceName; $("#pathEnd").value=c.endPos.instanceName; $("#pathDirection").value=reverse?"both":"forward"; $("#pathClass").value=c.className||"DegenerateBezier"; }
 }
 
 function updateStation(field) {
@@ -420,6 +436,22 @@ function updateStation(field) {
   }
   markDirty(); updateProperties(); draw();
 }
+
+function setDrive(target,reverse){
+  target.property=(target.property||[]).filter(p=>p.key!=="direction");
+  target.property.push({key:"direction",type:"int",value:reverse?"MQ==":"MA==",int32Value:reverse?1:0});
+  if("drive_reverse" in target)target.drive_reverse=reverse;
+}
+function selectGear(control, reverse) {
+  const edge=selectedCurve();
+  const target=edge && (reverse ? pathPair(edge) : edge);
+  if(!target)return;
+  snapshot();
+  setDrive(target,control.value==="1");
+  markDirty();draw();
+}
+$("#driveGear").onchange=e=>selectGear(e.target,false);
+$("#backGear").onchange=e=>selectGear(e.target,true);
 
 function updatePathDirection() {
   let c=selectedCurve(); if(!c)return; snapshot();
@@ -541,6 +573,15 @@ $("#addRouteArea").addEventListener("click",()=>{snapshot();map.navigation??={};
 $("#pathDirection").addEventListener("change",updatePathDirection);$("#pathClass").addEventListener("change",updatePathClass);$("#straightenBtn").addEventListener("click",straighten);
 
 (async()=>{try{const response=await fetch(`/api/maps/${editorMapId}/edit`);const data=await response.json();if(!response.ok)throw new Error(data.error);map=data.map;mapPath=data.map_path;
+map.advancedPointList ??= [];
+map.advancedCurveList ??= [];
+for(const edge of map.advancedCurveList){
+  if(!edge.controlPos1&&!edge.controlPos2){
+    const a=edge.startPos.pos,b=edge.endPos.pos;
+    edge.controlPos1={x:a.x+(b.x-a.x)/3,y:a.y+(b.y-a.y)/3};
+    edge.controlPos2={x:b.x+(a.x-b.x)/3,y:b.y+(a.y-b.y)/3};
+  }
+}
 versionedSave = data.versioned_save === true;
 canUseMap = data.can_use === true;
 $("#saveBtn").disabled = !versionedSave;
@@ -599,7 +640,10 @@ $("#wcApply").onclick = () => {
       }
     }
     snapshot();
-    for (const [edge, reverse] of changes) edge.drive_reverse = reverse;
+    for (const [edge, reverse] of changes) {
+      edge.drive_reverse = reverse;
+      if(window.parent.document.body.dataset.runtime?.startsWith("RoboKit"))setDrive(edge,reverse);
+    }
     point.workcell = binding;
     markDirty();
     draw();

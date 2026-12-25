@@ -11,13 +11,13 @@ from pathlib import Path
 import time
 import uuid
 
-import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from std_msgs.msg import String, Float64
 from sensor_msgs.msg import JointState
 from nav_msgs.msg import Odometry
 from ament_index_python.packages import get_package_share_directory
+from warehouse_sim.ros_process import run_node
 from warehouse_sim.execution_store import ExecutionStore
 from warehouse_sim.pose_tracker import PoseTracker
 from warehouse_sim.domain_owner import DomainOwner
@@ -233,12 +233,9 @@ class SimActions(Node):
             map_name=self.map_peer.version,map_ack=self.map_peer.ack,active=list(self.active),
             records=self.store.records(),loads=self.loads,cargo=self.cargo,joints={n:v[1] for n,v in self.joints.items()}))))
 
+    def stop(self):
+        self.store.close()
+
 
 def main():
-    rclpy.init();node=SimActions()
-    try:rclpy.spin(node)
-    except KeyboardInterrupt:pass
-    finally:
-        node.store.close();node.destroy_node()
-        node.owner.close()
-        if rclpy.ok():rclpy.shutdown()
+    run_node(SimActions)

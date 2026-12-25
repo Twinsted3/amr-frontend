@@ -6,13 +6,14 @@ watchdog, not a replacement for a physical emergency stop.
 import json
 import math
 import time
-import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.clock import Clock, ClockType
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import String
+from warehouse_sim.ros_process import run_node
 from warehouse_sim.domain_owner import DomainOwner
 from warehouse_sim.ap13_scene import selected_scene
 from warehouse_sim.route_graph import FORKLIFT_MODEL, forklift_footprint
@@ -67,12 +68,17 @@ class MotionGuard(Node):
             at, command = self.commands.get(name, (-1e30, Twist()))
             pub.publish(command if name in self.allowed and now-self.lease_at < .8 and now-at < .5 else Twist())
 
+    def stop(self):
+        # Revoke every lease before sending the last command, even while /clock is paused.
+        self.allowed.clear()
+        self.commands.clear()
+        self.tick()
+        deadline = time.monotonic() + 0.25
+        for name, pub in self.pubs.items():
+            remaining = max(0.0, deadline - time.monotonic())
+            if not pub.wait_for_all_acked(Duration(seconds=remaining)):
+                self.get_logger().warning(f'{name}: final zero velocity delivery not confirmed')
+
 
 def main():
-    rclpy.init(); node=MotionGuard()
-    try:rclpy.spin(node)
-    except KeyboardInterrupt:pass
-    finally:
-        node.allowed=set();node.tick();node.destroy_node()
-        node.owner.close()
-        if rclpy.ok():rclpy.shutdown()
+    run_node(MotionGuard)

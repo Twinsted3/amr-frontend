@@ -215,6 +215,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if self.headers.get('Origin') is not None or not re.fullmatch(r'127\.0\.0\.1:[0-9]{1,5}', self.headers.get('Host', '')):
             status, result = 403, {'error': '仅接受本机控制台请求'}
         elif self.path not in ('/control', profile_path):
+            # Closing with an unread request body can turn the 409 into a TCP reset.
+            # Never parse or execute a cross-profile command.
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if 0 < size <= 2048:
+                    self.connection.settimeout(.5)
+                    self.rfile.read(size)
+            except (OSError, ValueError):
+                pass
             status, result = 409, {'error': '车端网关模式与调度模式不匹配'}
         elif self.headers.get_content_type() != 'application/json':
             status, result = 400, {'error': '无效的调试控制请求'}

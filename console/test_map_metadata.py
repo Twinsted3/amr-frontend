@@ -95,6 +95,50 @@ class MapMetadataTest(unittest.TestCase):
     def rows(self, dispatch):
         return {item['id']: item for item in dispatch.map_snapshot()['maps']}
 
+    def test_renaming_creates_a_version_without_mutating_a_draft_or_live_map(self):
+        dispatch = self.opened()
+        source = smap('base')
+        source['opaque'] = [{'keep': True}]
+        old = dispatch.add_map(source, allow_empty=True, warehouse='DEMO')['id']
+        selected = dispatch.map_snapshot()['preview_map_id']
+        for name in ('base','BASE','../copy',' ', 2, 'copy.smap', 'a' * 121):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                dispatch.rename_map(old, name, 'DEMO')
+        with self.assertRaises(ValueError):
+            dispatch.rename_map(old, 'copy', 'REMOTE')
+        with self.assertRaises(ValueError):
+            dispatch.save_map_version(old, smap('copy',2), rename_only=True)
+        copied = dispatch.rename_map(old, 'copy', 'DEMO')['id']
+        self.assertEqual(dispatch.map(copied, raw=True)['opaque'], source['opaque'])
+        self.assertEqual(dispatch.map(old, raw=True),source)
+        self.assertEqual(dispatch.map_snapshot()['preview_map_id'],selected)
+        self.assertEqual(dispatch.map_warehouse(copied),'DEMO')
+        self.assertEqual(dispatch.db.execute('SELECT source_id,version_no FROM site_map_metadata WHERE map_id=?',
+                                             (copied,)).fetchone(), (old, 2))
+        dispatch.archive_map(copied)
+        with self.assertRaises(ValueError):
+            dispatch.rename_map(copied, 'bad', 'DEMO')
+
+    def test_renaming_copies_spatial_layer_and_rejects_missing_converter(self):
+        from field.robokit_spatial import revise, decode_spatial
+        import sys
+        from unittest.mock import patch
+        with patch.object(sys,'path',[str(Path(__file__).resolve().parents[1] / 'tools'),*sys.path]):
+            from robokit_maplog_trial import model,bundle
+
+        dispatch=self.opened()
+        blob=bundle(model())
+        source=decode_spatial(blob)[0]
+        old=dispatch.add_map(source,allow_empty=True,warehouse='DEMO',spatial=blob)['id']
+        with self.assertRaises(ValueError):
+            dispatch.rename_map(old,'new3d','DEMO')
+        self.assertEqual(len(self.rows(dispatch)),1)
+        new=dispatch.rename_map(old,'new3d','DEMO',revise_spatial=revise)['id']
+        self.assertEqual(dispatch.map_archive(old),blob)
+        doc=decode_spatial(dispatch.map_archive(new))[0]
+        self.assertEqual(doc,dispatch.map(new,raw=True))
+        self.assertEqual(doc['header']['mapName'],'new3d')
+
     def test_legacy_field_chain_migrates_with_archived_versions_and_state_unchanged(self):
         legacy_store(self.path, [(1, smap('default')), (2, smap('default-新版', 2)), (3, smap('旧归档版', 3)),
                                  (4, smap('源记录缺失', 4)), (5, smap('仓库与来源不符', 5))],

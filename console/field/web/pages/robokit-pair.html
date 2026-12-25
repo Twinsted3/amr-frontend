@@ -1,0 +1,38 @@
+<link rel="stylesheet" href="/field-business.css">
+<div class="field-context">
+  <span><small>地图版本</small><strong id="pair-map">等待核对</strong></span>
+  <span><small>通道许可</small><strong id="pair-owner">待确认</strong></span>
+  <span><small>运行状态</small><strong id="pair-state" role="status">只读连接中</strong></span>
+  <a href="/" class="button">查看地图</a>
+</div>
+<div class="field-task-layout">
+  <article class="panel">
+    <div class="panel-head"><h2>通道与车辆</h2></div>
+    <svg viewBox="0 0 640 202" width="100%" height="210" aria-label="模拟车实时位置与共享通道">
+      <path d="M74 30L236 101L74 172M236 101H404M566 30L404 101L566 172" stroke="#9baec2" stroke-width="9" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      <path id="bridge" d="M236 101H404" stroke="#238877" stroke-width="9" stroke-linecap="round"/>
+      <g fill="currentColor" font-size="16" text-anchor="middle">
+        <text x="40" y="36">B</text><text x="40" y="178">A</text>
+        <text x="600" y="36">D</text><text x="600" y="178">C</text>
+        <text x="236" y="76">M</text><text x="404" y="76">N</text>
+      </g>
+      <g id="pair-icons"></g>
+    </svg>
+    <div id="pair-cars"></div>
+    <div class="panel-head"><h2>任务与路权</h2></div>
+    <div id="pair-orders"></div>
+  </article>
+  <article class="panel">
+    <div class="panel-head"><h2>新建到站任务</h2></div>
+    <form id="pair-form" class="panel-body field-form">
+      <label>任务号<input name="id" maxlength="64" required pattern="[a-zA-Z0-9][a-zA-Z0-9_.\-]*"></label>
+      <label>车辆<select name="robot"><option value="">自动分配</option><option>LAB-TCP-A</option><option>LAB-TCP-B</option></select></label>
+      <label>目标停车点<select name="target"><option>C</option><option>D</option><option>A</option><option>B</option></select></label>
+      <label>优先级<select name="priority"><option value="0">普通</option><option value="100">紧急</option><option value="-100">低</option></select></label>
+      <button id="pair-submit" class="primary" disabled>提交到站任务</button>
+      <button id="pair-demo" type="button" disabled>提交双车通行示例</button>
+      <p class="field-help">初始由 A 车去 C，B 车去 D。返程按实际站点返回。每次只放行一台，前车暂停或失联时，后车保持等待。</p>
+      <p id="pair-result" role="status"></p>
+    </form>
+  </article>
+</div>

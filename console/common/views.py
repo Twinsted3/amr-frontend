@@ -61,7 +61,7 @@ def find_page(path, mode='sim'):
     return NOT_FOUND, None
 
 
-def render_page(page, record_id=None, mode='sim', *, lightweight=False):
+def render_page(page, record_id=None, mode='sim', *, lightweight=False, robokit=False, rk_field=False, rk_config=False):
     name, active, title, subtitle = page
     pages = mode_pages(mode)
     navigation = []
@@ -75,6 +75,13 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False):
     content = web_file(mode, f'pages/{name}.html').read_text(encoding='utf-8')
     if name == 'vehicle-debug':
         content = content.replace('{vehicle_url}', f'/vehicles/{record_id}' if record_id else '/vehicles')
+    if name == 'cas-tasks':
+        # Navigation depends on the server configuration, not on the first successful status poll.
+        fleet_link = (
+            '<a id="cas-task-fleet-link" class="button" href="/tasks/fleet">到站与车队调度</a>'
+            if mode == 'field' and rk_config else ''
+        )
+        content = content.replace('<!-- RK_FLEET_LINK -->', fleet_link)
     for marker, filename in (('CONNECTION', 'fleet-connection'), ('TASK_FORM', 'task-form'),
                              ('TASK_LIST', 'task-list')):
         if f'<!-- {marker} -->' in content:
@@ -82,11 +89,19 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False):
                                       web_file(mode, f'pages/{filename}.html').read_text(encoding='utf-8'))
     shell = Template(web_file(mode, 'shell.html').read_text(encoding='utf-8'))
     script = 'vehicle-debug.js' if name == 'vehicle-debug' else pages.PAGE_SCRIPTS.get(name)
+    if rk_config and name == 'vehicles':
+        script='rk-vehicles.js'
+    if rk_config and name == 'vehicle-debug':
+        script += ' rk-debug.js'
     scripts = ''.join(f'<script src="/{asset}" defer></script>' for asset in (script or '').split())
     stylesheet = getattr(pages, 'PAGE_STYLESHEET', None)
     stylesheets = [stylesheet] if stylesheet else []
     if name in ('vehicle-debug', 'cas-tasks'):
         stylesheets.append(f'{name}.css')
+    if rk_config and name == 'vehicle-debug':
+        stylesheets.append('rk-debug.css')
+    if name == 'rk-console':
+        stylesheets.append('rk-console.css')
     if name == 'vehicles':
         stylesheets.append('cas-vehicles.css')
     if name == 'maps':
@@ -98,7 +113,7 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False):
         page=name, record_id=record_id or '', title=title, subtitle=subtitle,
         navigation=''.join(navigation), content=content,
         mode=mode, mode_suffix='（仿真）' if mode == 'sim' else '',
-        environment=('候选车端联测' if name == 'candidate-fleet' else '仿真回放' if name == 'fleet-replay' else '轻量仿真' if lightweight
+        environment=('RoboKit 现场' if rk_field else 'RoboKit 隔离模拟' if robokit else '候选车端联测' if name == 'candidate-fleet' else '仿真回放' if name == 'fleet-replay' else '轻量仿真' if lightweight
                      else '仿真调度' if mode == 'sim' else '实车调度'),
         page_scripts=scripts, page_styles=styles,
     ).encode('utf-8')

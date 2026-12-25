@@ -1,0 +1,18 @@
+{
+  "header": {"mapName": "tcp-lab-v1", "version": "1.0"},
+  "normalPosList": [{"x":0,"y":0},{"x":12,"y":7}],
+  "advancedPointList": [
+    {"instanceName":"LM7","className":"LocationMark","pos":{"x":2,"y":2},"ignoreDir":true},
+    {"instanceName":"LM8","className":"LocationMark","pos":{"x":6,"y":2},"ignoreDir":true},
+    {"instanceName":"AP13","className":"ActionPoint","pos":{"x":10,"y":2},"ignoreDir":true},
+    {"instanceName":"X1","className":"LocationMark","pos":{"x":2,"y":5},"ignoreDir":true},
+    {"instanceName":"X2","className":"LocationMark","pos":{"x":6,"y":5},"ignoreDir":true}
+  ],
+  "advancedCurveList": [
+    {"startPos":{"instanceName":"LM7"},"endPos":{"instanceName":"LM8"}},
+    {"startPos":{"instanceName":"LM8"},"endPos":{"instanceName":"AP13"}},
+    {"startPos":{"instanceName":"AP13"},"endPos":{"instanceName":"LM8"}},
+    {"startPos":{"instanceName":"LM8"},"endPos":{"instanceName":"LM7"}},
+    {"startPos":{"instanceName":"X1"},"endPos":{"instanceName":"X2"}}
+  ]
+}

@@ -72,7 +72,8 @@ def _chain(body):
         raise FieldError('任务链 JSON 必须是包含 1 至 100 项的数组', 400)
     steps = []
     for number, step in enumerate(raw, start=1):
-        allowed = {'source_id', 'id', 'operation', 'fork_mid_height', 'method', 'maxSpeed'}
+        allowed = {'source_id', 'id', 'operation', 'fork_mid_height', 'method', 'maxSpeed',
+                   'start_height', 'end_height', 'fork_dist'}
         if not isinstance(step, dict) or step.keys() - allowed:
             raise FieldError(f'子任务 {number} 必须为对象且只使用支持的字段', 400)
         entry = {key: _text(step.get(key), f'子任务 {number} 的 {key}', 120, required=True)
@@ -80,11 +81,17 @@ def _chain(body):
         for key in ('operation', 'method'):
             if key in step:
                 entry[key] = _text(step[key], f'子任务 {number} 的 {key}', 48, required=True)
-        if 'fork_mid_height' in step:
-            height = _height(step['fork_mid_height'])
-            if height is None:
-                raise FieldError(f'子任务 {number} 的货叉高度不能为空', 400)
-            entry['fork_mid_height'] = height
+        for field in ('start_height','fork_mid_height','end_height'):
+            if field in step:
+                height = _height(step[field])
+                if height is None:
+                    raise FieldError(f'子任务 {number} 的货叉高度不能为空', 400)
+                entry[field] = height
+        if 'fork_dist' in step:
+            distance=step['fork_dist']
+            if type(distance) not in (int,float) or not 0<=distance<=.3:
+                raise FieldError(f'子任务 {number} 前移目标必须在 0–0.30 m',400)
+            entry['fork_dist']=distance
         if 'maxSpeed' in step:
             speed = step['maxSpeed']
             if type(speed) not in (int, float) or not (0 < speed < math.inf):
@@ -116,7 +123,7 @@ class TaskRecords:
 
     def _spec(self, body):
         allowed = {'taskName', 'taskType', 'pry', 'desc', 'map_id', 'startPos', 'endPos',
-                   'waypoint', 'endPoint', 'isCycle', 'runHeight', 'revision'}
+                   'waypoint', 'endPoint', 'isCycle', 'runHeight', 'revision', 'robot'}
         if body.keys() - allowed:
             raise FieldError('草稿包含未知字段', 400)
         name = _text(body.get('taskName'), '任务名称', 100, required=True)
@@ -129,6 +136,7 @@ class TaskRecords:
         if not isinstance(waypoints, list) or len(waypoints) > 32:
             raise FieldError('必经点需为数组，最多 32 个', 400)
         waypoints = [_text(stop, '必经点', 120, required=True) for stop in waypoints]
+        robot = _text(body.get('robot'), '指定车辆', 64)
         parking = _text(body.get('endPoint'), '停靠点', 120) or None
         height = _height(body.get('runHeight'))
         cycle = body.get('isCycle', False)
@@ -150,7 +158,7 @@ class TaskRecords:
             missing = next((stop for stop in stops if stop not in known), None)
             if missing:
                 raise FieldError(f'站点 {missing} 不在所选地图版本中', 400)
-        return {'taskName': name, 'taskType': kind, 'pry': priority, 'desc': note, 'map_id': map_id,
+        return {**({'robot': robot} if robot else {}), 'taskName': name, 'taskType': kind, 'pry': priority, 'desc': note, 'map_id': map_id,
                 'startPos': source, 'endPos': target, 'waypoint': waypoints, 'endPoint': parking,
                 'isCycle': cycle, 'runHeight': height}
 
@@ -164,12 +172,19 @@ class TaskRecords:
         with self.lock:
             return self._get(task_id, kind)
 
-    def create(self, body, *, kind='path'):
+    def create(self, body, *, kind='path', request_key=None):
         table = _table(kind)
         with self.lock, self.db:
             spec = self._spec(body) if kind == 'path' else _chain(body)
             created = now()
-            record = {**spec, 'id': str(uuid.uuid4()), 'revision': 1, 'state': 'draft',
+            if request_key:
+                prior = self.db.execute(f'SELECT body FROM {table} WHERE id=?', (request_key,)).fetchone()
+                if prior:
+                    saved = json.loads(prior[0])
+                    if saved['state']!='draft' or saved['revision']!=1 or not all(saved.get(k)==v for k,v in spec.items()) or saved.get('robot')!=spec.get('robot'):
+                        raise FieldError('原提交已保存，内容发生变化，请刷新后按原编号核对')
+                    return saved
+            record = {**spec, 'id': request_key or str(uuid.uuid4()), 'revision': 1, 'state': 'draft',
                       'created_at': created, 'updated_at': created}
             local_date = datetime.fromisoformat(created).astimezone().date().isoformat()
             self.db.execute(f'INSERT INTO {table} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -188,6 +203,8 @@ class TaskRecords:
             if archive and body.keys() != {'revision'}:
                 raise FieldError('归档请求只接受草稿版本', 400)
             spec = {} if archive else (self._spec(body) if kind == 'path' else _chain(body))
+            if kind=='path' and not archive and 'robot' not in spec:
+                previous.pop('robot', None)
             record = {**previous, **spec, 'revision': previous['revision'] + 1, 'updated_at': now(),
                       'state': 'archived' if archive else 'draft'}
             self.db.execute(f'''UPDATE {table} SET revision=?, state=?, task_name=?, task_type=?,
