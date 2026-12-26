@@ -1,5 +1,6 @@
 """Workcell side effects, including station-to-station forwarding with an observed RFID."""
 import time
+from field.robokit_deployment import workshop_enabled
 from field.robokit_evidence import require, load_matches
 from field.robokit_docks import ProfiledDocks, dock_step
 from field.site_operations import finite
@@ -187,7 +188,7 @@ class CargoOperations(ProfiledDocks):
 
     def failed_empty_approach(self, j, states):
         """Narrow recovery for a real failure on a first, operation-free pickup approach."""
-        if j['kind'] != 'transport' or not self.lab or not self.cfg.get('zoning', {}).get('initial_stock'):
+        if j['kind'] != 'transport' or not workshop_enabled(self) or not self.cfg.get('zoning', {}).get('initial_stock'):
             return False
         ready = j.get('dock_order', {})
         steps = j.get('dock_steps', ())

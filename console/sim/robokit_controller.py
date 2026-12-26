@@ -33,14 +33,20 @@ else:
 
 
 if __package__ == 'console.sim':
-    from ..vehicle_orders import ADDITIONAL, FEATURE, RECEIPT, SUBMISSION, VehicleOrders
+    from ..vehicle_orders import ADDITIONAL, FEATURE, QUEUE, RECEIPT, SUBMISSION, VehicleOrders
 else:
     if not __package__:
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from vehicle_orders import ADDITIONAL, FEATURE, RECEIPT, SUBMISSION, VehicleOrders
+    from vehicle_orders import ADDITIONAL, FEATURE, QUEUE, RECEIPT, SUBMISSION, VehicleOrders
 
 
-def scan_map():
+def scan_map(workshop=False):
+    if workshop:
+        if __package__:
+            from .robokit_survey import survey_scan
+        else:
+            from robokit_survey import survey_scan
+        return survey_scan()
     points = [{'x': i / 10, 'y': y} for i in range(-20, 201) for y in (-3, 12)]
     points += [{'x': x, 'y': i / 10} for i in range(-30, 121) for x in (-2, 20)]
     return {'header': {'mapName': 'scan_01', 'version': '1.0.6', 'resolution': 0.05}, 'normalPosList': points}
@@ -547,7 +553,7 @@ class Controller(Motion, Vehicle):
                 return None
             monitor = self.equipment.observer
             target = monitor.target(op, data) if monitor else ''
-            if op == 6900 and isinstance(data, dict) and (SUBMISSION in data or RECEIPT in data or ADDITIONAL in data):
+            if op == 6900 and isinstance(data, dict) and (SUBMISSION in data or RECEIPT in data or ADDITIONAL in data or QUEUE in data):
                 # Only the on-board business application consumes this namespace.
                 # Device writes and manual IO keep their normal stopped-only checks.
                 if not (self.business and self.state_file and channel == 19210 and self.owner
@@ -581,6 +587,7 @@ class Controller(Motion, Vehicle):
                 result = dict(result)
                 result.pop(RECEIPT, None)
                 result.pop(ADDITIONAL, None)
+                result[QUEUE] = self.business.inventory(self.identity['vehicle_id'])
             if op == 1900 and self.business and isinstance(result, dict) and self.business.current:
                 result[RECEIPT] = self.business.status()
                 if self.business.others:
@@ -639,6 +646,10 @@ class Controller(Motion, Vehicle):
                 if op in (4350, 4351, 4352) and 'lost-obstacle' in self.faults:
                     self.faults.discard('lost-obstacle')
                     self.trace_motion('obstacle-reply-lost')
+                    return None
+                if op == 2002 and 'lost-location' in self.faults:
+                    self.faults.discard('lost-location')
+                    self.trace_motion('location-reply-lost')
                     return None
                 if op == 6100 and 'lost-scan' in self.faults:
                     self.faults.discard('lost-scan')
@@ -731,7 +742,7 @@ class Controller(Motion, Vehicle):
                 result = self.status()[1025]
                 if data.get('return_resultmap'):
                     result['resultmap'] = (
-                        json.dumps(scan_map()) if self.build_at and time.monotonic() >= self.build_at else ''
+                        json.dumps(scan_map(getattr(self, "survey_fixture", False))) if self.build_at and time.monotonic() >= self.build_at else ''
                     )
                 return result
             if channel == 19207 and op == 4011:
@@ -914,11 +925,15 @@ def scan_png(peer):
             return None
         progress = min(1.0, 0.12 + (time.monotonic() - peer.scan_start) / 12)
         x, y = peer.x, peer.y
+    workshop = getattr(peer, 'survey_fixture', False)
     w, h = 560, 360
     rows = [bytearray([18]) * w for _ in range(h)]
 
     def plot(x, y, color, size):
-        col, line = int((x + 3) * 22), int((13 - y) * 21)
+        if workshop:
+            col, line = int((x + 110) * 1.7), int((95 - y) * 1.7)
+        else:
+            col, line = int((x + 3) * 22), int((13 - y) * 21)
         for r in range(max(0, line - size), min(h, line + size + 1)):
             for c in range(max(0, col - size), min(w, col + size + 1)):
                 rows[r][c] = color
@@ -926,7 +941,7 @@ def scan_png(peer):
     for i in range(0, w, 22):
         for r in range(0, h, 4):
             rows[r][i] = 46
-    pts = scan_map()['normalPosList']
+    pts = scan_map(workshop)['normalPosList']
     for p in pts[: int(len(pts) * progress)]:
         plot(p['x'], p['y'], 216, 1)
     plot(x, y, 255, 4)
@@ -1047,6 +1062,7 @@ if __name__ == '__main__':
             'no-pallet',
             'no-recognition',
             'lost-scan',
+            'lost-location',
             'miss-obstacle',
             'lost-obstacle',
             'shift-obstacle',
@@ -1100,6 +1116,7 @@ if __name__ == '__main__':
     parser.add_argument('--ready-file', help='监听全部建立后，在新文件内写入进程号')
     parser.add_argument('--exit-on-stdin-close', action='store_true', help='随本次隔离部署的父进程管道关闭而退出')
     parser.add_argument('--forget-history', action='store_true', help='重启时清空任务记录，保留地图、位置和货态')
+    parser.add_argument('--survey-fixture', action='store_true', help='返回带仿真标记的车间扫描点云')
     parser.add_argument('--kinematic', action='store_true', help='采用限速、加减速及参考叉高速度')
     parser.add_argument('--without-recognition', action='store_true', help='模拟未安装托盘识别功能的控制器')
     parser.add_argument('--reach-limit', type=float, help='仿真前移轴行程（米），默认未安装')
@@ -1218,6 +1235,7 @@ if __name__ == '__main__':
             )
             peer.track_log.write(struct.pack('<4sI', b'RKT1', number))
         peer.kinematic = args.kinematic
+        peer.survey_fixture = args.survey_fixture
         peer.navigation_error = navigation.get(peer.identity['vehicle_id'], 0.0)
         peer.alignment_error = alignment.get(peer.identity['vehicle_id'], 0.0)
         peer.pallet_recognition = not args.without_recognition

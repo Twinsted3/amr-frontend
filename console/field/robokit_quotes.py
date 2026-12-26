@@ -6,11 +6,19 @@ from heapq import heappop, heappush
 
 from dispatch_core.finish_time import assign_finish
 from dispatch_core.travel_time import duration
+from field.robokit_deployment import soc_limits, workshop_enabled
 from field.robokit_cargo import selected_vehicle
 from field.robokit_policy import business_rank
 
 
 class FinishQuotes:
+    def finish_quotes_enabled(self):
+        # A reviewed fleet prices a whole assignment even when the device has
+        # no waiting queue. This cannot grant an append or a motion permit.
+        return self.policy['mode'] in ('balanced', 'adaptive') and (
+            getattr(self, 'scope', None) == 'workshop' or self.cfg.get('append_routes', False)
+        )
+
     def distance_table(self, target):
         roads = self.roads()
         if getattr(self, 'quote_graph', None) is not roads:
@@ -78,7 +86,7 @@ class FinishQuotes:
         # turn-aware cost is less than the other truck's avoided delay.
         a, b, d = route
         detour = self.projected(name, j, a, d)
-        if idle[name]['battery_level'] < 0.2 + detour[2]:
+        if idle[name]['battery_level'] < soc_limits(self).work_reserve + detour[2]:
             return
         baseline = self.projected(name, j, legs, distance)
 
@@ -114,7 +122,7 @@ class FinishQuotes:
         self.departures(pending, idle)
         self.batch_choice = {}
         self.shortlist = {}
-        if not self.cfg.get('append_routes') or self.policy['mode'] not in ('balanced', 'adaptive'):
+        if not self.finish_quotes_enabled():
             return
         now = time.time()
         groups = defaultdict(dict)
@@ -166,8 +174,8 @@ class FinishQuotes:
                 ):
                     continue
                 profile = self.performance[n]
-                energy = p['battery_level'] - 0.0005 * quotes[station]
-                if energy < 0.2:
+                energy = p['battery_level'] - max(0.0005, profile.get('empty_soc_per_m', 0.0005)) * quotes[station]
+                if energy < soc_limits(self).work_reserve:
                     continue
                 base = quotes[station] / profile['empty_speed_mps'] + rest
                 price = (
@@ -312,7 +320,7 @@ class FinishQuotes:
         Earlier congestion estimates never become service time on a later bid.
         """
         if (
-            not self.lab
+            not workshop_enabled(self)
             or not self.cfg.get('zoning')
             or job['kind'] != 'transport'
             or not job.get('dock_heights')
@@ -450,7 +458,7 @@ class FinishQuotes:
         any truck's reservation. Limit the alternatives to already released cargo.
         """
         if not (
-            self.lab
+            workshop_enabled(self)
             and self.cfg.get('zoning')
             and self.policy['mode'] == 'adaptive'
             and job.get('stock_after')

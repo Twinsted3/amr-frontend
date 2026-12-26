@@ -16,6 +16,7 @@ FEATURE = 'business-order.v1'
 SUBMISSION = 'business_order_v1'
 RECEIPT = 'business_receipt_v1'
 ADDITIONAL = 'other_business_receipts_v1'
+QUEUE = 'business_queue_v1'
 DEPTH = 3
 POWER_CONDITIONS = ('charge', 'previous_charge')
 
@@ -78,6 +79,10 @@ class VehicleOrders:
     @staticmethod
     def receipt(row):
         return deepcopy({k: row[k] for k in ('order', 'task_id', 'state', 'sequence', 'stored_ns')})
+
+    def inventory(self, vehicle):
+        """Explicitly attest even an empty queue; a missing relay field proves nothing."""
+        return dict(vehicle=vehicle, waiting=[row['task_id'] for row in self.waiting()])
 
     def status(self):
         return self.receipt(self.current) if self.current else None

@@ -9,11 +9,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from field.robokit_onboard import OnboardOrders, capable, checked_receipt
+from field.robokit_onboard import OnboardOrders, capable, checked_receipt, check_waiting_inventory
 from field.robokit_tcp import Rejected
 from sim.robokit_controller import Controller
 from test_robokit_wire import WireRig
-from vehicle_orders import FEATURE, RECEIPT, SUBMISSION, VehicleOrders
+from vehicle_orders import FEATURE, QUEUE, RECEIPT, SUBMISSION, VehicleOrders
 
 
 def setup_vehicle(peer, directory):
@@ -60,6 +60,33 @@ class WaitingWireTests(WireRig):
         clone.zone, clone.business = 'B', VehicleOrders()
         clone.restore(self.tmp, False)
         return clone
+
+    def test_commissioning_requires_explicit_empty_or_known_waiting_queue(self):
+        response = self.send(1900)
+        check_waiting_inventory(response, 'V1', [])
+        self.assertRaises(ValueError, check_waiting_inventory, {}, 'V1', [])
+        self.assertRaises(ValueError, check_waiting_inventory, response, 'V2', [])
+        self.lock()
+        with self.assertRaises(Rejected):
+            self.send(6900, {QUEUE: dict(vehicle='V1',waiting=[])})
+        self.submit()
+        data = self.send(1900)
+        receipt = data[RECEIPT]
+        self.assertEqual(data[QUEUE]['waiting'], [receipt['task_id']])
+        self.assertRaises(ValueError, check_waiting_inventory, data, 'V1', [])
+        job = dict(id=self.order['job'], onboard=dict(order=self.order, receipt=receipt))
+        check_waiting_inventory(data, 'V1', [job])
+        after = self.restart()
+        self.assertEqual(after.business.inventory('V1'), data[QUEUE])
+        for forged in [[], [receipt['task_id']]*2, ['unknown']]:
+            bad = deepcopy(data)
+            bad[QUEUE]['waiting'] = forged
+            self.assertRaises(ValueError, check_waiting_inventory, bad, 'V1', [job])
+        bad = deepcopy(data)
+        bad[RECEIPT]['stored_ns'] += 1
+        self.assertRaises(ValueError, check_waiting_inventory, bad, 'V1', [job])
+        del data[RECEIPT]
+        self.assertRaises(ValueError, check_waiting_inventory, data, 'V1', [job])
 
     def test_owner_map_color_energy_and_identity(self):
         with self.assertRaises(Rejected):

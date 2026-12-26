@@ -9,7 +9,9 @@ from pathlib import Path
 from robokit_scenarios import Plan
 from robokit_trial import ROOT
 
-SOURCE = ROOT.parent / '文档备份/20261223-车间研发接续/路线核对/source.json'
+SOURCE = ROOT / 'site-input' / 'source.json'
+if not SOURCE.is_file():
+    SOURCE = ROOT / 'runtime' / 'coil-1223' / 'source.json'
 COLORS = {'B': 40, 'Y': 30, 'G': 30}
 INK = {'B': '#217ac9', 'Y': '#bf8300', 'G': '#00896e'}
 

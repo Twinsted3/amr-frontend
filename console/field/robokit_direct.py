@@ -2,6 +2,7 @@
 from collections import Counter
 import time
 import uuid
+from field.robokit_deployment import soc_limits
 from field.robokit_cargo import selected_vehicle, require_dropoff
 from field.robokit_policy import business_rank
 from field.robokit_site import idle_queue, now
@@ -108,7 +109,7 @@ class DirectDispatch:
                 if not self.workshop_match(name, candidate['goals'][-1]):
                     continue
                 metrics = self.projected(name, candidate, legs, distance)
-                if sample['battery_level'] < 0.20 + metrics[2] or self.blocking(name, mask, areas):
+                if sample['battery_level'] < soc_limits(self).work_reserve + metrics[2] or self.blocking(name, mask, areas):
                     excluded['电量或通道不满足直接接续'] += 1
                     continue
                 proposal = self.bid(candidate, name, distance, metrics, sample['battery_level'], False)

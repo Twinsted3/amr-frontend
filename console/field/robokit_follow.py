@@ -1,6 +1,7 @@
 """Release only certified traversed prefixes and advance ordinary waiting lines."""
 import math
 import time
+from field.robokit_deployment import soc_limits, workshop_enabled
 from field.robokit_evidence import measured_position, require, load_matches
 from field.robokit_policy import business_rank
 from field.robokit_orders import EMPTY
@@ -18,7 +19,7 @@ class Following:
         case = getattr(self, 'cases', {}).get(token, {})
         name = j.get('vehicle')
         if (
-            not self.lab
+            not workshop_enabled(self)
             or not token
             or not name
             or j.get('kind') != 'move'
@@ -107,7 +108,7 @@ class Following:
             # push and a second complete pair of 1110 reads on that grant.
             case = getattr(self, 'cases', {}).get(j.get('yield_order'), {})
             if (
-                self.lab and self.cfg.get('zoning') and case.get('kind') == 'idle_release'
+                workshop_enabled(self) and self.cfg.get('zoning') and case.get('kind') == 'idle_release'
                 and 2 in states and states.index(2) - 1 > j.get('rearmost', {}).get('count', 0)
                 and p.get('create_on') and load_matches(p.get('fork'))
             ):
@@ -246,7 +247,7 @@ class Following:
         reaching the bay. It still needs the aisle to return later. Stopped
         users keep their arbitration order. Moving users keep their grant.
         """
-        if not self.lab or not self.cfg.get('zoning') or not queue:
+        if not workshop_enabled(self) or not self.cfg.get('zoning') or not queue:
             return {}
         bays = set(self.cfg.get('yield_stations', ()))
         earlier, before = {}, {}
@@ -312,7 +313,7 @@ class Following:
         """Reconsider a blocked stall exit when the bay's previous user has a disjoint way home."""
         target = job['spec']['target']
         if (
-            not self.lab
+            not workshop_enabled(self)
             or not self.cfg.get('zoning')
             or not self.cfg.get('reroute', True)
             or job['kind'] != 'move'
@@ -361,7 +362,7 @@ class Following:
         soc = leader.get('selection', {}).get('chosen', {}).get('predicted_soc')
         if (
             not soc
-            or soc < 0.2 + max(0.0005, self.performance[owner].get('empty_soc_per_m', 0.0005)) * distance
+            or soc < soc_limits(self).work_reserve + max(0.0005, self.performance[owner].get('empty_soc_per_m', 0.0005)) * distance
             or self.blocking(owner, claim, pending)
             or not all(self.workshop_match(owner, b) for a, b in route[0])
         ):
@@ -396,7 +397,7 @@ class Following:
         """
         name, gate, target = job['vehicle'], job['gate'], job['spec']['target']
         if (
-            not self.lab
+            not workshop_enabled(self)
             or job['kind'] not in ('move', 'return')
             or not risk
             or job.get('windows')
@@ -472,7 +473,7 @@ class Following:
         if (
             self.blocking(owner, road, after)
             or idle[owner]['battery_level']
-            < 0.2 + max(0.0005, self.performance[owner].get('empty_soc_per_m', 0.0005)) * meters
+            < soc_limits(self).work_reserve + max(0.0005, self.performance[owner].get('empty_soc_per_m', 0.0005)) * meters
         ):
             return
         after[owner] = roads.stop_cells(home)
@@ -503,7 +504,7 @@ class Following:
         except ValueError:
             return
         soc = j.get('selection', {}).get('chosen', {}).get('predicted_soc', 0.0)
-        if soc >= 0.2 + meters * max(0.0005, self.performance[name].get('empty_soc_per_m', 0.0005)):
+        if soc >= soc_limits(self).work_reserve + meters * max(0.0005, self.performance[name].get('empty_soc_per_m', 0.0005)):
             return mask
 
     def inbound_bay_leg(self, j):
@@ -534,7 +535,7 @@ class Following:
         follower and a free route all the way home. A forecast never
         replaces a road grant or makes an occupied cell free.
         """
-        if not queue or not self.lab or not self.cfg.get('zoning'):
+        if not queue or not workshop_enabled(self) or not self.cfg.get('zoning'):
             return {}
         due = {row['spec']['target'] for row in queue if row.get('kind') in EMPTY}
         due.intersection_update(self.cfg.get('yield_stations', ()))
@@ -592,7 +593,7 @@ class Following:
                 return name
 
     def contested_bays(self, queue):
-        if not self.lab or not self.cfg.get('zoning'):
+        if not workshop_enabled(self) or not self.cfg.get('zoning'):
             return set()
         first, due = set(), set()
         for j in queue:
@@ -611,7 +612,7 @@ class Following:
         continuations from the two proposed stops, without changing either
         current claim. Never require another truck to follow a forecast.
         """
-        if not self.lab or not self.cfg.get('zoning') or not tail:
+        if not workshop_enabled(self) or not self.cfg.get('zoning') or not tail:
             return False
         roads = self.roads()
         for name in blockers:

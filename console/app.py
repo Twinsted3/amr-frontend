@@ -195,9 +195,10 @@ class Handler(BaseHTTPRequestHandler):
                             state['vehicles'] = field.vehicles()
                             state['rk'] = True
                             state['rk_roster'] = field.roster_view()
+                            state['rk_deployment'] = field.deployment_view()
                             state['rk_writable'] = field.writable and not field.error
                             state['rk_add'] = bool(state['rk_writable'] and not field.mid and not field.pending and
-                                                   (field.lab or not field.motion))
+                                                   not field.scope and (field.lab or not field.motion))
                     if getattr(self.server, 'robokit_lab', False):
                         state['vehicles'] = field.vehicles()
                         state['robokit_lab'] = True
@@ -342,8 +343,8 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError('车辆未登记')
             except ValueError:
                 page, record_id = NOT_FOUND, None
-            self.reply(render_page(page, record_id, self.server.mode, rk_config=configured, rk_field=getattr(self.server,'rk',False) and not field.lab,
-                                   robokit=getattr(self.server, 'robokit_lab', False) or (getattr(self.server,'rk',False) and field.lab),
+            self.reply(render_page(page, record_id, self.server.mode, rk_config=configured, rk_field=getattr(self.server,'rk',False) and not field.simulated,
+                                   robokit=getattr(self.server, 'robokit_lab', False) or (getattr(self.server,'rk',False) and field.simulated),
                                    lightweight=getattr(self.server.fleet, 'lightweight', False)),
                        404 if page == NOT_FOUND else 200, 'text/html; charset=utf-8')
         except FieldError as error:
@@ -446,6 +447,12 @@ class Handler(BaseHTTPRequestHandler):
                             if match[1]=='chain':
                                 rk.persist(**{'chain_'+item['id']:[item['revision'],rk.mid]})
                         self.reply(item)
+                        return
+                    if path == '/api/field/reviewed-maps':
+                        self.reply(rk.reload_maps(body))
+                        return
+                    if path == '/api/field/startup':
+                        self.reply(rk.startup(body))
                         return
                     if path == '/api/field/roster':
                         self.reply(rk.manage(body))
@@ -648,6 +655,7 @@ def main():
     parser.add_argument('--candidate-fleet', type=Path, help='正式调度服务，使用独立本机 ROS 2 候选车端配置')
     parser.add_argument('--field-site-config', type=Path, help='现场单车适配器部署配置 JSON 文件')
     parser.add_argument('--robokit-config', type=Path, help='部署配置，默认只读')
+    parser.add_argument('--robokit-acceptance', type=Path, help='单车建图或分色车队的本地核准单，不授予写权限')
     parser.add_argument('--exit-on-stdin-close', action='store_true', help='仅隔离回环，随父进程管道关闭而退出')
     parser.add_argument('--enable-robokit', action='store_true', help='同时要求配置授权')
     parser.add_argument('--robokit-lab', type=int, metavar='BASE', help='本机 TCP 模拟车状态端口，默认只读')
@@ -683,11 +691,11 @@ def main():
             parser.error('RoboKit 需单独部署')
         from field.robokit_site import configuration
         try:
-            rk = configuration(args.robokit_config)
-        except (ValueError,OSError) as exc:
+            rk = configuration(args.robokit_config, args.robokit_acceptance)
+        except (ValueError, OSError, IndexError, TypeError, KeyError, OverflowError, AttributeError) as exc:
             parser.error(str(exc))
         args.field_warehouse = rk['warehouse']
-    elif args.enable_robokit:
+    elif args.enable_robokit or args.robokit_acceptance:
         parser.error('请提供 --robokit-config')
     if args.exit_on_stdin_close and (not rk or rk['mode']!='loopback' or not sys.stdin or sys.stdin.isatty()):
         parser.error('仅限已配置的回环控制器及父进程管道')

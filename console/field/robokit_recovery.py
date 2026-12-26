@@ -2,6 +2,7 @@
 import json
 import time
 
+from field.robokit_deployment import soc_limits
 from field.robokit_evidence import require, statuses, load_matches, stationary, matching_position
 from field.robokit_forks import verify_stopped, verify_reach
 from field.robokit_tcp import Rejected
@@ -167,7 +168,7 @@ class Recovery(PreviousCargo):
                 and finite(j.get('rise_soc'))
                 and finite(j.get('charged_soc'))
                 and j['initial_soc'] < j['rise_soc'] <= j['charged_soc'] <= 1
-                and j['charged_soc'] >= 0.9,
+                and j['charged_soc'] >= soc_limits(self).target,
                 '缺少原充电增量或达标凭证',
             )
 

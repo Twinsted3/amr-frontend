@@ -6,6 +6,7 @@ a departure from a dropoff until the other car has cleared that return.
 import time
 import uuid
 
+from field.robokit_deployment import workshop_enabled
 from field.robokit_cargo import tag_matches
 from field.robokit_evidence import (
     check_permits,
@@ -120,7 +121,7 @@ class BayInterlock:
 
     def pair_candidate(self, j, jobs, areas, blockers, claim):
         if (
-            not self.lab
+            not workshop_enabled(self)
             or not self.cfg.get('zoning')
             or self.controls['zones']
             or self.barrier_cells
