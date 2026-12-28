@@ -1,6 +1,7 @@
 """Fail-closed workshop access control. The trusted roster is independent of uploaded SMAP metadata."""
 import json
 
+from field.robokit_deployment import workshop_enabled
 from field.robokit_evidence import require
 
 
@@ -135,7 +136,7 @@ class WorkshopAccess:
         src, dst, tag = moves[0]
         turn = steps[-2]['goal']
         if not (
-            self.lab
+            workshop_enabled(self)
             and self.mid == job['map_id'] == held.get('map_id')
             and held.get('state') == 'at_station'
             and held.get('holder') == dst == steps[-3]['goal'] == steps[-2]['dock']
@@ -434,7 +435,7 @@ class WorkshopAccess:
         """
         parents = job.get('stock_after', ())
         if (
-            not self.lab
+            not workshop_enabled(self)
             or not self.cfg.get('zoning', {}).get('initial_stock')
             or len(parents) != 1
             or len(job.get('stock_moves', ())) != 1
@@ -569,7 +570,7 @@ class WorkshopAccess:
         src, dst, tag = stage['source'], stage['target'], stage['tag']
         if (
             not parent
-            or not self.lab
+            or not workshop_enabled(self)
             or not self.cfg.get('zoning', {}).get('initial_stock')
             or not tag
             or job.get('stock_after') != [identity]
@@ -620,7 +621,7 @@ class WorkshopAccess:
         if not stage:
             return
         require(
-            self.lab
+            workshop_enabled(self)
             and self.cfg.get('zoning', {}).get('initial_stock')
             and job['kind'] == 'transport'
             and job.get('approach_stop')
@@ -697,7 +698,7 @@ class WorkshopAccess:
         active = {j['id'] for j in jobs}
         needed = {k for j in waiting for k in j.get('stock_after', ())}
         released = {}
-        if needed and self.cfg.get('zoning') and self.lab:
+        if needed and self.cfg.get('zoning') and workshop_enabled(self):
             for prior in jobs:
                 if prior['id'] in needed and prior['state'] == 'executing':
                     proof = self.released_pallet(prior)
@@ -968,7 +969,7 @@ class WorkshopAccess:
 
             if node not in WORK_APPROACH:
                 require(
-                    self.lab
+                    workshop_enabled(self)
                     and node in self.cfg.get('holding_stations', ())
                     and self.workshop_role(node) == 'stop'
                     and (j.get('rotation_id') or self.roads().stall_exit(j['legs'][0])),

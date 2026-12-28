@@ -370,6 +370,7 @@ class Trial:
             'field',
             '--robokit-config',
             self.config,
+            *(['--robokit-acceptance', self.acceptance] if getattr(self, 'acceptance', None) else []),
             '--enable-robokit',
             '--port',
             self.http,

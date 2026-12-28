@@ -9,10 +9,11 @@ import re
 import time
 import uuid
 
+from field.robokit_deployment import soc_limits, workshop_enabled
 from field.robokit_evidence import require
 from field.robokit_site import now
 from field.robokit_tcp import Rejected
-from vehicle_orders import ADDITIONAL, DEPTH, FEATURE, POWER_CONDITIONS, RECEIPT, SUBMISSION
+from vehicle_orders import ADDITIONAL, DEPTH, FEATURE, POWER_CONDITIONS, QUEUE, RECEIPT, SUBMISSION
 
 
 def capable(info):
@@ -44,6 +45,34 @@ def checked_receipt(data, ticket, state='waiting'):
     return result
 
 
+def check_waiting_inventory(data, name, jobs):
+    """Refuse to control a controller with a waiting order missing from our durable ledger."""
+    proof = data.get(QUEUE) if isinstance(data, dict) else None
+    require(isinstance(proof, dict) and proof.get('vehicle') == name and set(proof) == {'vehicle', 'waiting'},
+            '缺少本车明确的业务队列清单，不能推断为空')
+    ids = proof['waiting']
+    require(isinstance(ids, list) and len(ids) <= DEPTH
+            and all(isinstance(x, str) and re.fullmatch('q[0-9a-f]{31}', x) for x in ids)
+            and len(ids) == len(set(ids)), '车端业务清单缺失、重复或越界')
+    others = data.get(ADDITIONAL, [])
+    require(isinstance(others, list) and len(others) <= DEPTH*2
+            and (not others or RECEIPT in data), '车端附加受理记录不完整')
+    records = ([data[RECEIPT]] if RECEIPT in data else []) + others
+    require(all(isinstance(r, dict) and isinstance(r.get('task_id'), str)
+                and isinstance(r.get('order'), dict) and r['order'].get('vehicle') == name
+                and r.get('state') in ('waiting', 'released', 'withdrawn') for r in records)
+            and len({r['task_id'] for r in records}) == len(records)
+            and set(ids) == {r['task_id'] for r in records if r['state'] == 'waiting'},
+            '车端待执行清单与受理记录不一致')
+    by_id = {j['id']: j for j in jobs}
+    for row in records:
+        if row['state'] == 'waiting':
+            key = row['order'].get('job')
+            ticket = by_id.get(key, {}).get('onboard') if isinstance(key, str) else None
+            require(ticket, '车端存在当前运行库未登记的待执行订单，请先核对原库与车端受理号')
+            checked_receipt(data, ticket)
+
+
 def pending_ticket(j):
     ticket = j.get('onboard')
     return ticket if ticket and not ticket.get('grant') else None
@@ -51,7 +80,7 @@ def pending_ticket(j):
 
 class OnboardOrders:
     def check_business_channel(self, u):
-        require(self.lab and self.cfg.get('business_orders') and self.cfg.get('zoning'),
+        require(workshop_enabled(self) and self.cfg.get('business_orders') and self.cfg.get('zoning'),
                 '当前部署未核准车端业务队列')
         self.verify_active(u)
         p = u.observe()
@@ -118,7 +147,8 @@ class OnboardOrders:
         if not legs or not legs[0]:
             return
         candidate = dict(bound, **plan) if plan else bound
-        minimum = 0.20 + self.projected(name, candidate, legs, distance)[2]
+        floor = soc_limits(self).work_reserve
+        minimum = floor + self.projected(name, candidate, legs, distance)[2]
         if minimum > 1 or condition == 'delivery' and legs[0][-1][1] != j['spec']['pickup']:
             return
         spec = j['spec']
@@ -127,11 +157,12 @@ class OnboardOrders:
         level = observed['battery_level']
         if not head and (level >= minimum or observed.get('current_station') != origin):
             return
-        remaining = max(0, head.get('reserve_soc', 0.2) - 0.2) if head else 0
+        remaining = max(0, head.get('reserve_soc', floor) - floor) if head else 0
         if condition not in POWER_CONDITIONS and level < minimum + remaining:
             if condition == 'previous' and spec.get('robot') == name:
                 return self.business_offer(j, head, 'previous_charge')
             return
+        # A stricter site target does not raise the v1 waiting-order ceiling.
         if condition in POWER_CONDITIONS and (spec.get('robot') != name or minimum > .90):
             return
         order = dict(
@@ -244,14 +275,15 @@ class OnboardOrders:
         if not legs or not legs[0] or legs[0][-1][1] != spec['target']:
             return
         cost = self.projected(name, dict(j, **plan) if plan else j, legs, distance)[2]
-        required = prior['required'] + cost
+        # The independent v1 controller subtracts its own 20% floor only once.
+        required = prior['required'] + cost + (soc_limits(self).work_reserve - 0.20)
         level = self.units[name].observe()['battery_level']
         if level < required:
             return
         order = dict(job=j['id'], request=uuid.uuid4().hex, vehicle=name, map=first['map'], map_id=self.mid,
                      kind=j['kind'], priority=j['priority'], pickup=None, target=spec['target'], exit=None,
                      tag=None, predecessor=tail['id'], anchor=prior['receipt']['task_id'], condition='previous',
-                     origin=origin, first_goal=spec['target'], soc=.20+cost, pinned=True)
+                     origin=origin, first_goal=spec['target'], soc=soc_limits(self).work_reserve+cost, pinned=True)
         return dict(order=order, predecessor_grant=None, queued_after=first['request'],
                     chain_index=prior.get('chain_index', 0) + 1, prior_observed_ns=prior['received_ns'],
                     level=level, required=required)
@@ -393,7 +425,7 @@ class OnboardOrders:
                 self.waiting[j['id']] = '等待原车核对 ' + str(exc)
 
     def deliver_waiting(self, pending, available, jobs):
-        if not self.lab or not self.cfg.get('business_orders'):
+        if not workshop_enabled(self) or not self.cfg.get('business_orders'):
             return available
         by_id = {x['id']: x for x in jobs}
         active = {x['vehicle']: x for x in jobs if x.get('vehicle')}
@@ -545,7 +577,7 @@ class OnboardOrders:
             before = charge
         if before.get('kind') == 'charge':
             require(before.get('power_rise_ns') and before.get('power_off_ns') and before.get('charge_exit_ns')
-                    and before['charged_soc'] >= .90 and before['power_rise_ns'] < before['power_off_ns']
+                    and before['charged_soc'] >= soc_limits(self).target and before['power_rise_ns'] < before['power_off_ns']
                     <= before['charge_exit_ns'] <= before['complete_ns'], '插充尚未完成停供、脱桩和回位')
         if order['condition'] == 'delivery':
             require(j.get('from_clearance', {}).get('grant') == before['grant']
@@ -560,7 +592,7 @@ class OnboardOrders:
         ticket = j.get('onboard')
         if not ticket or ticket.get('grant') != j['grant'] or j['leg'] != 0:
             return
-        require(self.lab and self.cfg.get('business_orders') and capable(u.info)
+        require(workshop_enabled(self) and self.cfg.get('business_orders') and capable(u.info)
                 and ticket['order']['vehicle'] == u.name and ticket['order']['job'] == j['id']
                 and ticket['receipt']['task_id'] == j['segments'][0]['task_id'],
                 '当前车辆的业务受理记录或任务段号不符')

@@ -249,6 +249,7 @@
 
   function renderOverview() {
     if (!$('field-map-overlay-state')) return;
+    window.renderMapOrders?.(state, activeOverviewMap());
     const vehicle = state?.vehicle;
     const activeMap = state?.active_map_id;
     const previewMap = snapshot?.preview_map_id;
@@ -422,6 +423,21 @@
       '服务器正在处理本次请求。' : allowed ? '目标站点来自当前生效的地图。' : explanation);
   }
 
+  let reviewBusy=false;
+  async function reloadMaps() {
+    if(reviewBusy||mapBusy||!state?.deployment||!state.writable)return;
+    const deployment=state.deployment;
+    if(!window.confirm('从本机核准单读取新增图版？保留现有地图，核对通过后仍需单独申请应用。'))return;
+    reviewBusy=true;
+    renderMap();
+    try{
+      const changed=await request('/api/field/reviewed-maps',{confirm:true,deployment});
+      notify('新增图版已核准，当前运行图未切换。核准单 '+changed.reference);
+      await refreshField();
+    }catch(error){ notify(error.message,true); }
+    finally{reviewBusy=false;renderMap();}
+  }
+
   function renderMap() {
     if (!$('field-map-status')) return;
     const current = state?.map_status;
@@ -431,11 +447,25 @@
     const readiness = mapBusy ? '正在等待调度端和车端确认版本。' : canApply ?
       '车辆满足申请条件。请核对版本后选择应用到导航。' :
       state?.capabilities?.apply_map_reason || '等待 ROS 车辆与地图服务。';
-    write('field-map-readiness', readiness);
+    const approved=state?.deployment?.scope==='workshop'?state.deployment.maps:null;
+    write('field-map-readiness', approved&&canApply?
+      '可申请应用核准图 '+approved.join('、')+'。新版本须先独立核对。全队回读一致后生效。':readiness);
     write('field-map-detail', current?.detail === readiness ? '' : current?.detail ?? '');
-    if($('reference-choice'))$('reference-choice').hidden=!(state?.profile==='rk'&&state.simulated);
+    if(approved&&!$('rk-refresh-maps')){
+      const refresh=document.createElement('button');
+      refresh.type='button';refresh.id='rk-refresh-maps';
+      refresh.textContent='读取新增核准图版';
+      refresh.addEventListener('click',reloadMaps);
+      $('field-map-readiness').after(refresh);
+    }
+    if($('rk-refresh-maps'))$('rk-refresh-maps').disabled=!approved||!canApply||mapBusy||reviewBusy;
+    if($('reference-choice'))$('reference-choice').hidden=!(state?.profile==='rk'&&state.simulated&&!state.deployment);
     for (const button of document.querySelectorAll('[data-field-map-apply]')) {
-      button.disabled = mapBusy || !canApply || Number(button.dataset.fieldMapApply) === state?.active_map_id;
+      const name=button.closest('tr')?.querySelector('.record-link')?.textContent;
+      const draft=approved&&!approved.includes(name);
+      button.textContent=draft?'待核准':'应用到导航';
+      button.title=draft?'下载新版本并按当前分色权限审核后才能应用':'';
+      button.disabled = Boolean(draft || mapBusy || reviewBusy || !canApply || Number(button.dataset.fieldMapApply) === state?.active_map_id);
     }
   }
 
@@ -557,7 +587,7 @@
     if (!button || button.disabled || mapBusy || !state?.capabilities?.apply_map) return;
     const id = Number(button.dataset.fieldMapApply);
     const name = button.closest('tr')?.querySelector('.record-link')?.textContent;
-    const reference=!!(state?.profile==='rk'&&state.simulated&&$('map-reference')?.checked);
+    const reference=!!(state?.profile==='rk'&&state.simulated&&!state.deployment&&$('map-reference')?.checked);
     if (!window.confirm('应用地图「' + namedMap(id, name) + '」到车端导航？'+(reference?'仅限普通站点空载通行。':''))) return;
     mapBusy = true;
     renderMap();

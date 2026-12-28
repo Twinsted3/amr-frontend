@@ -2,6 +2,7 @@
 import math
 import time
 
+from field.robokit_deployment import workshop_enabled
 from field.robokit_evidence import require, stationary, matching_position, load_matches, statuses
 from field.robokit_roads import CellMask, WORK_APPROACH
 from field.robokit_site import idle_queue
@@ -39,7 +40,7 @@ class ApproachGrants:
     def candidate_areas(self, j, areas):
         if (
             self.cfg.get('zoning')
-            and self.lab
+            and workshop_enabled(self)
             and j.get('dock_heights')
             and j['kind'] == 'transport'
             and not self.controls['zones']
@@ -69,7 +70,7 @@ class ApproachGrants:
             gate = legs[0][i - 1][1]
             early, rest = legs[0][:i], legs[0][i:]
             if gate not in safe and not (
-                self.lab
+                workshop_enabled(self)
                 and gate in self.cfg.get('holding_stations', ())
                 and roads.stall_exit(early)
                 and self.workshop_match(name, early[0][0])
@@ -124,7 +125,7 @@ class ApproachGrants:
         pallet, parking place or production route will be available.
         """
         if (
-            not self.lab
+            not workshop_enabled(self)
             or not self.cfg.get('zoning')
             or self.policy['mode'] != 'adaptive'
             or len(offers) < 2
@@ -329,7 +330,7 @@ class ApproachGrants:
         """Use at most one extra garage permit while the main aisle is still blocked."""
         stage = j.get('material_stage') or {}
         if (
-            not self.lab or not release or not release.get('parked')
+            not workshop_enabled(self) or not release or not release.get('parked')
             or release.get('grant') != stage.get('grant') or release.get('vehicle') != stage.get('vehicle')
             or not (stage.get('forecast') or {}).get('joint_exit')
             or j.get('garage_pass') or j.get('rotation_id') or j.get('bay_pair')

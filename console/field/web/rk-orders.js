@@ -243,7 +243,7 @@ function createOrderPanel(getState,send,options,labels,result,newId) {
     $('rk-action-title').textContent=titles[op]+' · '+j.id;
     const cut=j.state==='paused'&&['stop_after','replace','reassign'].includes(op);
     const descriptions={
-      receipt:'仅记录本机模拟人工工序。核实实际工作后填写结果，随后车辆将驶离。',
+      receipt:(state.simulated?'模拟工序。':'现场工序。')+'请核实作业完成、人员和设备已清场。提交记录后车辆将申请驶离。',
       resend:'核实 1110 返回的连续缺失后段，保留原授权和段号。只可重发一次。',
       retry_leg:j.kind==='charge'?'仅核实原桩已断电且从未发出的离桩段。核实原车与桩位后，确认将驶离。':
         '仅核实从未发出的搬运段。服务器将复查原车、货物、工位及路权。',

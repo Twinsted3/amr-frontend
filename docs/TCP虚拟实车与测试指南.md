@@ -2,6 +2,34 @@
 
 此处用真实本机套接字和合成车辆验证完整服务。操作人员先按[README](../README.md)做首单。需要查找按钮、停机与处置步骤时用[手动操作指南](../手动操作指南.md)。需要读帧时对照[接口说明](系统接口与RoboKit对接说明.md)。下面命令在完整工程根目录运行。每轮使用独立目录，所有地址均为回环，勿接入现场。
 
+## 复验核准流程
+
+以下命令均在完整工程根执行，`python3` 在 Windows 可换为 `python`。浏览器工具使用 Playwright 和 Edge，必须在能访问该回环服务的同机环境执行。每轮指定未使用过的新目录。用原版独立虚拟控制器，经真实套接字和现场服务入口运行。主进程在前台，第二终端执行浏览器和停止命令。Windows 使用前先确认浏览器和端口可用。
+
+~~~bash
+python3 -B tools/robokit_local.py runtime/survey-run --scenario blank --site-profile --http 19067 --base 35004
+python3 -B tools/robokit_site_browser.py runtime/survey-ui --http 19067
+python3 -B tools/robokit_local.py runtime/survey-run --stop
+~~~
+
+第二轮使用刚才保存的 800 个模拟点，应用到本地分色路网。每台控制器经现场业务校验，仍有明确回环标记。车队程序不模拟现场硬件安全装置。
+
+~~~bash
+python3 -B tools/robokit_local.py runtime/check-site --scenario coil --site-profile --manual-setup --source runtime/coil-1223/source.json --survey runtime/survey-ui/survey.smap --http 19067 --base 35004
+python3 -B tools/robokit_coil_map_browser.py runtime/check-site commission --repeats 3
+python3 -B tools/robokit_site_browser.py runtime/check-site/run-0001/edge --http 19067 --orders
+python3 -B tools/robokit_local.py runtime/check-site --stop
+python3 -B tools/robokit_coil_review.py runtime/check-site runtime/check-site/review
+~~~
+
+核对首次申请与释放、最后一车未取权时禁止写图、导入、编辑、核准后切换、回切、100 次定位与三色搬运。浏览器会模拟越区、旧图和切换预览图的提交，应被拒绝。若要复核重启后首单，在 `--orders` 前先停止原目录，在第一终端运行 `python3 -B tools/robokit_local.py runtime/check-site --resume --reacquire`，将浏览器输出改为 `run-0002/edge`。
+
+在无任务的全新演练车队上可另起终端执行 `python3 -B tools/robokit_site_browser.py runtime/map-loss --http 19067 --lost-submit`。本项只在回环演练验证浏览器收到应答前断开、按原单查回、旧选点清除及三种非整数图版被拒。会给已核权的虚拟车 V10 下发一笔到站，勿在其他用例中途运行。
+
+另起全新目录运行 `python3 -B tools/robokit_site_browser.py runtime/location-check --http 19067 --lost-location runtime/coil-1223/source.json`。模拟单车执行定位但丢失 2002 应答后重启，检查 409 拦截、复核和 2004 取消。
+
+批量测试用上述 `coil` 启动命令去掉 `--manual-setup`，按下文选用不同初始电量及工况。对照时仅在回环演练使用 `--charging-strategy fixed` 或 `--charging-strategy adaptive`。无权从已核准现场设备的浏览器改变该对照策略。正式测量须单独开启同窗监测，确认时钟误差和每笔车端回证。
+
 ## 同图百车的复跑方法
 
 **怎样判接单。** `forecast` 与 `flow` 分别复测指定低电和短间隔原托盘返程。原时间零点保留。核实 [透传承载的车端等待位](系统接口与RoboKit对接说明.md#业务受理与运动放行分开核实)时，对比 `订单.csv` 中的车端确认、首批导航确认和首次行动。另检查 `ledger.json` 的 `onboard_proof`、`batches` 及 `review.json` 的异常列表。原始写入、11900、独立动作和最终文件缺证均应追查，不能把 16900 单独判作接单。启用这种业务应用只适用于该回环场景。

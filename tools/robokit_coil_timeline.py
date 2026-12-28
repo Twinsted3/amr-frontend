@@ -12,6 +12,8 @@ def alignment(rows):
     labels = Counter()
     states = {
         'checking',
+        # Verified power rise resumes a charge job before its stop request.
+        'charging',
         'executing',
         'sending',
         'accepted',

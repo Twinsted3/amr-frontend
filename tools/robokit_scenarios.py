@@ -62,10 +62,13 @@ def commission(t, doc, positions=None):
     for i in range(1, t.n + 1):
         t.command('acquire', f'V{i}')
     wait(lambda: all(s['owned'] for s in t.state()['vehicles'].values()))
-    t.command('scan')
-    t.command('finish')
-    mid = t.command('result')['id']
-    t.mid = t.api(f'maps/{mid}/edit', dict(map=doc, use=True))['id']
+    if getattr(t, 'acceptance', None):
+        t.mid = t.api('maps', dict(document=doc))['id']
+    else:
+        t.command('scan')
+        t.command('finish')
+        mid = t.command('result')['id']
+        t.mid = t.api(f'maps/{mid}/edit', dict(map=doc, use=True))['id']
     t.api('field/map-application', dict(id=t.mid))
     for i in range(1, t.n + 1):
         key = f'V{i}'

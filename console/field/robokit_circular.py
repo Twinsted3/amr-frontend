@@ -6,6 +6,7 @@ No movement is sent until a complete collision-free continuation is available fo
 from collections import Counter
 import time
 import uuid
+from field.robokit_deployment import soc_limits, workshop_enabled
 from field.robokit_evidence import require
 from field.robokit_roads import CellMask
 from field.robokit_rotation import transferable
@@ -52,7 +53,7 @@ class GarageRotations:
         proposal = dict(job, **plan, legs=route, rotation_id=case_id)
         self.check_workshop_grant(proposal, name)
         metrics = self.projected(name, proposal, route, distance)
-        require(idle[name]['battery_level'] >= 0.20 + metrics[2], '完成搬运和停车的电量不足')
+        require(idle[name]['battery_level'] >= soc_limits(self).work_reserve + metrics[2], '完成搬运和停车的电量不足')
         seconds = self.detailed_duration(proposal, route, metrics, dict(robot=name), 0.0)
         require(seconds and metrics[1] > 0 and metrics[3] == 2, '未计入取卸或载货段')
         return route, mask, seconds, plan
@@ -62,7 +63,7 @@ class GarageRotations:
         case = self.cases.get(job['rotation_id'])
         n = job['vehicle']
         require(
-            self.lab
+            workshop_enabled(self)
             and case
             and case.get('kind') == 'split_cycle'
             and case.get('workcells')
@@ -138,7 +139,7 @@ class GarageRotations:
         observations after each arrival.
         """
         if (
-            not self.lab
+            not workshop_enabled(self)
             or not self.cfg.get('zoning')
             or not self.cfg.get('reroute', True)
             or self.barrier_cells
@@ -205,7 +206,7 @@ class GarageRotations:
                 sample['current_station'] != start
                 or not all(self.workshop_match(name, b) for a, b in legs[0])
                 or sample['battery_level']
-                < 0.2 + cost * max(0.0005, self.performance[name].get('empty_soc_per_m', 0.0005))
+                < soc_limits(self).work_reserve + cost * max(0.0005, self.performance[name].get('empty_soc_per_m', 0.0005))
             ):
                 return
             return dict(vehicle=name, start=start, target=goal, edges=legs[0], distance=cost)
@@ -266,7 +267,7 @@ class GarageRotations:
             self.check_intent(row, row['leg'], row['segments'])
             if (
                 p['battery_level']
-                < 0.2 + self.projected(step['vehicle'], row, [step['edges']], step['distance'])[2]
+                < soc_limits(self).work_reserve + self.projected(step['vehicle'], row, [step['edges']], step['distance'])[2]
             ):
                 return False
         self.verify_fleet_control(name, mask)
@@ -307,7 +308,7 @@ class GarageRotations:
         names = case['members']
         if (
             not self.cfg.get('zoning')
-            or not self.lab
+            or not workshop_enabled(self)
             or not 2 <= len(names) <= 6
             or self.barrier_cells
             or self.closures
@@ -449,7 +450,7 @@ class GarageRotations:
                     debit = self.projected(n, orders[n], [path], sum(roads.edges[e]['length'] for e in path))[
                         2
                     ]
-                    if idle[n]['battery_level'] < 0.2 + debit:
+                    if idle[n]['battery_level'] < soc_limits(self).work_reserve + debit:
                         break
                     cost += d / self.performance[n]['empty_speed_mps']
                     cumulative += cost

@@ -89,6 +89,8 @@ def render_page(page, record_id=None, mode='sim', *, lightweight=False, robokit=
                                       web_file(mode, f'pages/{filename}.html').read_text(encoding='utf-8'))
     shell = Template(web_file(mode, 'shell.html').read_text(encoding='utf-8'))
     script = 'vehicle-debug.js' if name == 'vehicle-debug' else pages.PAGE_SCRIPTS.get(name)
+    if rk_config and name == 'overview':
+        script = 'rk-map-order.js field.js'
     if rk_config and name == 'vehicles':
         script='rk-vehicles.js'
     if rk_config and name == 'vehicle-debug':

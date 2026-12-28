@@ -3,6 +3,7 @@ import json
 import time
 import uuid
 
+from field.robokit_deployment import workshop_enabled
 from field.robokit_evidence import require, load_matches, matching_position, stationary, statuses
 from field.robokit_site import idle_queue, now
 from field.robokit_cargo import selected_vehicle, phases
@@ -13,7 +14,7 @@ class Interruptions:
         self.require_current(j, body)
         require(
             self.cfg.get('zoning')
-            and self.lab
+            and workshop_enabled(self)
             and j['state'] in ('executing', 'awaiting_road')
             and j['leg'] == 0
             and not any(

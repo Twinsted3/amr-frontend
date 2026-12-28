@@ -308,6 +308,33 @@ function beginDrag(event) {
   updateProperties(); draw();
 }
 
+function moveStation(point, pos) {
+  const dx=pos.x-point.pos.x,dy=pos.y-point.pos.y;
+  for (const edge of curves()) {
+    const from=edge.startPos.instanceName===point.instanceName;
+    const to=edge.endPos.instanceName===point.instanceName;
+    if (!from&&!to) continue;
+    const interpolate=(axis,i)=>{
+      const a=edge.startPos.pos[axis], b=edge.endPos.pos[axis];
+      return a+i*(b-a)/3;
+    };
+    // Moving one endpoint must not bend a certified straight in the coloured
+    // network. Never straighten an existing curve or change the direction bit.
+    const straight=map.coil&&edge.className==='DegenerateBezier'&&
+      [1,2].every(i=>['x','y'].every(axis=>
+        Math.abs(edge['controlPos'+i][axis]-interpolate(axis,i))<1e-6));
+    if(from)edge.startPos.pos=clone(pos);
+    if(to)edge.endPos.pos=clone(pos);
+    if(straight){
+      for(const i of [1,2])for(const axis of ['x','y'])edge['controlPos'+i][axis]=interpolate(axis,i);
+    }else{
+      if(from){edge.controlPos1.x+=dx;edge.controlPos1.y+=dy;}
+      if(to){edge.controlPos2.x+=dx;edge.controlPos2.y+=dy;}
+    }
+  }
+  point.pos=pos;
+}
+
 function moveDrag(event) {
   const rect=canvas.getBoundingClientRect(), x=event.clientX-rect.left, y=event.clientY-rect.top, w=world(x,y);
   $("#cursorInfo").textContent=`x ${w.x.toFixed(3)} · y ${w.y.toFixed(3)} · ${Math.round(view.scale/35*100)}%`;
@@ -321,11 +348,7 @@ function moveDrag(event) {
   }
   if (dragging.type === "station") {
     const p=station(dragging.name), last=dragging.last, dx=w.x-last.x, dy=w.y-last.y;
-    p.pos.x=+(p.pos.x+dx).toFixed(6); p.pos.y=+(p.pos.y+dy).toFixed(6);
-    for (const c of curves()) {
-      if (c.startPos.instanceName===p.instanceName) { c.startPos.pos=clone(p.pos); c.controlPos1.x+=dx; c.controlPos1.y+=dy; }
-      if (c.endPos.instanceName===p.instanceName) { c.endPos.pos=clone(p.pos); c.controlPos2.x+=dx; c.controlPos2.y+=dy; }
-    }
+    moveStation(p,{x:+(p.pos.x+dx).toFixed(6),y:+(p.pos.y+dy).toFixed(6)});
     dragging.last=w; markDirty(); updateProperties(); draw();
   }
 }
@@ -431,8 +454,7 @@ function updateStation(field) {
   else {
     const newPos={x:parseFloat($("#stationX").value),y:parseFloat($("#stationY").value)};
     if (!Number.isFinite(newPos.x)||!Number.isFinite(newPos.y)) { undoStack.pop(); return; }
-    const dx=newPos.x-p.pos.x,dy=newPos.y-p.pos.y;p.pos=newPos;
-    for(const c of curves()){if(c.startPos.instanceName===p.instanceName){c.startPos.pos=clone(p.pos);c.controlPos1.x+=dx;c.controlPos1.y+=dy;}if(c.endPos.instanceName===p.instanceName){c.endPos.pos=clone(p.pos);c.controlPos2.x+=dx;c.controlPos2.y+=dy;}}
+    moveStation(p,newPos);
   }
   markDirty(); updateProperties(); draw();
 }

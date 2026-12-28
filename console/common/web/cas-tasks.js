@@ -712,7 +712,7 @@
     if(row.custody)labels.push(['实物归属',row.custody.holder||'待核实'],['托盘标签',row.custody.tag]);
     if(row.bypassed_parking)labels.push(['清场后接续',row.successor+' · 未经过 '+row.bypassed_parking]);
     if(row.from_clearance)labels.push(['前单清场点',row.from_clearance.station]);
-    if(row.receipt)labels.push(['模拟人工回执',row.receipt.note],['确认时间',formatTime(row.receipt.at)]);
+    if(row.receipt)labels.push([row.receipt.source==='operator-simulation'?'模拟人工回执':'人工回执',row.receipt.note],['确认时间',formatTime(row.receipt.at)]);
     if(row.spec?.work?.repeats>1)labels.push(['已完成轮次',(row.rounds_done||0)+' / '+row.spec.work.repeats]);
     const markup = '<dl class="cas-task-detail-data">' + labels.map(([label, value]) =>
       '<div><dt>' + escape(label) + '</dt><dd>' + escape(value || '—') + '</dd></div>').join('') + '</dl>';
@@ -993,9 +993,11 @@
           await get('/api/field/execute-record',{kind:mode,id:row.id,revision:row.revision,map_id:live.active_map_id,repeats});
         }
         else if(operation==='receipt'){
-          const note=window.prompt('仅用于模拟。在站点 '+row.spec.target+' 核实完成后填写结果，确认后车辆将驶离');
+          const note=window.prompt((live.simulated?'模拟工序。':'现场工序。')+'请核实 '+row.vehicle+' 在站点 '+
+            row.spec.target+' 作业完成且人员和设备已清场。填写结果并确认后，车辆将申请驶离。');
           if(!note?.trim())throw Error('未提交回执，保留工位');
-          await get('/api/field/fleet/tasks',{id:row.id,operation,grant:row.grant,note});
+          await get('/api/field/fleet/tasks',{id:row.id,operation,grant:row.grant,note,
+            robot:row.vehicle,map_id:row.map_id,revision:row.revision??0,confirm:true});
         }else await get('/api/field/fleet/tasks',{id:row.id,operation,robot:row.vehicle,grant:row.grant,
           revision:row.revision,map_id:row.map_id,...(operation==='cancel'?{confirm:true}:{})});
         notice('请求已登记，执行结果以控制器反馈为准。');

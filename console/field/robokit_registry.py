@@ -16,7 +16,9 @@ class Registry:
         self.roster = state.setdefault('rk_roster', initial)
         self.revision = state.setdefault('rk_revision', 1)
         require(self.roster and set(self.roster) <= self.catalog.keys(), '车辆清单与受信配置不一致')
-        require(self.lab or not self.motion or len(self.roster) == 1, '现场运动部署只允许单车清单')
+        require(self.lab or self.scope == 'workshop' or not self.motion or len(self.roster) == 1,
+                '未核准的现场运动部署只允许单车清单')
+        require(not self.scope or set(self.roster) == self.catalog.keys(), '现场清单与核准单不符')
         if self.cfg.get('reserve') or 'rk_reserve' in state:
             require(
                 state.setdefault('rk_reserve', self.cfg.get('reserve', [])) == self.cfg.get('reserve', []),
@@ -43,6 +45,7 @@ class Registry:
             )
             name = body.get('id')
             op = body.get('op')
+            require(not self.scope or op not in ('add', 'remove'), '请按新车队重新核准设备清单')
             require(isinstance(name, str) and name in self.catalog, '设备不在本地受信清单')
             roster = copy.deepcopy(self.roster)
             unit = self.units.get(name)
@@ -79,7 +82,7 @@ class Registry:
                 record['alias'] = alias.strip()
             elif op == 'connect':
                 require(record and not unit, '车辆未登记或已连接')
-                replacement = Unit(self.catalog[name], self.writable, self.cfg['mode'])
+                replacement = Unit(self.catalog[name], self.writable, self.cfg['mode'], self.site)
                 record.update(connected=True, enabled=False)
             elif op == 'remove':
                 require(
@@ -147,7 +150,7 @@ class Registry:
             scan = self.scan
         try:
             with closing(
-                HTTPConnection(row['host'], row['base'] + 9 if self.lab else 9301, timeout=1.5)
+                HTTPConnection(row['host'], row['base'] + 9 if self.simulated else 9301, timeout=1.5)
             ) as client:
                 client.request('GET', '/slam')
                 response = client.getresponse()

@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 runtime/
+/site-input/
 .dispatch-deps/
 build/
 install/

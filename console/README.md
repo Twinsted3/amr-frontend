@@ -2,6 +2,8 @@
 
 ## 当前完整服务入口
 
+当前现场接入有三种用途。新设备先在只读清单中核对身份。经独立核准的 `survey` 单车支持调试和二维扫图，`workshop` 分色车队支持整队核权、核准图版、定位与任务调度。控制台只绑定本机。授权、状态和运动条件逐项校验，旧配置权限保持。详见[现场安装步骤](../手动操作指南.md#首次接入和分色车队)与[设备侧联验清单](../docs/系统接口与RoboKit对接说明.md#车端配合清单)。
+
 按[首单指南](../README.md)启动回环虚拟车和原 CAS。车队业务走 `app.py --mode field`、[车队调度](field/robokit_fleet.py)和[协议客户端](field/robokit_tcp.py)。[独立控制器](sim/robokit_controller.py)通过 TCP 收取请求。页面、指令、车辆能力及恢复条件见[接口说明](../docs/系统接口与RoboKit对接说明.md)。
 
 - 日常在仓库根执行 `python3 -B tools/robokit_local.py runtime/plant-01 --scenario plant`，默认浏览器地址为 `http://127.0.0.1:18461`。新建目录用于初次启动。原库按原目录 `--resume`，结束用 Ctrl+C 或 `--stop`。切换场景不要复用同一库。
@@ -41,7 +43,7 @@
 
 [完整操作和复跑](../手动操作指南.md) · [本机配置](field/robokit-loopback.example.json) · [独立控制器](sim/robokit_controller.py) · [执行管理](field/robokit_fleet.py)
 
-在 field 模式以 `--robokit-config` 加载本地配置。模式 loopback 和 field 使用独立数据库归属，车辆清单及仓库与库绑定。默认只读。写操作需要配置 write 与启动参数 --enable-robokit 同时成立，运动另需 allow_motion。配置文件是可信数据源，不能由浏览器提交任意车端 IP 或指令编号。现场多车运动、实车装卸、充电、复位和定量调试仍未放行。无连接和控制实车的授权时只使用回环配置。
+在 field 模式以 `--robokit-config` 加载本地配置。模式 loopback 和 field 使用独立数据库归属，车辆清单及仓库与库绑定。默认只读。写操作需要配置 write 与启动参数 --enable-robokit 同时成立，运动另需 allow_motion。配置文件是可信数据源，不能由浏览器提交任意车端 IP 或指令编号。此处记录旧配置的单车和接口限制。整队调度、装卸及充电仅限核准车队，设备维护、复位和现场运动仍须按权限核实。无连接和控制实车的授权时只使用回环配置。
 
 | 操作 | 接口与核查 |
 |---|---|
